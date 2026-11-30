@@ -93,25 +93,76 @@ pub(crate) fn index_path(root: &Path) -> Result<PathBuf, String> {
 
 /// What the vault looked like when the index was built.
 ///
-/// Note count, total bytes, newest modification time and the vault's own location. Cheap
-/// to compute -- it is one `stat` per note and no file is opened -- and it moves for every
-/// edit, addition, deletion and move. It does not catch an edit that preserves both size
-/// and mtime, which is a thing no editor does and `touch -d` has to be asked for.
+/// Every note's own path, size and modification time to the nanosecond, hashed. One `stat`
+/// per note and no file opened, so it stays cheap on a vault of thousands.
+///
+/// **It names each note rather than summing them,** which the first version of this did:
+/// count, total bytes and newest mtime. Renaming or moving a note changes none of those --
+/// a rename leaves size and mtime exactly as they were -- so the index would be reused with
+/// the old name still in it, and the walk would return a note that is no longer on disk
+/// until some unrelated edit happened to shift the totals. Nanosecond mtimes close the
+/// narrower version of the same hole, where two edits of equal size land inside one second.
 fn fingerprint(root: &Path, notes: &[String]) -> String {
-    let mut bytes: u64 = 0;
-    let mut newest: u64 = 0;
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(root.to_string_lossy().as_bytes());
+    hasher.update([0]);
     for name in notes {
-        let Ok(meta) = std::fs::metadata(root.join(name)) else {
-            continue;
-        };
-        bytes = bytes.saturating_add(meta.len());
-        if let Ok(modified) = meta.modified() {
-            if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
-                newest = newest.max(since.as_secs());
+        hasher.update(name.as_bytes());
+        let (len, nanos) = match std::fs::metadata(root.join(name)) {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (meta.len(), nanos)
             }
-        }
+            // A note that cannot be stat'ed still has to change the fingerprint when it
+            // appears or goes away, so it contributes its name and nothing else.
+            Err(_) => (0, 0),
+        };
+        hasher.update(len.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update([0]);
     }
-    format!("{}|{}|{bytes}|{newest}", root.display(), notes.len())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A note name reduced to the one spelling everything here compares against: lower case,
+/// forward slashes, no `.md`.
+///
+/// `collect_notes` builds names with the platform's own separator, so a nested note is
+/// `projects/ram.md` on Linux and `projects\ram.md` on Windows, while a `[[projects/ram]]`
+/// link and an operator typing a path both use a forward slash whatever the platform. Without
+/// this, every folder-qualified name fails to resolve on Windows and the failure is invisible
+/// here, because CI only builds Linux.
+///
+/// `reader::resolve_links` compares the raw spellings and so still has that gap for
+/// folder-qualified links on Windows. This is a superset of its behaviour rather than a
+/// disagreement with it -- everything it resolves, this resolves the same way -- but the
+/// reader is worth fixing separately.
+fn key_of(name: &str) -> String {
+    name.replace('\\', "/")
+        .trim_end_matches(".md")
+        .to_ascii_lowercase()
+}
+
+/// The filename alone, by the same rule.
+///
+/// Taken off the normalised key rather than from `Path::file_stem`, which answers by the
+/// *running* platform's separators: given `projects\ram.md` it is `ram` on Windows and the
+/// whole `projects\ram` on Linux. One spelling of a vault should not resolve differently
+/// depending on which machine opened it -- a vault on a shared drive, or one carried between
+/// his desktop and the laptop, is the same vault.
+fn stem_of(name: &str) -> String {
+    let key = key_of(name);
+    key.rsplit('/').next().unwrap_or(&key).to_string()
 }
 
 /// One note's row in the graph.
@@ -142,6 +193,16 @@ fn node_value(root: &Path, name: &str) -> Value {
 
     let mut map = BTreeMap::new();
     map.insert("name".to_string(), Value::String(name.into()));
+    // The spellings a lookup compares against, computed once here rather than in every
+    // query: `key` is the whole path normalised, `stem` the filename alone.
+    map.insert(
+        "key".to_string(),
+        Value::String(key_of(name).as_str().into()),
+    );
+    map.insert(
+        "stem".to_string(),
+        Value::String(stem_of(name).as_str().into()),
+    );
     map.insert("title".to_string(), Value::String(title.as_str().into()));
     map.insert("folder".to_string(), Value::String(folder.as_str().into()));
     map.insert("core".to_string(), Value::Bool(super::is_core_note(name)));
@@ -165,12 +226,8 @@ fn node_value(root: &Path, name: &str) -> Value {
 fn link_targets(notes: &[String]) -> HashMap<String, String> {
     let mut map: HashMap<String, String> = HashMap::with_capacity(notes.len() * 2);
     for name in notes {
-        let full = name.trim_end_matches(".md").to_ascii_lowercase();
-        map.entry(full).or_insert_with(|| name.clone());
-        if let Some(stem) = Path::new(name).file_stem() {
-            let stem = stem.to_string_lossy().to_ascii_lowercase();
-            map.entry(stem).or_insert_with(|| name.clone());
-        }
+        map.entry(key_of(name)).or_insert_with(|| name.clone());
+        map.entry(stem_of(name)).or_insert_with(|| name.clone());
     }
     map
 }
@@ -185,8 +242,7 @@ fn link_values(root: &Path, notes: &[String]) -> Vec<Value> {
             continue;
         };
         for target in super::reader::links_in(&body) {
-            let wanted = target.trim_end_matches(".md").to_ascii_lowercase();
-            let Some(to) = targets.get(&wanted) else {
+            let Some(to) = targets.get(&key_of(&target)) else {
                 continue;
             };
             // A note is not connected to itself, and a note that says [[profile]] six times
@@ -249,16 +305,22 @@ fn open_index(db: &MemoryDb) -> Result<(Database, usize, bool), String> {
     let mut conn = database
         .connect()
         .map_err(|e| format!("vault graph: {e}"))?;
-    conn.query("CREATE INDEX vault_note_name FOR (n:Note) ON (n.name)")
-        .map_err(|e| format!("vault graph index: {e}"))?;
+    for ddl in [
+        "CREATE INDEX vault_note_name FOR (n:Note) ON (n.name)",
+        "CREATE INDEX vault_note_key FOR (n:Note) ON (n.key)",
+        "CREATE INDEX vault_note_stem FOR (n:Note) ON (n.stem)",
+    ] {
+        conn.query(ddl)
+            .map_err(|e| format!("vault graph index: {e}"))?;
+    }
 
     let rows: Vec<Value> = notes.iter().map(|n| node_value(&root, n)).collect();
     if !rows.is_empty() {
         let mut params = BTreeMap::new();
         params.insert("notes".to_string(), Value::List(Arc::new(rows)));
         conn.query_with_params(
-            "UNWIND $notes AS n CREATE (:Note {name:n.name, title:n.title, folder:n.folder, \
-             core:n.core, modified:n.modified})",
+            "UNWIND $notes AS n CREATE (:Note {name:n.name, key:n.key, stem:n.stem, \
+             title:n.title, folder:n.folder, core:n.core, modified:n.modified})",
             params,
         )
         .map_err(|e| format!("vault graph notes: {e}"))?;
@@ -298,21 +360,16 @@ fn resolve(conn: &mut relate::Connection, wanted: &str) -> Result<String, String
         .trim()
         .trim_start_matches("[[")
         .trim_end_matches("]]");
-    let stem = if typed.to_lowercase().ends_with(".md") {
-        typed.to_string()
-    } else {
-        format!("{typed}.md")
-    };
+    let key = key_of(typed);
     let mut params = BTreeMap::new();
-    params.insert("exact".to_string(), Value::String(stem.as_str().into()));
-    params.insert(
-        "suffix".to_string(),
-        Value::String(format!("/{stem}").as_str().into()),
-    );
+    params.insert("k".to_string(), Value::String(key.as_str().into()));
+    // Both spellings were normalised when the node was written, so this is an indexed
+    // equality rather than a scan with `toLower` and `ENDS WITH` -- and `projects/ram`
+    // reaches a note stored as `projects\ram.md` on Windows, which the string comparison
+    // did not.
     let found = conn
         .query_with_params(
-            "MATCH (n:Note) WHERE toLower(n.name) = toLower($exact) \
-             OR toLower(n.name) ENDS WITH toLower($suffix) \
+            "MATCH (n:Note) WHERE n.key = $k OR n.stem = $k \
              RETURN n.name AS name ORDER BY name LIMIT 1",
             params,
         )
@@ -646,6 +703,108 @@ mod tests {
             vec!["machine.md"]
         );
         let _ = std::fs::remove_file(index_path(&root).unwrap());
+    }
+
+    /// Renaming a note invalidates the index, which the first fingerprint did not notice.
+    ///
+    /// A rename leaves the note count, the total bytes and every file's mtime exactly as
+    /// they were -- verified: `mv` does not touch mtime -- so a fingerprint made of those
+    /// totals does not move, and the walk goes on returning a path that is no longer on
+    /// disk. Found by review on #316.
+    #[test]
+    fn a_renamed_note_is_not_answered_from_the_old_index() {
+        let (db, root) = populated("rename");
+        let first = related(&db, "projects/aether1.md", 1).unwrap();
+        assert!(
+            first.hits.iter().any(|h| h.note == "projects/ram.md"),
+            "{:?}",
+            first.hits
+        );
+
+        // Same name length, same contents, same mtime: only the name changes.
+        std::fs::rename(root.join("projects/ram.md"), root.join("projects/mem.md")).unwrap();
+        let after = related(&db, "projects/aether1.md", 1).unwrap();
+        assert!(after.rebuilt, "a rename has to invalidate the index");
+        assert!(
+            !after.hits.iter().any(|h| h.note == "projects/ram.md"),
+            "the old name is gone from disk and must be gone from the answer: {:?}",
+            after.hits
+        );
+        // The link in aether1.md now dangles, so only its own backlink remains -- the walk
+        // is short rather than wrong.
+        assert_eq!(
+            after
+                .hits
+                .iter()
+                .map(|h| h.note.as_str())
+                .collect::<Vec<_>>(),
+            vec!["INDEX.md"]
+        );
+        // And the note under its new name is indexed and reachable.
+        assert_eq!(related(&db, "mem", 1).unwrap().from, "projects/mem.md");
+        let _ = std::fs::remove_file(index_path(&root).unwrap());
+    }
+
+    /// An edit that keeps a note's size, inside the same second, still invalidates the index.
+    #[test]
+    fn a_same_size_edit_in_the_same_second_is_still_seen() {
+        let (db, root) = populated("samesize");
+        let before = related(&db, "orphan.md", 1).unwrap();
+        assert!(before.hits.is_empty());
+        // Same byte count as the starter machine.md, with a link where there was none.
+        let original = std::fs::read_to_string(root.join("machine.md")).unwrap();
+        let prefix = "# Machine\n\n[[orphan]]";
+        let edited = format!("{prefix}{}", " ".repeat(original.len() - prefix.len()));
+        assert_eq!(edited.len(), original.len(), "the test needs equal sizes");
+        std::fs::write(root.join("machine.md"), &edited).unwrap();
+
+        let after = related(&db, "orphan.md", 1).unwrap();
+        assert!(
+            after.rebuilt,
+            "a same-size edit has to invalidate the index"
+        );
+        assert_eq!(
+            after
+                .hits
+                .iter()
+                .map(|h| h.note.as_str())
+                .collect::<Vec<_>>(),
+            vec!["machine.md"]
+        );
+        let _ = std::fs::remove_file(index_path(&root).unwrap());
+    }
+
+    /// A folder-qualified name resolves whichever separator the platform spells it with.
+    ///
+    /// `collect_notes` uses the native separator, so on Windows a nested note is
+    /// `projects\ram.md` while a `[[projects/ram]]` link and an operator typing a path use a
+    /// forward slash. CI only builds Linux, so the platform that breaks is the one nothing
+    /// here would notice -- this tests the rule rather than the filesystem, which is the only
+    /// way to catch it from this side. Found by review on #316.
+    #[test]
+    fn a_windows_spelled_note_resolves_by_its_forward_slash_name() {
+        assert_eq!(key_of(r"projects\ram.md"), "projects/ram");
+        assert_eq!(key_of("projects/ram.md"), "projects/ram");
+        assert_eq!(key_of("projects/ram"), "projects/ram");
+        assert_eq!(key_of("Projects/RAM.md"), "projects/ram");
+        assert_eq!(key_of(r"daily\2026-11-30.md"), "daily/2026-11-30");
+
+        // The index stores both spellings reduced to this one, so a vault collected with
+        // native separators answers a forward-slash lookup and the other way round.
+        let windows_names: Vec<String> = [r"INDEX.md", r"projects\ram.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let table = link_targets(&windows_names);
+        assert_eq!(
+            table.get("projects/ram").map(String::as_str),
+            Some(r"projects\ram.md"),
+            "a forward-slash link must reach a backslash-stored note"
+        );
+        assert_eq!(
+            table.get("ram").map(String::as_str),
+            Some(r"projects\ram.md")
+        );
     }
 
     /// Nothing is written beside the operator's notes. This is the whole bargain.
