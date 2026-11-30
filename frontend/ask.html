@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AURORA1 Ask</title>
+    <!-- Local copies, like every other page here: a box that opens in a tenth of a second
+         is the whole point of this window, and a stylesheet fetched over a network is not
+         that. The theme goes on before anything is painted -- see sprite.html for the full
+         note -- which matters more here than anywhere else, because this window appears
+         over somebody else's application and a frame of the wrong palette is a flash in
+         the middle of their screen. -->
+    <link rel="stylesheet" href="vendor/tailwind.css?v=1">
+    <link rel="stylesheet" href="vendor/fonts.css?v=2">
+    <link rel="stylesheet" href="css/A1theme.css?v=32">
+    <link rel="stylesheet" href="css/ask.css?v=1">
+    <script src="js/hologram/palettes.js?v=19"></script>
+    <script src="js/theme.js?v=7"></script>
+    <script src="js/theme-apply.js?v=1"></script>
+</head>
+<body class="ask-shell">
+    <!-- The window is undecorated, so this strip is the title bar: it says who is going to
+         answer, and it is what the window is dragged by. -->
+    <header class="ask-head" data-tauri-drag-region>
+        <span class="ask-who" id="ask-who">AURORA</span>
+        <span class="ask-persona" id="ask-persona"></span>
+        <button type="button" class="ask-dot" id="ask-close" title="Close (Esc)" aria-label="Close">&times;</button>
+    </header>
+
+    <!-- Prefilled with whatever was last copied. A textarea rather than an input because
+         what gets copied is usually more than one line, and a paragraph scrolling sideways
+         through a single-line box is unreadable. -->
+    <label class="sr-only" for="ask-text">What to ask about</label>
+    <textarea id="ask-text" class="ask-text" rows="4" spellcheck="false"
+              placeholder="Copy something and press the chord again, or just type."></textarea>
+
+    <!-- Built from the persona catalogue at runtime; see js/ask.js. Nothing is hard-coded
+         in here, so a persona reworded in Rust is reworded on these buttons. -->
+    <div class="ask-verbs" id="ask-verbs" role="group" aria-label="What to do with it"></div>
+
+    <footer class="ask-foot">
+        <span class="ask-note" id="ask-note"></span>
+        <button type="button" class="ask-btn" id="ask-open-hud"
+                title="Put this question in the main window instead">Open in the HUD</button>
+    </footer>
+</body>
+<script src="js/ask.js?v=1"></script>
+</html>

@@ -189,15 +189,36 @@ pub fn apply(db: &MemoryDb, handover: &Handover) -> Result<(), String> {
     Ok(())
 }
 
-/// Put one persona on: the two settings every other part of AETHER1 reads to know who is
-/// answering. Shared by a hand-off and by picking a line whole, so both arrive at the same
-/// state rather than two nearly-identical writes drifting apart.
-fn wear(db: &MemoryDb, persona: &Persona) -> Result<(), String> {
+/// The persona without the name: who is answering, leaving what they are called alone.
+///
+/// Reports whether this was a change, so a caller can say so rather than narrating a switch
+/// that did not happen.
+///
+/// This exists because the Ask window needs exactly half of `wear`. A flow hand-off moves
+/// the operator to a specialist and renaming the companion is part of that -- it is a
+/// different character answering, and the chat says so. A verb pressed in a quick-ask box
+/// is not a hand-off: it borrows a speciality for one question, and renaming the companion
+/// from Aurora to A.R.X.LYKSAUM because somebody asked what a paragraph meant would outlive
+/// the question by a long way. One function writes `persona_type` either way, so the key is
+/// still stated once.
+pub fn wear_persona_only(db: &MemoryDb, persona: &Persona) -> Result<bool, String> {
+    let before = db.get_setting_string("persona_type", "default");
+    if before == persona.key() {
+        return Ok(false);
+    }
     db.set_setting(
         "persona_type",
         &serde_json::Value::String(persona.key().to_string()),
     )
     .map_err(|e| format!("could not switch persona: {e}"))?;
+    Ok(true)
+}
+
+/// Put one persona on: the two settings every other part of AETHER1 reads to know who is
+/// answering. Shared by a hand-off and by picking a line whole, so both arrive at the same
+/// state rather than two nearly-identical writes drifting apart.
+fn wear(db: &MemoryDb, persona: &Persona) -> Result<(), String> {
+    wear_persona_only(db, persona)?;
     db.set_setting(
         "agent_name",
         &serde_json::Value::String(persona.avatar().unwrap_or("AETHER").to_string()),

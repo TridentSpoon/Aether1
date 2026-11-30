@@ -19,9 +19,11 @@
 #![recursion_limit = "256"]
 
 mod agents;
+mod ask;
 mod audio_devices;
 mod background_services;
 mod cli;
+mod clipboard;
 mod code_chat;
 mod code_checkpoint;
 mod code_effective;
@@ -2880,6 +2882,148 @@ fn build_answer_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWi
     .build()
 }
 
+/// The Ask window: small, undecorated, over whatever you were doing.
+///
+/// Every property here is the opposite of the HUD's on purpose, because this is the window
+/// the HUD is too big to be. Undecorated and 520x300 so it reads as a box over your work
+/// rather than an application you have switched to; always on top because the thing you
+/// are asking about is behind it and you may want to look at it while you type; off the
+/// taskbar because it is gone again in ten seconds and a quick-ask that accumulates in the
+/// window list is clutter. Centred rather than placed at the pointer: a box that appears
+/// where the mouse happens to be is a box you have to find.
+///
+/// Not resizable, and that is a judgement rather than an oversight -- what goes in it is a
+/// paragraph and a verb. The HUD is where a long conversation belongs, and Open in the HUD
+/// is a button in here.
+fn build_ask_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    tauri::WebviewWindowBuilder::new(
+        app,
+        ask::WINDOW_LABEL,
+        tauri::WebviewUrl::App("ask.html".into()),
+    )
+    .title("AURORA1 -- Ask")
+    .inner_size(520.0, 300.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .center()
+    .build()
+}
+
+/// Summon the Ask window: read the clipboard, show the box, hand it both.
+///
+/// The clipboard is read *here*, on the chord, rather than by the page -- the page has no
+/// business with it, and reading it at the moment of summoning is what makes "copy, then
+/// ask" one gesture instead of two. It is read every time rather than once at startup,
+/// because the whole point is what you copied a second ago.
+///
+/// Already open and visible means dismiss, matching `hotkey::toggle_window`: the chord that
+/// summons a thing is the chord that puts it away.
+fn summon_ask_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let showing = window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false);
+        if showing {
+            let _ = window.hide();
+            return;
+        }
+    } else if let Err(e) = build_ask_window(app) {
+        eprintln!("[AETHER1] The Ask window could not be opened: {e}");
+        return;
+    }
+
+    let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.set_focus();
+
+    /* Nothing is pushed to the page from here, and the clipboard is deliberately not read
+    on this thread.
+
+    The page fetches its own payload -- when it loads, and again every time it is focused
+    (see frontend/js/ask.js). That is what makes a second summoning pick up what was
+    copied a moment ago, and `set_focus` above is what triggers it. Emitting it from here
+    instead was the first attempt and it failed quietly: the first summoning looked right
+    because the page had just loaded and asked for itself, and every summoning after that
+    showed the previous clipboard and a stale persona in the strip.
+
+    It also keeps the clipboard read off the main thread. Reading it means running
+    `wl-paste`, `xclip` or PowerShell, and this function runs on the thread the windows
+    are drawn on; `ask_window_payload_rust` is `#[tauri::command(async)]` precisely so
+    that wait happens somewhere the window is not. */
+}
+
+/// What the Ask window draws itself from, asked for by the page once it has loaded.
+///
+/// The same payload the chord emits. Two routes to one answer because the first summoning
+/// builds the window and the event would arrive before anything was listening; neither
+/// route is allowed to be the only one, or the window is empty either on its first opening
+/// or on every one after it.
+#[tauri::command(async)]
+fn ask_window_payload_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    serde_json::json!({
+        "clipboard": clipboard::read_text(),
+        "verbs": ask::catalogue(engine.db()),
+        "agent": engine.db().get_setting_string("agent_name", "Aurora"),
+    })
+}
+
+/// Hand a question from the Ask window to the HUD, switching persona if the verb asks for
+/// one, and hide the box.
+///
+/// The switch goes through `flow::wear`'s own two settings rather than a third copy of
+/// them, so the avatar and the voice follow exactly as they do for a flow hand-off -- and
+/// the HUD narrates it, so the operator is never moved to a different persona in silence.
+///
+/// Nothing is generated here. The question goes out as an event and the HUD runs it as if
+/// it had been typed, which is what keeps memory, the tool loop, the approval cards and
+/// the journal in the one place that already does them.
+#[tauri::command]
+fn ask_submit_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    verb: String,
+    body: String,
+) -> Result<(), String> {
+    use tauri::Emitter;
+
+    let instruction = ask::instruction_for(&verb)
+        .ok_or_else(|| format!("{verb:?} is not one of the Ask window's verbs"))?;
+    let question = ask::question(instruction, &body)
+        .ok_or_else(|| "there is nothing in the box to ask about".to_string())?;
+
+    let persona =
+        ask::persona_for(engine.db(), &verb).ok_or_else(|| format!("{verb:?} has no persona"))?;
+    let switched = llm::flow::wear_persona_only(engine.db(), &persona)?;
+
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    app.emit(
+        ask::SUBMITTED_EVENT,
+        serde_json::json!({ "question": question, "persona": persona.key(), "switched": switched }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Put the Ask window away without asking anything. Esc, and the window's own close dot.
+#[tauri::command]
+fn ask_dismiss_rust(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
+/// Raise the HUD from the Ask window, for a question that turned out to be a conversation.
+#[tauri::command]
+fn ask_open_hud_rust(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    hotkey::show_window(&app);
+}
+
 /// Opens or closes the Answer window, and reports which it now is.
 ///
 /// One command for the menu item, the window's own close button and `get_settings`'s
@@ -3656,6 +3800,11 @@ fn main() {
                 // summoned: this command exists to type into the window the operator is
                 // already in, and raising ours would take the focus it is aiming at.
                 cli::Invocation::TypeAnswer => hotkey::request_handoff(app),
+                // `aether1 ask`, the same arrangement for the same reason: on Wayland the
+                // chord in ask.rs is registered and never fires, so the compositor's
+                // keybinding calls this. Also deliberately does not raise the HUD -- the
+                // Ask window is the whole point of not having to.
+                cli::Invocation::Ask => summon_ask_window(app),
                 _ => hotkey::show_window(app),
             },
         ))
@@ -3823,6 +3972,10 @@ fn main() {
             toggle_face_window_rust,
             toggle_answer_window_rust,
             answer_window_open_rust,
+            ask_window_payload_rust,
+            ask_submit_rust,
+            ask_dismiss_rust,
+            ask_open_hud_rust,
             handoff_reach_rust,
             answer_prefs_rust,
             answer_handoff_rust,
@@ -3909,6 +4062,18 @@ fn main() {
                         .get_setting_string("hotkey_toggle", hotkey::DEFAULT_TOGGLE),
                 ),
                 Err(e) => eprintln!("[AETHER1] Global hotkey not registered: {e}"),
+            }
+
+            /* The Ask window's chord arrives as an event because hotkey.rs is generic over
+            the runtime -- it has to be, so `aether1 doctor` links without windows -- and
+            building a window needs the concrete handle. One listener, here, where the
+            handle is concrete. */
+            {
+                use tauri::Listener;
+                let handle = app.handle().clone();
+                app.handle().listen(hotkey::ASK_REQUESTED_EVENT, move |_| {
+                    summon_ask_window(&handle);
+                });
             }
 
             // Startup & Performance: reconcile the login-autostart entry with the saved
@@ -4522,6 +4687,13 @@ mod ipc_thread_tests {
         "answer_window_open_rust",
         "open_avatar_lab_rust",
         "open_panel_window_rust",
+        // The Ask window's three, here for the same reason: each of them shows, hides or
+        // focuses a window, which is main-thread work on every platform this runs on.
+        // `ask_window_payload_rust` is deliberately *not* in this list -- it reads the
+        // clipboard by running another program, so it is async and must stay that way.
+        "ask_submit_rust",
+        "ask_dismiss_rust",
+        "ask_open_hud_rust",
         "set_window_always_on_top_rust",
         "show_main_window_rust",
         "start_window_drag_rust",

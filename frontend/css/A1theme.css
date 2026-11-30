@@ -3008,6 +3008,13 @@ select,
     color: var(--text-main);
 }
 
+/* The same line carries what happened when the button beside it was pressed, so it needs the
+   three tones every other status line in the pane has. Theme variables only, like the rest of
+   this file -- scripts/check_theme_remap.sh holds the whole HUD to it. */
+.hub-action-size[data-tone="busy"] { color: var(--text-accent); }
+.hub-action-size[data-tone="good"] { color: var(--neon-green); }
+.hub-action-size[data-tone="bad"] { color: var(--neon-red); }
+
 /* ---------- How to say a word (the Words tab of Voice & Sound) ----------
    A row is one rule: the word, the words it should sound like, and a way to take it off the
    list. The two fields share the row's width rather than being sized, because a respelling

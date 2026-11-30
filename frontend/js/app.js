@@ -168,6 +168,13 @@ document.addEventListener('DOMContentLoaded', () => {
     let pendingChatImages = [];
     const btnSend = document.getElementById('btn-send');
     const btnMic = document.getElementById('btn-mic');
+
+    /* Put the cursor where the next thing is going to be typed.
+       `preventScroll` because the box is already on screen in both shells and scrolling the
+       panel to it moves the transcript out from under the operator for no reason. */
+    function focusChatInput() {
+        try { chatInput?.focus({ preventScroll: true }); } catch { chatInput?.focus(); }
+    }
     const btnSettings = document.getElementById('btn-settings');
     const btnClearChat = document.getElementById('btn-clear-chat');
     const btnSfxToggle = document.getElementById('btn-sfx');
@@ -2866,6 +2873,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const PUSH_TO_TALK_KEY = 'Space';
     let talkHeld = false;
 
+    /* A machine with no microphone has no microphone every time you ask it, and saying so
+       once per keystroke turns one fact into a transcript. The notice is worth printing --
+       a key that silently does nothing is worse -- but only while it is news, so it is said
+       once and then not again until a capture has actually succeeded, which is the only
+       event that makes the absence news again. */
+    const NO_MICROPHONE_NOTICE = '⚠️ No microphone available.';
+    let microphoneNoticeShown = false;
+
     async function startTalking() {
         if (talkHeld || isWaitingForResponse) return;
         cancelHandsFreeListen(); // a held key takes the microphone over; see listenHandsFree
@@ -2876,7 +2891,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!started) {
             talkHeld = false;
             setAvatarState('IDLE');
-            appendMessage(currentAgentName, '⚠️ No microphone available.');
+            if (!microphoneNoticeShown) {
+                microphoneNoticeShown = true;
+                appendMessage(currentAgentName, NO_MICROPHONE_NOTICE);
+            }
+        } else {
+            microphoneNoticeShown = false;
         }
     }
 
@@ -2983,9 +3003,30 @@ document.addEventListener('DOMContentLoaded', () => {
         if (wav && heardSpeech) await transcribeAndSend(wav);
     }
 
-    // Held anywhere except a text field, where space is a space.
+    /* Held anywhere except a text field, where space is a space -- and except a focused
+       control, where space is that control.
+
+       The second half was missing and it cost more than it looks. `typing` only knew about
+       INPUT and TEXTAREA, so a focused BUTTON was fair game: every GUI on every platform
+       presses a focused button when you hit space, and here that keystroke was taken for
+       the microphone and `preventDefault()`ed on the way, so the button could not be
+       pressed by keyboard at all. Found by driving the app on 2026-11-25: pressing "New
+       chat" leaves the focus ring on that button, and the first space afterwards opened a
+       brand-new conversation whose first line was an error about the microphone. Typing a
+       sentence before clicking into the box produced one of those per space character --
+       five for "What graphics card do I have?".
+
+       `isContentEditable` is in here for the same reason: a rich-text field is a text field
+       whatever its tag says. */
+    function spaceBelongsToSomethingElse() {
+        const active = document.activeElement;
+        if (!active) return false;
+        if (active.isContentEditable) return true;
+        return ['INPUT', 'TEXTAREA', 'BUTTON', 'A', 'SELECT', 'SUMMARY', 'OPTION'].includes(active.tagName);
+    }
+
     document.addEventListener('keydown', (event) => {
-        const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+        const typing = spaceBelongsToSomethingElse();
         if (event.code === PUSH_TO_TALK_KEY && !typing && !event.repeat) {
             event.preventDefault();
             startTalking();
@@ -7750,26 +7791,23 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!voice) return;
         const button = document.getElementById('btn-system-voice-preview');
         if (button) button.disabled = true;
+        /* Both lines, and that is the fix rather than an oversight. `setVoiceStatus` writes
+           to the wizard's status box at the very bottom of a long scrolling modal, so a
+           press of this button reported its outcome somewhere the operator pressing it
+           cannot see -- which on 2026-11-25 read as a dead button. `#system-voice-status`
+           is the line directly under these two buttons. */
         setVoiceStatus('Previewing selected system voice...', 'busy');
+        if (systemVoiceStatus) systemVoiceStatus.textContent = 'Speaking a line...';
         try {
-            let report, url;
-            if (IS_TAURI) {
-                report = await tauriInvoke('test_system_voice_rust', { voice });
-                if (report.path) url = window.__TAURI__.core.convertFileSrc(report.path);
-            } else {
-                const response = await apiFetch('/api/voice/test-system', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }),
-                });
-                if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
-                report = await response.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+            const label = systemVoiceSelect.selectedOptions[0]?.textContent || voice;
+            const report = await previewOneSystemVoice(voice);
+            const said = report.ok ? `Previewed ${label}.` : report.message;
+            setVoiceStatus(said, report.ok ? 'good' : 'bad');
+            if (systemVoiceStatus) {
+                systemVoiceStatus.textContent = report.ok
+                    ? `${label} just spoke. If you heard nothing, the voice worked and the speaker did not.`
+                    : report.message;
             }
-            renderVoiceAttempts(report.attempts);
-            if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
-            await voiceEngine.playTTSAudio(url);
-            setVoiceStatus(`Previewed ${systemVoiceSelect.selectedOptions[0]?.textContent || voice}.`, 'good');
-        } catch (error) {
-            setVoiceStatus(`Preview failed: ${error.message || error}`, 'bad');
         } finally {
             if (button) button.disabled = false;
         }
@@ -7866,6 +7904,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('voice_catalogue_rust');
         const resp = await apiFetch('/api/voice/catalogue');
         if (!resp.ok) throw new Error(`voice list failed: ${resp.status}`);
+        return resp.json();
+    }
+
+    /* The voices already installed on this computer, from the operating system's own
+       speech engine. One helper rather than two call sites, because the wizard's picker
+       and the hub's list are now two views of the same list and must not drift. */
+    async function fetchSystemVoices() {
+        if (IS_TAURI) return tauriInvoke('system_voices_rust');
+        const resp = await apiFetch('/api/voice/voices');
+        if (!resp.ok) throw new Error(`system voice list failed: ${resp.status}`);
         return resp.json();
     }
 
@@ -8254,6 +8302,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const installed = soundHub.voices.filter(v => v.installed).length;
         chip(`${installed}/${soundHub.voices.length}`, 'VOICES', installed ? 'good' : 'warn');
+        const systemCount = soundHub.voices.filter(v => v.system).length;
+        if (systemCount) chip(String(systemCount), 'ON THIS PC', 'good');
 
         const named = (direction) => {
             const chosenLabel = direction === 'input'
@@ -8292,15 +8342,25 @@ document.addEventListener('DOMContentLoaded', () => {
         list.innerHTML = '';
         const voices = soundHubVisibleVoices();
 
+        /* "Offline voices" was the old title and it described the Piper catalogue. The list
+           now holds the voices this computer already has as well, which are offline in the
+           same sense but are not downloads, so the honest word for both is "Voices". */
         const title = document.getElementById('vhub-list-title');
-        if (title) title.textContent = `Offline voices (${voices.length})`;
+        if (title) title.textContent = `Voices (${voices.length})`;
 
         if (!voices.length) {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
-            empty.textContent = soundHub.loaded
-                ? 'No voice here matches that.'
-                : 'Reading the voices folder...';
+            /* An empty list has three different causes and they want three different
+               sentences: still reading, filtered to nothing, or a machine whose speech
+               engine would not answer -- which carries its own reason and is the only one
+               of the three the operator can act on. */
+            empty.textContent = !soundHub.loaded
+                ? 'Reading this computer...'
+                : (soundHub.voices.length
+                    ? 'No voice here matches that.'
+                    : (soundHub.systemNote
+                        || 'No voices on this computer yet. Install or enable the system speech engine, then press the refresh arrow.'));
             list.appendChild(empty);
             return;
         }
@@ -8326,9 +8386,11 @@ document.addEventListener('DOMContentLoaded', () => {
             name.textContent = voice.label;
             const meta = document.createElement('span');
             meta.className = 'hub-row-meta';
-            meta.textContent = voice.installed
-                ? `${voice.name} · already here`
-                : `${voice.name} · ${voice.size_hint}`;
+            meta.textContent = voice.system
+                ? `${voice.name} · on this computer`
+                : (voice.installed
+                    ? `${voice.name} · already here`
+                    : `${voice.name} · ${voice.size_hint}`);
             body.append(name, meta);
             row.appendChild(body);
 
@@ -8375,6 +8437,11 @@ document.addEventListener('DOMContentLoaded', () => {
         sub.className = 'hub-detail-sub';
         sub.textContent = voice.name;
         panel.append(name, sub);
+
+        if (voice.system) {
+            renderSystemVoiceDetail(panel, voice);
+            return;
+        }
 
         const tags = document.createElement('div');
         tags.className = 'hub-tags';
@@ -8452,6 +8519,116 @@ document.addEventListener('DOMContentLoaded', () => {
             action.appendChild(get);
         }
         panel.appendChild(action);
+    }
+
+    /* The half of the detail panel that belongs to a voice already on the machine.
+     *
+     * Deliberately the same two actions the wizard's picker has, calling the same two
+     * commands, so there is one answer to "what does previewing a voice do" rather than
+     * two implementations that will drift. Like the Piper panel above, "Use this one"
+     * fills the setting and leaves the saving to Save Changes, because this pane shares
+     * that button with every other pane. */
+    function renderSystemVoiceDetail(panel, voice) {
+        const tags = document.createElement('div');
+        tags.className = 'hub-tags';
+        const tag = (text, tone) => {
+            const el = document.createElement('span');
+            el.className = 'hub-tag';
+            if (tone) el.dataset.tone = tone;
+            el.textContent = text;
+            tags.appendChild(el);
+        };
+        tag('On this computer', 'on');
+        tag('System speech', 'pick');
+        panel.appendChild(tags);
+
+        const blurb = document.createElement('p');
+        blurb.className = 'hub-blurb';
+        blurb.textContent = 'Installed with this computer\'s own speech engine. Nothing to download, '
+            + 'and nothing said in it leaves the machine.';
+        panel.appendChild(blurb);
+
+        const action = document.createElement('div');
+        action.className = 'hub-action';
+        const note = document.createElement('span');
+        note.className = 'hub-action-size';
+        note.textContent = 'Ready to speak';
+        action.appendChild(note);
+
+        const hear = document.createElement('button');
+        hear.type = 'button';
+        hear.className = 'cyber-btn text-[11px] py-1.5 px-3';
+        hear.textContent = '▶ Preview';
+        /* The outcome is written *here*, beside the button, and only then to the hub's own
+           status box. `#vhub-status` sits under the whole voices list, several hundred
+           pixels below the fold on a 900px window -- driving this on 2026-11-30 showed a
+           press of Preview changing nothing anybody could see, because the sentence it
+           wrote was off screen. A button reports where it was pressed. */
+        const say = (text, tone) => {
+            note.textContent = text;
+            note.dataset.tone = tone || '';
+            setSoundHubStatus(text, tone);
+        };
+        hear.addEventListener('click', async () => {
+            voiceEngine.playSFX('click');
+            hear.disabled = true;
+            say(`Speaking a line in ${voice.label}...`, 'busy');
+            try {
+                const report = await previewOneSystemVoice(voice.name);
+                say(report.message, report.ok ? 'good' : 'bad');
+            } finally {
+                hear.disabled = false;
+            }
+        });
+        action.appendChild(hear);
+
+        const use = document.createElement('button');
+        use.type = 'button';
+        use.className = 'cyber-btn cyber-btn-active text-[11px] py-1.5 px-3';
+        use.textContent = '✔ Use this one';
+        use.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            const box = document.getElementById('setting-tts-system-voice');
+            if (box) box.value = voice.name;
+            const engine = document.getElementById('setting-tts-engine');
+            if (engine) engine.value = 'os';
+            say(`${voice.label} is now the system speech voice. Press Save Changes to keep it.`,
+                'good');
+        });
+        action.appendChild(use);
+        panel.appendChild(action);
+    }
+
+    /* One named voice, spoken out loud, reporting in words what happened.
+     *
+     * Separated from previewSystemVoice because the wizard's version reads the voice out of
+     * its own select and writes its outcome to the wizard's status line. Both callers want
+     * the same attempt and a sentence back; where that sentence is *shown* is the caller's
+     * business. The sentence matters: driving the wizard on 2026-11-25 produced no visible
+     * outcome at all from a press of Preview -- the audio was synthesised, this container
+     * simply had no sound card -- and a working button that says nothing is indistinguishable
+     * from a dead one. */
+    async function previewOneSystemVoice(voice) {
+        try {
+            let report, url;
+            if (IS_TAURI) {
+                report = await tauriInvoke('test_system_voice_rust', { voice });
+                if (report.path) url = window.__TAURI__.core.convertFileSrc(report.path);
+            } else {
+                const response = await apiFetch('/api/voice/test-system', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }),
+                });
+                if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
+                report = await response.json();
+                if (report.audio_url) url = API_BASE + report.audio_url;
+            }
+            renderVoiceAttempts(report.attempts);
+            if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
+            await voiceEngine.playTTSAudio(url);
+            return { ok: true, message: `That is ${voice}. If you heard nothing, the voice worked and the speaker did not.` };
+        } catch (error) {
+            return { ok: false, message: `Preview failed: ${error.message || error}` };
+        }
     }
 
     function renderSoundHubDevices() {
@@ -8705,16 +8882,46 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    /* The voices this computer can already speak in, as hub rows.
+     *
+     * The hub used to list the Piper download catalogue and nothing else, and that
+     * catalogue has been `&[]` since the model-card and dataset licences went under review
+     * on 2026-11-07. So the browser said "0/0 VOICES", "Offline voices (0)" and "Nothing to
+     * show yet" on every machine, and its two filters -- Already downloaded, Not downloaded
+     * yet -- could never match anything. Driving it on 2026-11-25 with eSpeak NG installed
+     * and 131 voices on the box produced exactly that, including after pressing the hub's
+     * own "Look at this computer again".
+     *
+     * Meanwhile the picker that worked was in the voice *wizard*, behind a button labelled
+     * "Test & fix the voice" -- a repair tool. A browser you can find that shows nothing,
+     * and a browser that works that you cannot find, is one browser too many: these rows
+     * put the system voices in the list the operator already opened. Piper entries join
+     * them again, unchanged, if that catalogue ever comes back.
+     */
+    function systemVoiceRows(data) {
+        return ((data && data.voices) || []).map(voice => ({
+            name: voice.id,
+            label: voice.label || voice.id,
+            installed: true,
+            system: true,
+        }));
+    }
+
     async function refreshSoundHub(options = {}) {
         if (!document.getElementById('vhub-list') || soundHub.loading) return;
         soundHub.loading = true;
         try {
-            const [catalogue, devices, browser] = await Promise.all([
+            const [catalogue, system, devices, browser] = await Promise.all([
                 fetchVoiceCatalogue().catch(() => null),
+                fetchSystemVoices().catch(() => null),
                 fetchAudioDevices().catch(() => null),
                 enumerateBrowserDevices(),
             ]);
-            soundHub.voices = (catalogue && catalogue.voices) || [];
+            /* System voices first: they are the ones that can be spoken in right now, and a
+               list that opens on something you would have to download first is a list that
+               opens on the wrong thing. */
+            soundHub.voices = [...systemVoiceRows(system), ...((catalogue && catalogue.voices) || [])];
+            soundHub.systemNote = (system && !system.ok && system.why) ? system.why : '';
             if (devices && devices.devices) soundHub.system = devices.devices;
             soundHub.browser = browser;
             if (!soundHub.selected && soundHub.voices.length) {
@@ -13825,6 +14032,32 @@ document.addEventListener('DOMContentLoaded', () => {
             if (windowHasIt) return;
             typeLastAnswer();
         }).catch((e) => console.warn('Could not listen for the hand-off chord', e));
+
+        /* The other direction: a question asked in the Ask window (see frontend/ask.html
+           and src-tauri/src/ask.rs). It arrives as text and is sent exactly as if it had
+           been typed into the box below -- which is the whole design of that window. The
+           same `data-solo-panel` guard applies for the same reason: an undocked panel
+           running this file must not answer it a second time.
+
+           The persona switch has already happened in Rust by the time this arrives, so all
+           that is left is to say so. It is said rather than left to be noticed, because a
+           verb pressed in a popup moving who answers is exactly the kind of change that
+           reads as the app doing something behind your back. */
+        events.listen('ask-submitted', async (event) => {
+            const { question, persona, switched } = event.payload || {};
+            if (!question) return;
+            try {
+                if (switched) {
+                    await loadSettings();
+                    const row = personaRows.get(persona);
+                    appendMessage(currentAgentName,
+                        `⚙️ Asked as ${row?.short_name || persona} — ${row?.speciality || 'a different speciality'}.`);
+                }
+                await handleSendMessage(question);
+            } catch (e) {
+                console.warn('Could not run the question from the Ask window', e);
+            }
+        }).catch((e) => console.warn('Could not listen for the Ask window', e));
     }
 
     /* The avatar's other exit: fullscreen on a spare screen (see frontend/face.html and
@@ -15109,6 +15342,12 @@ document.addEventListener('DOMContentLoaded', () => {
             setCurrentSession(await mintSession());
             switchChatTab('conversation');
             await loadChatHistory();
+            /* The point of a new conversation is to say something in it, so the box you say
+               it in takes the focus. Without this the focus stayed on whichever button was
+               pressed, which for an app whose own pitch is how quickly it can be reached is
+               one keystroke wasted every time -- and, before the push-to-talk fix above, the
+               next space went to the microphone instead of into the sentence. */
+            focusChatInput();
         } catch (err) {
             alert(`Could not start a new conversation: ${err.message || err}`);
         }

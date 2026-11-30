@@ -928,7 +928,14 @@ mod tests {
         // silent fallback is exactly how "it works offline" stops being true without
         // anyone noticing.
         let dir = std::env::temp_dir().join(format!("aether1_tts_local_{}", std::process::id()));
-        if piper_binary().is_none() {
+        /* Both halves, because `Engine::Local` falls back to the system engine (see the
+        match in generate_speech_with) and so produces audio on any machine that has
+        one. Guarding on piper alone made this a test that passed only on a container
+        with no speech at all: installing eSpeak NG -- which most Linux desktops have,
+        and which the voice wizard tells the operator to install -- failed it, and the
+        failure named local speech rather than the guard. `os_status()` is the same
+        question the Auto test above asks. */
+        if piper_binary().is_none() && os_status().is_err() {
             let err =
                 generate_speech_with(&dir, "hello", Engine::Local, None, None, None, &plain())
                     .unwrap_err();

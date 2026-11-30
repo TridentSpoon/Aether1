@@ -43,6 +43,7 @@ USAGE:
     aether1 say [TEXT]             Speak text in the companion's voice
     aether1 show | toggle          Summon (or dismiss) the HUD of a running instance
     aether1 type-answer            Type the last answer into the focused text box
+    aether1 ask                    Open the Ask window on whatever you last copied
     aether1 face                   Put the avatar fullscreen on a spare screen -- just the
                                    face and what it is doing (Esc closes it)
     aether1 --serve                Run headless as an HTTP/WebSocket server, reachable
@@ -395,6 +396,11 @@ pub enum Invocation {
     /// Wayland, where an application cannot grab a chord of its own and the compositor's
     /// keybinding has to call something instead -- the same arrangement `toggle` already has.
     TypeAnswer,
+    /// `ask`: summons the Ask window -- the small box that opens with whatever you last
+    /// copied in it (see ask.rs). Here for the same reason `type-answer` is: on Wayland the
+    /// application cannot grab a chord of its own, so the compositor's keybinding calls this
+    /// instead.
+    Ask,
     /// `lan` is the opt-in from `--serve --lan`: bind every interface instead of
     /// the loopback address, so other machines can reach the HUD.
     Serve {
@@ -1061,6 +1067,10 @@ pub fn parse(argv: &[String]) -> Invocation {
         "face" => free_text(rest).and_then(|extra| match extra {
             Some(extra) => Err(format!("face takes no arguments (got {extra:?})")),
             None => Ok(Invocation::Face),
+        }),
+        "ask" => free_text(rest.clone()).and_then(|extra| match extra {
+            Some(extra) => Err(format!("ask takes no arguments (got {extra:?})")),
+            None => Ok(Invocation::Ask),
         }),
         "show" | "toggle" => free_text(rest.clone()).and_then(|extra| match extra {
             Some(extra) => Err(format!("{command} takes no arguments (got {extra:?})")),
@@ -3315,14 +3325,15 @@ fn render_outcome(
 }
 
 /// Runs a headless invocation and returns the process exit code. `App`, `Serve`, `Window`,
-/// `Face` and `TypeAnswer` are handled by main() and are a no-op here.
+/// `Face`, `TypeAnswer` and `Ask` are handled by main() and are a no-op here.
 pub fn run(invocation: Invocation) -> i32 {
     let result = match invocation {
         Invocation::App
         | Invocation::Serve { .. }
         | Invocation::Window { .. }
         | Invocation::Face
-        | Invocation::TypeAnswer => Ok(String::new()),
+        | Invocation::TypeAnswer
+        | Invocation::Ask => Ok(String::new()),
         Invocation::Help => Ok(usage()),
         Invocation::Version => Ok(format!(
             "{} ({})",
