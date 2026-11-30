@@ -2371,6 +2371,26 @@ fn vault_graph_rust(engine: tauri::State<LlmEngine>) -> vault::reader::Graph {
     commands::vault_graph(&engine)
 }
 
+/// Rust-native equivalent of GET /api/vault/related?note=...&depth=...
+#[tauri::command(async)]
+fn vault_related_rust(
+    engine: tauri::State<LlmEngine>,
+    note: String,
+    depth: u32,
+) -> Result<vault::related::Related, String> {
+    commands::vault_related(&engine, &note, depth)
+}
+
+/// Rust-native equivalent of GET /api/vault/related?note=...&to=...
+#[tauri::command(async)]
+fn vault_between_rust(
+    engine: tauri::State<LlmEngine>,
+    note: String,
+    to: String,
+) -> Result<Vec<String>, String> {
+    commands::vault_between(&engine, &note, &to)
+}
+
 /// Rust-native equivalent of GET /api/vault/search?q=...
 #[tauri::command(async)]
 fn vault_search_rust(engine: tauri::State<LlmEngine>, query: String) -> serde_json::Value {
@@ -3743,6 +3763,8 @@ fn main() {
             vault_notes_rust,
             vault_note_rust,
             vault_graph_rust,
+            vault_related_rust,
+            vault_between_rust,
             vault_search_rust,
             graft_detect_projects_rust,
             graft_build_graph_rust,
