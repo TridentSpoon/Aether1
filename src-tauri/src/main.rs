@@ -3747,13 +3747,15 @@ fn main() {
         ));
     }
     let open_face_at_launch = matches!(invocation, cli::Invocation::Face);
+    let open_ask_at_launch = matches!(invocation, cli::Invocation::Ask);
     match invocation {
-        // `show`/`toggle`/`face` continue into the app path: the single-instance plugin
+        // `show`/`toggle`/`face`/`ask` continue into the app path: the single-instance plugin
         // below hands their argv to the already-running instance, and if there isn't one,
         // this launch becomes it.
         cli::Invocation::App
         | cli::Invocation::Window { .. }
         | cli::Invocation::Face
+        | cli::Invocation::Ask
         | cli::Invocation::TypeAnswer => {}
         // Headless HTTP mode.
         cli::Invocation::Serve { lan } => {
@@ -4418,6 +4420,14 @@ fn main() {
                 if let Err(e) = build_face_window(app.handle()) {
                     eprintln!("[AETHER1] Could not open the fullscreen face: {e}");
                 }
+            }
+
+            // `aether1 ask` started this process. Not persisted either, and for the same
+            // reason as the face: the window is a gesture, not a state. This is the path a
+            // Wayland compositor binding takes on the first press of the day, when the
+            // chord cannot reach the app because the app is not running yet.
+            if open_ask_at_launch {
+                summon_ask_window(app.handle());
             }
 
             // The Answer window comes back the way the sprite does rather than the way the

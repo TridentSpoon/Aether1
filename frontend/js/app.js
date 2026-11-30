@@ -14043,6 +14043,28 @@ document.addEventListener('DOMContentLoaded', () => {
            that is left is to say so. It is said rather than left to be noticed, because a
            verb pressed in a popup moving who answers is exactly the kind of change that
            reads as the app doing something behind your back. */
+        /* The question waits for a turn that is still streaming rather than being thrown
+           away. `handleSendMessage` returns at once when `isWaitingForResponse` is set, and
+           the Ask window has already closed and cleared its box by the time this arrives --
+           so without the wait the operator's question vanishes between two windows, which is
+           the worst thing a box over your work can do. The wait is announced, because a
+           question that has gone somewhere and not yet been answered has to be visible
+           somewhere, and it is capped: five minutes is longer than any turn this app makes,
+           and past that the honest thing is to say so and leave the text in the transcript
+           where it can be copied back out. */
+        const HUD_BUSY_LIMIT_MS = 5 * 60 * 1000;
+
+        async function waitForTheCurrentTurn() {
+            if (!isWaitingForResponse) return true;
+            appendMessage(currentAgentName,
+                '⏳ Asked while I was still answering — holding that question until this reply is done.');
+            const until = Date.now() + HUD_BUSY_LIMIT_MS;
+            while (isWaitingForResponse && Date.now() < until) {
+                await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+            return !isWaitingForResponse;
+        }
+
         events.listen('ask-submitted', async (event) => {
             const { question, persona, switched } = event.payload || {};
             if (!question) return;
@@ -14052,6 +14074,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     const row = personaRows.get(persona);
                     appendMessage(currentAgentName,
                         `⚙️ Asked as ${row?.short_name || persona} — ${row?.speciality || 'a different speciality'}.`);
+                }
+                if (!await waitForTheCurrentTurn()) {
+                    appendMessage(currentAgentName,
+                        `⚠️ That reply is still running, so this question was never asked:\n\n${question}`);
+                    return;
                 }
                 await handleSendMessage(question);
             } catch (e) {
