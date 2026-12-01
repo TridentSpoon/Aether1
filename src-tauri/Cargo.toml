@@ -53,6 +53,28 @@ axum-server = { version = "0.8.0", features = ["tls-rustls-no-provider"] }
 getrandom = "0.3"
 minisign-verify = "0.3"
 keyring = "4"
+# The vault read as a graph (vault/related.rs). An embedded in-process Cypher database --
+# no server, no account, nothing to run -- holding a derived copy of the vault's link
+# structure so "what else does this note touch?" is a traversal instead of a scan.
+#
+# Pinned, because the vault index is a cache we can rebuild at will and a change in its
+# storage format should be a decision rather than an upgrade.
+#
+# `default-features = false` drops its `parquet` snapshot codec and the Arrow stack behind
+# it. Nothing here needs parquet: the index is a throwaway cache of a markdown folder, and
+# the codec it falls back to reads and writes the same graph.
+#
+# **This is not a small dependency, and the numbers are measured rather than assumed.**
+# Release binary: 15.8 MB without it, 25.0 MB as configured here, 29.5 MB with its default
+# features. Release build: 4.5 minutes, 6.7 minutes, 10 minutes. It pulls 160 crates.
+#
+# Said plainly because the honest justification is not the traversal: N-hop and shortest-path
+# over `reader`'s own link list would be sixty lines of Rust and no megabytes at all. What
+# the 9 MB buys is the vector and BM25 indexes that come with it -- a local embedding model
+# writing into a local graph, which is the one shape of semantic memory that never sends the
+# operator's notes to anybody. If that is not where this is going, this dependency should go
+# and the walk should be written by hand.
+relate = { version = "=1.4.0", default-features = false }
 # Typing the companion's answer into somebody else's text box: the one thing in this
 # program that reaches outside its own windows. Cross-platform synthetic keyboard input --
 # SendInput on Windows, CGEvent on macOS, and on Linux the X11 protocol (`x11rb`, in Rust,

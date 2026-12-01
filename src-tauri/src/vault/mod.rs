@@ -23,6 +23,7 @@ use crate::llm::MemoryDb;
 pub mod consulted;
 pub mod curator;
 pub mod reader;
+pub mod related;
 pub mod search;
 
 /// Cuts `text` to at most `limit` *characters*, adding an ellipsis when it does.

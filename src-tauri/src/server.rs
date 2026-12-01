@@ -400,6 +400,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note))
         .route("/api/vault/graph", get(vault_graph))
+        .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
         .route("/api/vault/search", get(vault_search))
         .route("/api/settings", get(get_settings).post(save_settings))
@@ -2355,6 +2356,35 @@ async fn vault_note(
         // so a probe cannot use the difference to map the disk.
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct RelatedQuery {
+    note: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
+}
+
+/// Which notes are near this one, or how two notes connect when `to` is given.
+async fn vault_related(
+    State(state): State<AppState>,
+    Query(q): Query<RelatedQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answer = tokio::task::spawn_blocking(move || match q.to {
+        Some(ref to) if !to.trim().is_empty() => commands::vault_between(&engine, &q.note, to)
+            .map(|route| serde_json::json!({ "route": route })),
+        _ => commands::vault_related(&engine, &q.note, q.depth.unwrap_or(2))
+            .and_then(|found| serde_json::to_value(found).map_err(|e| e.to_string())),
+    })
+    .await
+    .map_err(internal_error)?
+    // A name no note matches is the caller's mistake, and the answer is the same whether
+    // the note is missing or never existed -- the same reasoning as `vault_note`.
+    .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(answer))
 }
 
 async fn vault_graph(State(state): State<AppState>) -> Json<Value> {

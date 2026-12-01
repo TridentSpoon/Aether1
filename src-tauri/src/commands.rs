@@ -1813,6 +1813,23 @@ pub fn vault_graph(engine: &LlmEngine) -> crate::vault::reader::Graph {
     crate::vault::reader::graph(engine.db())
 }
 
+/// Which notes are near this one in the vault's own link structure.
+///
+/// Backs both the `related_notes` tool and the Memories pane, so the companion and the
+/// operator are reading the same graph rather than two walks that could disagree.
+pub fn vault_related(
+    engine: &LlmEngine,
+    note: &str,
+    depth: u32,
+) -> Result<crate::vault::related::Related, String> {
+    crate::vault::related::related(engine.db(), note, depth)
+}
+
+/// How two notes connect, as the shortest chain of `[[links]]` between them.
+pub fn vault_between(engine: &LlmEngine, from: &str, to: &str) -> Result<Vec<String>, String> {
+    crate::vault::related::between(engine.db(), from, to).map(|(_, _, route)| route)
+}
+
 /// What a look over the vault found, handed to the operator rather than to the model.
 ///
 /// The same review `review_memory` gives the companion. One computation, so the Memories

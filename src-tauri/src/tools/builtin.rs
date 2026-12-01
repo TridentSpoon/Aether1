@@ -346,6 +346,65 @@ impl Tool for SearchMemory {
     }
 }
 
+// ------------------------------------------------------------ related_notes
+
+pub struct RelatedNotes;
+
+impl Tool for RelatedNotes {
+    fn name(&self) -> &'static str {
+        "related_notes"
+    }
+
+    fn description(&self) -> &'static str {
+        "Follow the [[links]] between the operator's notes. Given one note, returns the notes within a few links of it, nearest first -- the reasons behind a decision and the things it touched, which keyword search cannot find because they do not share the topic's words. Given two notes, returns the chain of links connecting them. Returns note names to read with read_file, not their contents."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "The note to start from. `profile`, `profile.md` and `projects/aether1.md` all resolve."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Optional. With this, answers how `note` and this note connect instead of what is near `note`."
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Optional, 1 to 3, default 2. How many links out to walk. 1 is only the notes that name it directly."
+                }
+            },
+            "required": ["note"]
+        })
+    }
+
+    fn mutating(&self) -> bool {
+        false
+    }
+
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let note = string_arg(args, "note")?;
+        if !crate::vault::vault_path(ctx.db).exists() {
+            return Err("there is no vault yet, so there are no links to follow".to_string());
+        }
+        if let Some(to) = args
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+        {
+            let (start, end, route) = crate::vault::related::between(ctx.db, note, to)?;
+            return Ok(Outcome::text(crate::vault::related::render_between(
+                &start, &end, &route,
+            )));
+        }
+        let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as u32;
+        let found = crate::vault::related::related(ctx.db, note, depth)?;
+        Ok(Outcome::text(crate::vault::related::render_related(&found)))
+    }
+}
+
 // ------------------------------------------------------------ search_web
 
 pub struct SearchWeb;

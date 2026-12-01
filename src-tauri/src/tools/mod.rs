@@ -305,6 +305,7 @@ pub fn registry() -> &'static Registry {
             Box::new(builtin::ListProcesses),
             Box::new(builtin::TelemetryDetail),
             Box::new(builtin::SearchMemory),
+            Box::new(builtin::RelatedNotes),
             // Procedural memory. Nothing names the installed skills anywhere else, so a
             // model that does not call this does not know they exist -- which is the
             // point: the cost is paid by the turns that use it.
