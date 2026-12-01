@@ -566,11 +566,51 @@ class VoiceAudioEngine {
                 finish();
             };
 
-            audio.play().catch(e => {
-                console.warn("Audio playback blocked or failed:", e);
-                playbackError = (e && e.message) || String(e);
-                finish();
-            });
+            /* Start the clip only once it can be played, and from its beginning.
+
+               Measured in the Tauri window (WebKitGTK) by driving a six-sentence reply:
+               calling `play()` while the element was still `waiting` made it begin already
+               part-way in. `playing` fired at currentTime 0.93, 1.11, 0.74, 1.11, 1.02 and
+               0.56 on clips of 2.54, 1.81, 6.24, 1.53, 6.31 and 3.99 seconds -- so the
+               opening of every sentence was never heard, and the 1.53 second one lost two
+               thirds of itself. The same six clips in Chromium all started at 0, which is
+               why this only ever showed up in the desktop window and why reasoning about
+               the queue never found it.
+
+               That container has no real sound card, so how much of the head start is
+               WebKitGTK and how much is a stand-in audio device is not settled. What is
+               settled is that `play()` was being called on an element that was still
+               `waiting`, and that the element did not then start at zero. Waiting for
+               `loadeddata` and pinning currentTime back to 0 costs nothing on a backend
+               that was going to start at 0 anyway. */
+            const startPlaying = () => {
+                // Belt and braces: the wait is what fixes it, and this is what makes a
+                // backend that still reports a head start play the words anyway.
+                try { if (audio.currentTime > 0.02) audio.currentTime = 0; } catch (e) {}
+                audio.play().catch(e => {
+                    console.warn("Audio playback blocked or failed:", e);
+                    playbackError = (e && e.message) || String(e);
+                    finish();
+                });
+            };
+            if (audio.readyState >= 2) {
+                startPlaying();
+            } else {
+                let started = false;
+                const begin = () => {
+                    if (started) return;
+                    started = true;
+                    audio.removeEventListener('loadeddata', begin);
+                    clearTimeout(readyTimer);
+                    startPlaying();
+                };
+                audio.addEventListener('loadeddata', begin);
+                // A clip that never says it is ready must not swallow the rest of the
+                // reply: start it anyway rather than leave the drain loop waiting for ever.
+                // `onerror` has already settled this clip if the load actually failed, and
+                // `finish` only runs once, so a late start on a dead element costs nothing.
+                const readyTimer = setTimeout(begin, 1500);
+            }
         });
     }
 

@@ -652,6 +652,97 @@ fn synthesize_cloud(voice_name: &str, text: &str, output_path: &Path) -> Result<
 ///
 /// `engine` chooses; `voice` is the cloud voice name, `local_voice` the path to an ONNX
 /// model. The two engines produce different audio for the same text, so the engine is part
+/// How much silence goes in front of every synthesized clip, and behind it.
+///
+/// Two reasons, one asked for and one defensive.
+///
+/// **Asked for.** Trident, 2026-12-01: *"it needs to breathe and assess the next sentence
+/// or 'think before it speaks'"*. The queue already leaves 140 ms between sentences
+/// (`SENTENCE_GAP_MS` in voice.js); the complaint is that a paragraph still runs together.
+/// Silence carried by the clip itself widens that seam wherever the clip is played, which
+/// a gap in one player's drain loop does not.
+///
+/// **Defensive.** `ended` is known to fire before the last sample has been heard -- the
+/// note on `finish` in voice.js is about exactly that -- so the tail pad is the margin the
+/// end of a sentence did not have. The head pad is the same argument for a media pipeline
+/// that drops a buffer while it starts up: what it drops is then silence.
+///
+/// **What is not claimed.** Driving a six-sentence reply in the Tauri window in a
+/// container showed about a second missing from every clip, but the same measurement with
+/// this padding in place recovered almost none of it, and the container has no real sound
+/// card. So the padding is not known to fix that, and that loss is not known to happen on
+/// real hardware. The six clips played whole in Chromium.
+const LEAD_IN_MS: u32 = 350;
+const LEAD_OUT_MS: u32 = 200;
+
+/// Puts silence at both ends of a RIFF/WAVE file, in place.
+///
+/// Returns `Ok(())` for anything it does not understand rather than failing: a clip that
+/// could not be padded is a clip that plays exactly as it did before this existed, and
+/// losing the sentence entirely would be a far worse trade than losing its first word.
+fn pad_wav(path: &Path, head_ms: u32, tail_ms: u32) -> Result<(), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Ok(());
+    }
+
+    // Walk the chunks rather than assuming the canonical 44-byte header: espeak-ng, Piper
+    // and `say` do not all write the same ones, and a LIST chunk before `data` would make
+    // a fixed offset silently corrupt the file.
+    let mut byte_rate: Option<u32> = None;
+    let mut data: Option<(usize, usize)> = None;
+    let mut at = 12usize;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+            as usize;
+        let body = at + 8;
+        if id == b"fmt " && body + 16 <= bytes.len() {
+            byte_rate = Some(u32::from_le_bytes([
+                bytes[body + 8],
+                bytes[body + 9],
+                bytes[body + 10],
+                bytes[body + 11],
+            ]));
+        } else if id == b"data" {
+            let end = (body + size).min(bytes.len());
+            data = Some((body, end));
+            break;
+        }
+        at = body + size + (size & 1);
+    }
+
+    let (Some(byte_rate), Some((start, end))) = (byte_rate, data) else {
+        return Ok(());
+    };
+    if byte_rate == 0 {
+        return Ok(());
+    }
+
+    let head = (byte_rate as u64 * head_ms as u64 / 1000) as usize;
+    let tail = (byte_rate as u64 * tail_ms as u64 / 1000) as usize;
+    // 8-bit PCM is unsigned, so its silence is 128 rather than 0. Every engine here writes
+    // 16-bit, but a wrong guess would be a clip that starts with a click.
+    let bits = bytes.get(34).copied().unwrap_or(16);
+    let quiet = if bits == 8 { 0x80u8 } else { 0x00u8 };
+
+    let mut out = Vec::with_capacity(bytes.len() + head + tail);
+    out.extend_from_slice(&bytes[..start]);
+    out.extend(std::iter::repeat(quiet).take(head));
+    out.extend_from_slice(&bytes[start..end]);
+    out.extend(std::iter::repeat(quiet).take(tail));
+    out.extend_from_slice(&bytes[end..]);
+
+    // The two sizes that now disagree with the file: the data chunk's, and RIFF's own.
+    let data_size = (end - start + head + tail) as u32;
+    out[start - 4..start].copy_from_slice(&data_size.to_le_bytes());
+    let riff_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    std::fs::write(path, &out).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 /// of the cache key -- otherwise switching engines would keep replaying the old voice.
 pub fn generate_speech_reporting(
     cache_dir: &Path,
@@ -698,6 +789,7 @@ pub fn generate_speech_reporting(
             return Ok(output_path);
         }
         synthesize_local(&binary, &voice_model, &clean_text, &output_path)?;
+        pad_wav(&output_path, LEAD_IN_MS, LEAD_OUT_MS)?;
         Ok(output_path)
     };
 
@@ -724,6 +816,7 @@ pub fn generate_speech_reporting(
             return Ok(output_path);
         }
         synthesize_os(&clean_text, &output_path, system_voice)?;
+        pad_wav(&output_path, LEAD_IN_MS, LEAD_OUT_MS)?;
         Ok(output_path)
     };
 
@@ -832,6 +925,83 @@ pub fn generate_speech_with(
 
 #[cfg(test)]
 mod tests {
+
+    /// A 16-bit mono WAV, built by hand so the test owns every byte it then checks.
+    fn one_second_of_wav(rate: u32) -> Vec<u8> {
+        let byte_rate = rate * 2;
+        let data = vec![0x11u8; byte_rate as usize];
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes()); // block align
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    /// The padding is silence at both ends and the sample data in between, with both
+    /// length fields telling the truth afterwards -- a wrong RIFF size is a clip some
+    /// players refuse and others play as noise.
+    #[test]
+    fn padding_adds_silence_at_both_ends_and_fixes_the_sizes() {
+        let dir = std::env::temp_dir().join(format!("aether1_pad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.wav");
+        let before = one_second_of_wav(16_000);
+        std::fs::write(&path, &before).unwrap();
+
+        pad_wav(&path, 350, 200).unwrap();
+        let after = std::fs::read(&path).unwrap();
+
+        // 0.55 s at 32_000 bytes a second.
+        let added = 32_000 * 550 / 1000;
+        assert_eq!(
+            after.len(),
+            before.len() + added,
+            "padded by the wrong amount"
+        );
+
+        let riff = u32::from_le_bytes(after[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff, after.len() - 8, "RIFF size must match the file");
+
+        let data_at = after.len() - (32_000 + added);
+        let data_size = u32::from_le_bytes(after[data_at - 4..data_at].try_into().unwrap());
+        assert_eq!(data_size as usize, 32_000 + added, "data size must match");
+
+        let head = 32_000 * 350 / 1000;
+        assert!(
+            after[data_at..data_at + head].iter().all(|b| *b == 0),
+            "head is silent"
+        );
+        assert!(after[data_at + head] == 0x11, "the samples survive");
+        assert!(after[after.len() - 1] == 0, "tail is silent");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Anything that is not a WAV this understands is left exactly as it was: a clip that
+    /// could not be padded must still be a clip that plays.
+    #[test]
+    fn padding_leaves_what_it_does_not_understand_alone() {
+        let dir = std::env::temp_dir().join(format!("aether1_pad_skip_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp3");
+        let before =
+            b"ID3\x03not a riff file at all, but long enough to get past the length check".to_vec();
+        std::fs::write(&path, &before).unwrap();
+
+        pad_wav(&path, 350, 200).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), before, "left untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
     use super::*;
 
     /// Every character PowerShell treats as a closing single quote is doubled, so none of
