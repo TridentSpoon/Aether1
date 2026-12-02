@@ -602,6 +602,12 @@ class VoiceAudioEngine {
                     started = true;
                     audio.removeEventListener('loadeddata', begin);
                     clearTimeout(readyTimer);
+                    // The clip can be cut while it is still loading -- a new question, the
+                    // hush button, or simply the next sentence -- and the cut cannot reach
+                    // a listener it does not know about. Starting here anyway would play a
+                    // superseded sentence over whatever took the speaker, from an element
+                    // `cutCurrentClip` has already let go of.
+                    if (settled || claim !== this.playClaim) return;
                     startPlaying();
                 };
                 audio.addEventListener('loadeddata', begin);

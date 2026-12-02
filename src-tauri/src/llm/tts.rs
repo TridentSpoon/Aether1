@@ -691,6 +691,7 @@ fn pad_wav(path: &Path, head_ms: u32, tail_ms: u32) -> Result<(), String> {
     // and `say` do not all write the same ones, and a LIST chunk before `data` would make
     // a fixed offset silently corrupt the file.
     let mut byte_rate: Option<u32> = None;
+    let mut block_align: Option<u16> = None;
     let mut data: Option<(usize, usize)> = None;
     let mut at = 12usize;
     while at + 8 <= bytes.len() {
@@ -705,6 +706,7 @@ fn pad_wav(path: &Path, head_ms: u32, tail_ms: u32) -> Result<(), String> {
                 bytes[body + 10],
                 bytes[body + 11],
             ]));
+            block_align = Some(u16::from_le_bytes([bytes[body + 12], bytes[body + 13]]));
         } else if id == b"data" {
             let end = (body + size).min(bytes.len());
             data = Some((body, end));
@@ -720,8 +722,18 @@ fn pad_wav(path: &Path, head_ms: u32, tail_ms: u32) -> Result<(), String> {
         return Ok(());
     }
 
-    let head = (byte_rate as u64 * head_ms as u64 / 1000) as usize;
-    let tail = (byte_rate as u64 * tail_ms as u64 / 1000) as usize;
+    // Rounded down to whole frames. espeak-ng writes 22_050 Hz 16-bit mono, so its byte
+    // rate is 44_100 and 350 ms of it is 15_435 bytes -- an odd number. Inserting that
+    // many bytes would shift every sample that follows by one byte, and a 16-bit stream
+    // read half a sample out is not quiet speech, it is loud noise. macOS `say` is asked
+    // for `LEI16@22050` explicitly, so it lands on the same arithmetic.
+    let frame = block_align.filter(|a| *a > 0).unwrap_or(1) as usize;
+    let whole = |ms: u32| -> usize {
+        let bytes = (byte_rate as u64 * ms as u64 / 1000) as usize;
+        bytes - (bytes % frame)
+    };
+    let head = whole(head_ms);
+    let tail = whole(tail_ms);
     // 8-bit PCM is unsigned, so its silence is 128 rather than 0. Every engine here writes
     // 16-bit, but a wrong guess would be a clip that starts with a click.
     let bits = bytes.get(34).copied().unwrap_or(16);
@@ -729,9 +741,9 @@ fn pad_wav(path: &Path, head_ms: u32, tail_ms: u32) -> Result<(), String> {
 
     let mut out = Vec::with_capacity(bytes.len() + head + tail);
     out.extend_from_slice(&bytes[..start]);
-    out.extend(std::iter::repeat(quiet).take(head));
+    out.extend(std::iter::repeat_n(quiet, head));
     out.extend_from_slice(&bytes[start..end]);
-    out.extend(std::iter::repeat(quiet).take(tail));
+    out.extend(std::iter::repeat_n(quiet, tail));
     out.extend_from_slice(&bytes[end..]);
 
     // The two sizes that now disagree with the file: the data chunk's, and RIFF's own.
@@ -982,6 +994,41 @@ mod tests {
         );
         assert!(after[data_at + head] == 0x11, "the samples survive");
         assert!(after[after.len() - 1] == 0, "tail is silent");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The rate every engine here actually writes, and the one where the arithmetic bites:
+    /// 350 ms of 22_050 Hz 16-bit mono is 15_435 bytes, an odd number, and inserting that
+    /// many would shift every sample a byte along and turn the sentence into noise. The
+    /// 16_000 Hz fixture above cannot catch this -- its padding is even either way.
+    #[test]
+    fn padding_lands_on_whole_frames_at_the_rate_the_engines_use() {
+        let dir = std::env::temp_dir().join(format!("aether1_pad_22k_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.wav");
+        let before = one_second_of_wav(22_050);
+        std::fs::write(&path, &before).unwrap();
+
+        pad_wav(&path, 350, 200).unwrap();
+        let after = std::fs::read(&path).unwrap();
+
+        let added = after.len() - before.len();
+        assert_eq!(
+            added % 2,
+            0,
+            "padding must be a whole number of 16-bit frames"
+        );
+        // 15_435 and 8_820 rounded down to even: 15_434 + 8_820.
+        assert_eq!(added, 15_434 + 8_820, "rounded down, not up or off");
+
+        let data_at = after.len() - (44_100 + added);
+        let head = 15_434;
+        assert_eq!(
+            &after[data_at + head..data_at + head + 4],
+            &[0x11, 0x11, 0x11, 0x11],
+            "the samples must still start on a frame boundary"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
