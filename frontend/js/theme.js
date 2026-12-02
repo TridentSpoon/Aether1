@@ -5,10 +5,15 @@
  * Eight words, eight blocks, and no way to have a ninth without writing a ninth block. It is
  * now two independent choices instead:
  *
- *   mode    solar | eclipse | cyberpunk
+ *   mode    solar | eclipse | cyberpunk | goth | steampunk | retro
  *           Decides the chrome. Solar and Eclipse are flat window shells modelled on Windows
- *           11; Cyberpunk keeps the scanlines, corner brackets, grid backdrop and neon glow.
- *           Chosen in CSS, via the data-theme attribute on <html>.
+ *           11; Cyberpunk keeps the scanlines, corner brackets, grid backdrop and neon glow;
+ *           Goth, Steampunk and Retro are the flat shell with a character laid over it -- a
+ *           serif and a hard corner, brass and walnut, aged paper and a hard-offset shadow.
+ *           Chosen in CSS, via the data-theme attribute on <html>, alongside data-chrome
+ *           ("lit" or "flat") and data-ground ("light" or "dark") so that a rule which is
+ *           really about the chrome family or about the lightness of the page does not have
+ *           to list every mode by name -- see CHARACTER below and A1theme.css.
  *
  *   colours background, main, highlight
  *           Three values, set as custom properties on <html>, from which every other colour
@@ -58,7 +63,7 @@
 
     const STORAGE_KEY = 'aether_theme';
     const LEGACY_KEY = 'aether_color_theme';   // the single-word themes this replaced
-    const MODES = ['solar', 'eclipse', 'cyberpunk'];
+    const MODES = ['solar', 'eclipse', 'cyberpunk', 'goth', 'steampunk', 'retro'];
 
     /* Not a mode. It is the value the fourth button in the mode row sends to setMode, meaning
        "stop choosing and follow the desktop", and it is never stored and never painted -- what
@@ -71,14 +76,40 @@
        eclipse -- every stored state and every data-theme attribute uses those -- but the
        two presets that draw them were always called Daylight and Midnight, and that is
        what they are called out loud now, in one place rather than two. */
-    const MODE_LABELS = { solar: 'Daylight', eclipse: 'Midnight', cyberpunk: 'Cyberpunk', system: 'Desktop' };
-    const DEFAULT_PRESET = { solar: 'solar', eclipse: 'eclipse', cyberpunk: 'halcy' };
+    const MODE_LABELS = {
+        solar: 'Daylight', eclipse: 'Midnight', cyberpunk: 'Cyberpunk',
+        goth: 'Goth', steampunk: 'Steampunk', retro: 'Retro',
+        system: 'Desktop'
+    };
+    const DEFAULT_PRESET = {
+        solar: 'solar', eclipse: 'eclipse', cyberpunk: 'halcy',
+        goth: 'goth', steampunk: 'steampunk', retro: 'retro'
+    };
+
+    /* One line per mode, shown at the top of the theme pane: what you are choosing, in the
+       terms somebody picking it would use. Here rather than in app.js because it belongs with
+       the labels -- a mode added without one shows no lede, which is a gap rather than a
+       wrong sentence. */
+    const MODE_LEDE = {
+        solar: 'The flat window shell in daylight, with an accent of your choosing.',
+        eclipse: 'The flat window shell after dark, with an accent of your choosing.',
+        cyberpunk: 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.',
+        goth: 'Near-black with a violet cast, oxblood and bone. A serif, corners that come to a point, and the edges of the window going dark.',
+        steampunk: 'Walnut, brass and patinated copper. A book serif, a softer corner, and a rivet at each corner of every panel.',
+        retro: 'Aged paper, rust and deep teal. A typewriter face, square corners, and a shadow printed rather than cast.'
+    };
 
     /* What a mode lets you change.
      *
      * Cyberpunk is the mode that is *made* of its colours: the ground is part of the look, the
      * washes, grid and scanlines are drawn out of it, and a near-black with a blue cast is as
      * much the theme as the cyan on top of it. All three are yours there.
+     *
+     * Goth, Steampunk and Retro are drawn the same way as the two flat modes and for the same
+     * reason. A Goth on a cream page is not a dark theme with a taste for the macabre, it is a
+     * mistake; Retro's aged paper is the whole of why rust and deep teal read as a 1980s manual
+     * rather than as two colours. So those three hand over their accents and keep their ground,
+     * which falls out of groundIsFixed below rather than needing a case of its own.
      *
      * Daylight and Midnight are not palettes, they are the light and the dark window shell --
      * a near-white page and a near-black one, drawn the way they were designed. Letting the
@@ -327,6 +358,33 @@
         return presetColours(DEFAULT_PRESET[mode] || 'halcy');
     }
 
+    /* Every palette drawn *for* this shell. Steampunk has four -- brass, pewter and cobalt,
+       orichalcum, emerald and gold -- and the engine has to be able to tell those from a
+       cyberpunk palette worn as accents, because the two are offered on different terms:
+       a palette of the shell's own brings its ground, a borrowed one brings only its two
+       accents. See renderThemePalette in app.js. */
+    function presetsFor(mode) {
+        return presets().filter((p) => p.mode === mode);
+    }
+
+    /* May this ground be stored for this mode?
+     *
+     * groundIsFixed says the ground is not the operator's to pick, and that is still true:
+     * the pickers never offer it. It was enforced by replacing any stored background with
+     * the mode's default, which was right while each of those modes had exactly one palette
+     * and wrong the moment one had four -- it scrubbed Emerald's green-black back to walnut
+     * on the next read, so the colourway survived until the window was reopened and then
+     * quietly became brass.
+     *
+     * So the rule is narrowed to what it was always for: the ground must be one the shell was
+     * drawn with. A hand-edited or inherited background that matches none of them still falls
+     * back, which is the case that mattered -- a stored ground from a build where the pickers
+     * did offer it. */
+    function groundAllowedFor(mode, background) {
+        if (!groundIsFixed(mode)) return true;
+        return presetsFor(mode).some((p) => p.background === background);
+    }
+
     /* The tone between main and highlight. Presets spell theirs out because they were tuned by
        eye; a pair of hand-picked colours gets the midpoint, which is what "between" means when
        nobody has an opinion. */
@@ -401,6 +459,157 @@
 
     // ---- deriving the stylesheet's variables ---------------------------------------------
 
+    /* Goth's lace.
+     *
+     * A scalloped band with eyelet holes punched through it, drawn once as an SVG and worn as
+     * a border-image so that one picture does all four edges and both of every corner. The
+     * band spans the full 216 and the slice is 72, which is two scallops -- an exact division,
+     * so `round` tiles it along an edge of any length without a half scallop at the end.
+     *
+     * Drawn, not photographed, for two reasons: an image file would be a binary blob in a
+     * repository of text, and a fixed one could not follow the theme. This one takes the
+     * companion accent for the thread colour, so lace over a palette somebody swapped in is
+     * still that palette's lace.
+     *
+     * Black lace on a near-black page is invisible, which is the whole problem with the idea.
+     * What makes it read is the thread: the fill is black at half alpha, so it darkens the
+     * ground it lies on, and the outline -- scallops and eyelet rims alike -- is the companion
+     * at low alpha, which is the pale line the eye actually follows. Turn the stroke off and
+     * the lace disappears; that is the test that it is doing the work.
+     *
+     * The `#` in a hex colour ends a data URI's path, so the string is encoded rather than
+     * interpolated raw.
+     */
+    function laceImage(thread) {
+        /* One edge band, 216 wide and 72 deep, outer edge at y=0. Six scallops of radius 18
+           bulge inward off a solid strip; two eyelets sit above each pair. The path is one
+           shape with fill-rule evenodd, so the eyelet circles are holes in it rather than
+           discs on top of it. */
+        let edge = 'M0 0H216V40';
+        for (let x = 216 - 36; x >= 0; x -= 36) edge += `A18 18 0 0 1 ${x} 40`;
+        edge += 'Z';
+        for (let x = 18; x < 216; x += 36) {
+            edge += `M${x} 20m-5 0a5 5 0 1 0 10 0a5 5 0 1 0-10 0`;
+        }
+        /* The fill thins towards the inside. The outer strip lies in the window's margin
+           where there is usually nothing behind it, but the scallop tips reach furthest in
+           and are the part most likely to land on a label in the top bar or the chin. The
+           thread does not thin, so the pattern still reads all the way down -- what fades is
+           only the shadow it casts on whatever is underneath. */
+        const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 216 216">' +
+            '<defs>' +
+            '<linearGradient id="f" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="58">' +
+            '<stop offset="0" stop-color="#000000" stop-opacity="0.5"/>' +
+            '<stop offset="0.55" stop-color="#000000" stop-opacity="0.4"/>' +
+            '<stop offset="1" stop-color="#000000" stop-opacity="0.12"/>' +
+            '</linearGradient>' +
+            '<g id="e">' +
+            `<path fill="url(#f)" fill-rule="evenodd" stroke="${thread}" ` +
+            'stroke-opacity="0.32" stroke-width="1" d="' + edge + '"/>' +
+            '</g></defs>' +
+            '<use href="#e"/>' +
+            '<use href="#e" transform="rotate(90 108 108)"/>' +
+            '<use href="#e" transform="rotate(180 108 108)"/>' +
+            '<use href="#e" transform="rotate(270 108 108)"/>' +
+            '</svg>';
+        return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+    }
+
+    /* The three later shells.
+     *
+     * Each is the flat chrome with a character laid over it rather than a fourth, fifth and
+     * sixth set of surfaces written out in full: they agree with Daylight and Midnight about
+     * what a panel *is* -- a shade lifted off the ground, separated by lightness -- and differ
+     * in the borders, the shadow and the washes, which is where a look actually lives. Each
+     * function returns only what it changes, so a fix to the flat chrome reaches all three.
+     *
+     * None of them touch --text-*: those are worked out above from the ground and run through
+     * readable(), which is the one part of this file that must not be a matter of taste.
+     *
+     * No `inset` and no bare colour in the glow variables. --glow-cyan is read as a text-shadow
+     * in two places and as a shadow *colour* in a third, so a value that is only valid as a
+     * box-shadow silently drops those declarations. */
+    const CHARACTER = {
+        /* Oxblood on a near-black with a violet cast. The light is low and comes from
+           nowhere: no lit edges, a deep soft shadow under everything, and a bone-coloured
+           hairline so a panel edge is a line of light rather than a glow. */
+        /* The panel is barely lifted -- 12% against the ground where Midnight's is 32% --
+           and the separation is carried by the bone hairline instead. That is the look, and
+           it is also what makes the accent readable: oxblood is a low-luminance colour, it
+           clears ACCENT_CONTRAST against this ground with nothing to spare, and every step
+           the panel is raised comes straight off the margin. Measured on the panel rather
+           than the ground: ink 14.0:1, labels 4.7:1, the accent 4.5:1. Raise the floor to 16
+           and the accent lands at 4.0, which is the whole of why it is 9. */
+        goth: ({ background, main, highlight }) => ({
+            '--bg-panel': rgba(mix(raise(background, 1.0, 9), highlight, 0.03), 0.92),
+            '--bg-panel-solid': rgba(mix(raise(background, 1.0, 9), highlight, 0.03), 0.96),
+            '--bg-panel-hover': mix(raise(background, 1.0, 18), highlight, 0.04),
+            '--border-neon': rgba(highlight, 0.26),
+            '--glow-cyan': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--glow-purple': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--glow-green': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--viewport-bg': raise(background, 0.5, 0),
+            '--viewport-glow': rgba(main, 0.30),
+            '--bg-wash-main': rgba(main, 0.07),
+            '--bg-wash-highlight': rgba(highlight, 0.04),
+            '--tint-main': rgba(main, 0.14),
+            /* Nothing in Goth is rounded. A pointed corner is half of what the word means,
+               and it is the detail that separates it from Midnight with a red accent. */
+            '--radius-panel': '0px',
+            '--radius-control': '0px',
+            '--lace-image': laceImage(highlight)
+        }),
+        /* Walnut, brass and patinated copper. Surfaces are warmed by the accent itself rather
+           than by a second brown, so a brass that somebody has swapped for copper or gunmetal
+           takes the panels with it. The border is the strongest of the three because brass on
+           wood is a visible fitting, not a hairline. */
+        steampunk: ({ background, main, highlight }) => ({
+            '--bg-panel': rgba(mix(raise(background, 1.0, 12), main, 0.05), 0.92),
+            '--bg-panel-solid': rgba(mix(raise(background, 1.0, 12), main, 0.05), 0.96),
+            '--bg-panel-hover': mix(raise(background, 1.0, 22), main, 0.06),
+            '--border-neon': rgba(main, 0.30),
+            '--glow-cyan': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--glow-purple': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--glow-green': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--viewport-bg': raise(background, 0.55, 0),
+            '--viewport-glow': rgba(main, 0.30),
+            '--bg-wash-main': rgba(main, 0.08),
+            '--bg-wash-highlight': rgba(highlight, 0.05),
+            '--tint-main': rgba(main, 0.13),
+            /* Brass fittings are cast and filed, not stamped: a little softer than the flat
+               shells rather than square. */
+            '--radius-panel': '6px',
+            '--radius-control': '4px'
+        }),
+        /* Aged paper, rust and deep teal, with the shadow a hard offset block rather than a
+           blur -- the one detail that reads as printed rather than rendered. Panels are paper
+           lifted off paper, so they are mixed toward white rather than tinted. */
+        retro: ({ background, main }) => ({
+            '--bg-panel': rgba(mix(background, '#ffffff', 0.50), 0.96),
+            '--bg-panel-solid': rgba(mix(background, '#ffffff', 0.50), 0.98),
+            '--bg-panel-hover': mix(background, '#ffffff', 0.78),
+            '--border-neon': rgba(mix(background, '#000000', 0.78), 0.55),
+            '--glow-cyan': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--glow-purple': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--glow-green': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--viewport-bg': '#2b2a26',
+            '--viewport-glow': rgba(main, 0.25),
+            '--tint-main': rgba(main, 0.10),
+            /* Square, like everything drawn before a GUI could afford an antialiased
+               corner. */
+            '--radius-panel': '0px',
+            '--radius-control': '0px'
+        })
+    };
+
+    /* Which family of chrome a mode wears. Published as data-chrome so the stylesheet can say
+       "every flat shell" in one selector instead of naming five modes and forgetting the
+       sixth the next time one is added. */
+    function chromeFor(mode) {
+        return mode === 'cyberpunk' ? 'lit' : 'flat';
+    }
+
     /* One background, one main, one highlight in; every colour the stylesheet reads out. This
        is the whole reason the eight CSS blocks could go: they were eight hand-written answers
        to this function. */
@@ -422,6 +631,23 @@
                word somebody has to read. */
             '--text-accent': readable(main, background, ACCENT_CONTRAST),
             '--text-highlight': readable(highlight, background, ACCENT_CONTRAST),
+            /* The ink for a label reversed out *of* the accent -- a selected button, a filled
+               chip. Decided by the accent itself rather than by the mode, which is the only
+               way it can be right for a colour somebody mixed themselves: Daylight's #0067c0
+               needs white on it and Midnight's #60cdff needs near-black, and the mode tells
+               you nothing about which of those a custom accent is.
+
+               Measured rather than judged by eye. isLight() -- perceived brightness, the
+               question "does this look light" -- gets this wrong for a saturated blue or
+               red, because the two questions cross over at different places: Azure #0088ff
+               looks dark and still reads better under near-black (4.89:1) than under white
+               (3.52:1), and Ember, Magenta, Violet and Crimson are the same story. So both
+               candidates are measured against the accent and the better one wins, which is
+               what readable() does for every other piece of text in this file.
+
+               Near-black rather than black, to match the ink used everywhere else on a
+               light surface. */
+            '--text-on-accent': contrast('#1b1b1b', main) >= contrast('#ffffff', main) ? '#1b1b1b' : '#ffffff',
             /* The quiet half of the text -- labels, captions, units -- is the ink faded
                towards the ground. How far it can fade before it stops being readable is not
                the same in both directions. On a dark ground 45% lands around 6:1 against it,
@@ -486,8 +712,20 @@
                 '--bg-grid-color': 'transparent',
                 '--bg-wash-main': 'transparent',
                 '--bg-wash-highlight': 'transparent',
-                '--tint-main': light ? rgba(main, 0.06) : rgba(main, 0.10)
+                '--tint-main': light ? rgba(main, 0.06) : rgba(main, 0.10),
+                /* How round the window furniture is. A number rather than a rule written
+                   into each surface, because "is this shell rounded" is one decision and it
+                   was being made thirty times -- which is why a mode could be square in its
+                   panels and still rounded in its buttons, chips, fields and slide-outs.
+                   Windows 11 rounds, so the two flat shells do; the three below each have
+                   their own answer. Cyberpunk never reads these: its chrome is the
+                   stylesheet's default and these only reach [data-chrome="flat"] rules. */
+                '--radius-panel': '8px',
+                '--radius-control': '4px'
             });
+        }
+        if (CHARACTER[mode]) {
+            Object.assign(vars, CHARACTER[mode]({ background, main, highlight, mid, light }));
         }
         return vars;
     }
@@ -499,9 +737,16 @@
     function paint(doc, mode, colours) {
         const root = doc.documentElement;
         root.setAttribute('data-theme', mode);
+        root.setAttribute('data-chrome', chromeFor(mode));
+        /* Read off the ground that will actually be painted rather than declared by the mode,
+           the same way every other light-or-dark decision in this file is made -- so a
+           Cyberpunk dragged light by the depth slider, or a mode added later, gets the right
+           answer without the stylesheet learning its name. */
+        const light = isLight(derive(colours).background);
+        root.setAttribute('data-ground', light ? 'light' : 'dark');
         const vars = variablesFor(mode, colours);
         Object.keys(vars).forEach((name) => root.style.setProperty(name, vars[name]));
-        root.style.colorScheme = isLight(derive(colours).background) ? 'light' : 'dark';
+        root.style.colorScheme = light ? 'light' : 'dark';
     }
 
     // ---- what is stored -----------------------------------------------------------------
@@ -531,8 +776,9 @@
             state.colours[mode] = {
                 /* Not merely un-editable: a background stored for Daylight or Midnight by an
                    older build is replaced by the designed one here, so the rule holds for what
-                   is painted and not only for what the pickers offer. */
-                background: groundIsFixed(mode) ? defaultColours(mode).background : c.background,
+                   is painted and not only for what the pickers offer. A ground that is one of
+                   the shell's own drawn colourways is kept -- see groundAllowedFor. */
+                background: groundAllowedFor(mode, c.background) ? c.background : defaultColours(mode).background,
                 main: c.main,
                 highlight: c.highlight,
                 saturation: clampNumber(c.saturation, 0, 100, SATURATION_DEFAULT),
@@ -937,6 +1183,9 @@
     global.Aether1Theme = {
         MODES: MODES,
         MODE_LABELS: MODE_LABELS,
+        MODE_LEDE: MODE_LEDE,
+        DEFAULT_PRESET: DEFAULT_PRESET,
+        presetsFor: presetsFor,
         STORAGE_KEY: STORAGE_KEY,
         presets: presets,
         preset: preset,
