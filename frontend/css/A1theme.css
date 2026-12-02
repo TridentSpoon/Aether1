@@ -393,10 +393,32 @@
   pointer-events: none;
 }
 
+/* The window's content is inset by exactly the depth of the lace, so the lace lies on bare
+   ground rather than over the top bar's chips and the chin's readings. A trim is something
+   the page sits inside; overlapping it was the lace covering the window rather than framing
+   it.
+
+   The padding is on <body>, which is the flex column everything else is a child of, so the
+   header, the shell row and the chin all come in together and no inner layout has to know.
+   body is already height:100vh/width:100vw and the sheet sets box-sizing: border-box
+   globally, so this takes the padding out of the window rather than adding to it.
+
+   The one thing it costs: the top bar is the title bar, and the strip above it is now bare
+   ground, which is not draggable. The bar itself still is, and resizing is unaffected --
+   #window-resize-grips are position: fixed at the window's real edges, under lace that is
+   pointer-events: none. */
+[data-theme="goth"] body {
+  padding: 30px;
+}
+
 /* A narrow window is mostly edges, and lace at full depth on one closes in. */
 @media (max-width: 900px) {
   [data-theme="goth"] .vignette::before {
     border-width: 26px;
+  }
+
+  [data-theme="goth"] body {
+    padding: 26px;
   }
 }
 
