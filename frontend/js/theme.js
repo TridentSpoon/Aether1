@@ -358,6 +358,33 @@
         return presetColours(DEFAULT_PRESET[mode] || 'halcy');
     }
 
+    /* Every palette drawn *for* this shell. Steampunk has four -- brass, pewter and cobalt,
+       orichalcum, emerald and gold -- and the engine has to be able to tell those from a
+       cyberpunk palette worn as accents, because the two are offered on different terms:
+       a palette of the shell's own brings its ground, a borrowed one brings only its two
+       accents. See renderThemePalette in app.js. */
+    function presetsFor(mode) {
+        return presets().filter((p) => p.mode === mode);
+    }
+
+    /* May this ground be stored for this mode?
+     *
+     * groundIsFixed says the ground is not the operator's to pick, and that is still true:
+     * the pickers never offer it. It was enforced by replacing any stored background with
+     * the mode's default, which was right while each of those modes had exactly one palette
+     * and wrong the moment one had four -- it scrubbed Emerald's green-black back to walnut
+     * on the next read, so the colourway survived until the window was reopened and then
+     * quietly became brass.
+     *
+     * So the rule is narrowed to what it was always for: the ground must be one the shell was
+     * drawn with. A hand-edited or inherited background that matches none of them still falls
+     * back, which is the case that mattered -- a stored ground from a build where the pickers
+     * did offer it. */
+    function groundAllowedFor(mode, background) {
+        if (!groundIsFixed(mode)) return true;
+        return presetsFor(mode).some((p) => p.background === background);
+    }
+
     /* The tone between main and highlight. Presets spell theirs out because they were tuned by
        eye; a pair of hand-picked colours gets the midpoint, which is what "between" means when
        nobody has an opinion. */
@@ -432,6 +459,63 @@
 
     // ---- deriving the stylesheet's variables ---------------------------------------------
 
+    /* Goth's lace.
+     *
+     * A scalloped band with eyelet holes punched through it, drawn once as an SVG and worn as
+     * a border-image so that one picture does all four edges and both of every corner. The
+     * band spans the full 216 and the slice is 72, which is two scallops -- an exact division,
+     * so `round` tiles it along an edge of any length without a half scallop at the end.
+     *
+     * Drawn, not photographed, for two reasons: an image file would be a binary blob in a
+     * repository of text, and a fixed one could not follow the theme. This one takes the
+     * companion accent for the thread colour, so lace over a palette somebody swapped in is
+     * still that palette's lace.
+     *
+     * Black lace on a near-black page is invisible, which is the whole problem with the idea.
+     * What makes it read is the thread: the fill is black at half alpha, so it darkens the
+     * ground it lies on, and the outline -- scallops and eyelet rims alike -- is the companion
+     * at low alpha, which is the pale line the eye actually follows. Turn the stroke off and
+     * the lace disappears; that is the test that it is doing the work.
+     *
+     * The `#` in a hex colour ends a data URI's path, so the string is encoded rather than
+     * interpolated raw.
+     */
+    function laceImage(thread) {
+        /* One edge band, 216 wide and 72 deep, outer edge at y=0. Six scallops of radius 18
+           bulge inward off a solid strip; two eyelets sit above each pair. The path is one
+           shape with fill-rule evenodd, so the eyelet circles are holes in it rather than
+           discs on top of it. */
+        let edge = 'M0 0H216V40';
+        for (let x = 216 - 36; x >= 0; x -= 36) edge += `A18 18 0 0 1 ${x} 40`;
+        edge += 'Z';
+        for (let x = 18; x < 216; x += 36) {
+            edge += `M${x} 20m-5 0a5 5 0 1 0 10 0a5 5 0 1 0-10 0`;
+        }
+        /* The fill thins towards the inside. The outer strip lies in the window's margin
+           where there is usually nothing behind it, but the scallop tips reach furthest in
+           and are the part most likely to land on a label in the top bar or the chin. The
+           thread does not thin, so the pattern still reads all the way down -- what fades is
+           only the shadow it casts on whatever is underneath. */
+        const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 216 216">' +
+            '<defs>' +
+            '<linearGradient id="f" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="58">' +
+            '<stop offset="0" stop-color="#000000" stop-opacity="0.5"/>' +
+            '<stop offset="0.55" stop-color="#000000" stop-opacity="0.4"/>' +
+            '<stop offset="1" stop-color="#000000" stop-opacity="0.12"/>' +
+            '</linearGradient>' +
+            '<g id="e">' +
+            `<path fill="url(#f)" fill-rule="evenodd" stroke="${thread}" ` +
+            'stroke-opacity="0.32" stroke-width="1" d="' + edge + '"/>' +
+            '</g></defs>' +
+            '<use href="#e"/>' +
+            '<use href="#e" transform="rotate(90 108 108)"/>' +
+            '<use href="#e" transform="rotate(180 108 108)"/>' +
+            '<use href="#e" transform="rotate(270 108 108)"/>' +
+            '</svg>';
+        return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+    }
+
     /* The three later shells.
      *
      * Each is the flat chrome with a character laid over it rather than a fourth, fifth and
@@ -469,7 +553,12 @@
             '--viewport-glow': rgba(main, 0.30),
             '--bg-wash-main': rgba(main, 0.07),
             '--bg-wash-highlight': rgba(highlight, 0.04),
-            '--tint-main': rgba(main, 0.14)
+            '--tint-main': rgba(main, 0.14),
+            /* Nothing in Goth is rounded. A pointed corner is half of what the word means,
+               and it is the detail that separates it from Midnight with a red accent. */
+            '--radius-panel': '0px',
+            '--radius-control': '0px',
+            '--lace-image': laceImage(highlight)
         }),
         /* Walnut, brass and patinated copper. Surfaces are warmed by the accent itself rather
            than by a second brown, so a brass that somebody has swapped for copper or gunmetal
@@ -487,7 +576,11 @@
             '--viewport-glow': rgba(main, 0.30),
             '--bg-wash-main': rgba(main, 0.08),
             '--bg-wash-highlight': rgba(highlight, 0.05),
-            '--tint-main': rgba(main, 0.13)
+            '--tint-main': rgba(main, 0.13),
+            /* Brass fittings are cast and filed, not stamped: a little softer than the flat
+               shells rather than square. */
+            '--radius-panel': '6px',
+            '--radius-control': '4px'
         }),
         /* Aged paper, rust and deep teal, with the shadow a hard offset block rather than a
            blur -- the one detail that reads as printed rather than rendered. Panels are paper
@@ -502,7 +595,11 @@
             '--glow-green': '2px 2px 0 rgba(0, 0, 0, 0.18)',
             '--viewport-bg': '#2b2a26',
             '--viewport-glow': rgba(main, 0.25),
-            '--tint-main': rgba(main, 0.10)
+            '--tint-main': rgba(main, 0.10),
+            /* Square, like everything drawn before a GUI could afford an antialiased
+               corner. */
+            '--radius-panel': '0px',
+            '--radius-control': '0px'
         })
     };
 
@@ -615,7 +712,16 @@
                 '--bg-grid-color': 'transparent',
                 '--bg-wash-main': 'transparent',
                 '--bg-wash-highlight': 'transparent',
-                '--tint-main': light ? rgba(main, 0.06) : rgba(main, 0.10)
+                '--tint-main': light ? rgba(main, 0.06) : rgba(main, 0.10),
+                /* How round the window furniture is. A number rather than a rule written
+                   into each surface, because "is this shell rounded" is one decision and it
+                   was being made thirty times -- which is why a mode could be square in its
+                   panels and still rounded in its buttons, chips, fields and slide-outs.
+                   Windows 11 rounds, so the two flat shells do; the three below each have
+                   their own answer. Cyberpunk never reads these: its chrome is the
+                   stylesheet's default and these only reach [data-chrome="flat"] rules. */
+                '--radius-panel': '8px',
+                '--radius-control': '4px'
             });
         }
         if (CHARACTER[mode]) {
@@ -670,8 +776,9 @@
             state.colours[mode] = {
                 /* Not merely un-editable: a background stored for Daylight or Midnight by an
                    older build is replaced by the designed one here, so the rule holds for what
-                   is painted and not only for what the pickers offer. */
-                background: groundIsFixed(mode) ? defaultColours(mode).background : c.background,
+                   is painted and not only for what the pickers offer. A ground that is one of
+                   the shell's own drawn colourways is kept -- see groundAllowedFor. */
+                background: groundAllowedFor(mode, c.background) ? c.background : defaultColours(mode).background,
                 main: c.main,
                 highlight: c.highlight,
                 saturation: clampNumber(c.saturation, 0, 100, SATURATION_DEFAULT),
@@ -1077,6 +1184,8 @@
         MODES: MODES,
         MODE_LABELS: MODE_LABELS,
         MODE_LEDE: MODE_LEDE,
+        DEFAULT_PRESET: DEFAULT_PRESET,
+        presetsFor: presetsFor,
         STORAGE_KEY: STORAGE_KEY,
         presets: presets,
         preset: preset,

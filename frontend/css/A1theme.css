@@ -34,6 +34,11 @@
      property makes the whole declaration invalid, which would be a label with no colour at
      all rather than a label in the wrong one. */
   --text-on-accent: #000000;
+  /* Read only under [data-chrome="flat"], which theme.js sets at the same moment it sets
+     these -- fallbacks for the same reason as the line above, not because anything paints
+     without them. */
+  --radius-panel: 8px;
+  --radius-control: 4px;
   --glow-cyan: 0 0 15px rgba(0, 240, 255, 0.5), 0 0 30px rgba(0, 240, 255, 0.2);
   --glow-purple: 0 0 15px rgba(176, 38, 255, 0.5), 0 0 30px rgba(176, 38, 255, 0.2);
   --glow-green: 0 0 15px rgba(0, 255, 170, 0.5), 0 0 30px rgba(0, 255, 170, 0.2);
@@ -94,8 +99,22 @@
    panel sitting under a deep 32px drop shadow, which reads as a floating card rather than a
    window. */
 [data-chrome="flat"] .hud-panel {
-  border-radius: 8px;
+  border-radius: var(--radius-panel);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+/* How round the window furniture is, decided once per shell rather than per surface.
+   It used to be written into each rule, which is how a mode could end up square in its
+   panels and still rounded in its buttons, chips, fields and slide-outs -- the radius is
+   one decision about a shell and it was being made thirty times.
+
+   Scoped to the flat family on purpose: Cyberpunk's chrome is the stylesheet's own and is
+   not up for a vote. Each of these beats the single-class rule that set its radius, by the
+   one attribute selector in front of it. */
+[data-chrome="flat"] :is(.cyber-btn, .hud-chip, .hud-slideout, .hud-slideout-action,
+  .avatar-pill, .settings-nav-item, .chin-cmd, .theme-palette-btn, .studio-nav,
+  input:not([type='range']), select, textarea) {
+  border-radius: var(--radius-control);
 }
 
 /* Nothing in the Windows shell is uppercase-with-letter-spacing. Buttons keep their labels
@@ -103,7 +122,6 @@
 [data-chrome="flat"] .cyber-btn {
   text-transform: none;
   letter-spacing: normal;
-  border-radius: 4px;
   background: var(--bg-panel);
   color: var(--text-main);
   border-color: var(--border-neon);
@@ -346,13 +364,6 @@
   letter-spacing: 0.06em;
 }
 
-[data-theme="goth"] .hud-panel,
-[data-theme="goth"] .cyber-btn,
-[data-theme="goth"] .hud-chip,
-[data-theme="goth"] .hud-slideout {
-  border-radius: 0;
-}
-
 [data-theme="goth"] .hud-panel {
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
 }
@@ -365,16 +376,36 @@
   box-shadow: inset 0 0 160px rgba(0, 0, 0, 0.75);
 }
 
+/* ...and the lace over it. A pseudo-element rather than a border on .vignette itself,
+   because an inset box-shadow is drawn inside the padding box: putting a 56px border on the
+   element that carries the vignette would start the darkening 56px in from the glass.
+
+   The picture is generated in theme.js (laceImage) and arrives as --lace-image, so the
+   thread follows the theme's companion accent. `round` rather than `repeat` is what keeps a
+   whole number of scallops along each edge -- `repeat` would cut the last one in half at
+   whatever width the window happens to be. */
+[data-theme="goth"] .vignette::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 30px solid transparent;
+  border-image: var(--lace-image) 72 round;
+  pointer-events: none;
+}
+
+/* A narrow window is mostly edges, and lace at full depth on one closes in. */
+@media (max-width: 900px) {
+  [data-theme="goth"] .vignette::before {
+    border-width: 26px;
+  }
+}
+
 /* Steampunk: a book serif, a gentler corner than the flat shells', and brass rivets where
    Cyberpunk has corner brackets -- the same two pseudo-elements, turned from a bracket into
    a dot. They take the accent, so swapping brass for copper or gunmetal moves them too. */
 [data-theme="steampunk"] .font-orbitron {
   font-family: 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
   letter-spacing: 0.02em;
-}
-
-[data-theme="steampunk"] .hud-panel {
-  border-radius: 6px;
 }
 
 [data-theme="steampunk"] .hud-panel::before,
@@ -404,13 +435,6 @@
   font-family: 'Courier New', 'Lucida Console', ui-monospace, monospace;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-}
-
-[data-theme="retro"] .hud-panel,
-[data-theme="retro"] .cyber-btn,
-[data-theme="retro"] .hud-chip,
-[data-theme="retro"] .hud-slideout {
-  border-radius: 0;
 }
 
 [data-theme="retro"] .hud-panel {
@@ -2359,7 +2383,6 @@ select,
 
 /* The flat modes drop the neon and the clipped corner with it. */
 [data-chrome="flat"] .chin-cmd {
-    border-radius: 6px;
     text-transform: none;
     letter-spacing: 0;
 }
@@ -3696,9 +3719,11 @@ select,
     letter-spacing: 0.04em;
     color: var(--text-dim);
     text-align: center;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    /* Two lines rather than an ellipsis. These are names you pick by, and "Pewter & Co..."
+       and "Emerald & G..." are not names -- the swatch above says what the colours are, so
+       the only job the label has is telling you which one you are about to press. */
+    line-height: 1.2;
+    overflow-wrap: break-word;
 }
 .theme-palette-btn.is-selected .theme-palette-name { color: var(--text-accent); }
 /* A switch, for a setting that is plainly one thing being on or off ------------------
