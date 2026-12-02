@@ -535,12 +535,22 @@
             '--text-accent': readable(main, background, ACCENT_CONTRAST),
             '--text-highlight': readable(highlight, background, ACCENT_CONTRAST),
             /* The ink for a label reversed out *of* the accent -- a selected button, a filled
-               chip. Decided by the accent's own lightness rather than by the mode's, which is
-               the only way it can be right for a colour somebody mixed themselves: Daylight's
-               #0067c0 needs white on it and Midnight's #60cdff needs near-black, and the mode
-               tells you nothing about which of those a custom accent is. Near-black rather
-               than black, to match the ink used everywhere else on a light surface. */
-            '--text-on-accent': isLight(main) ? '#1b1b1b' : '#ffffff',
+               chip. Decided by the accent itself rather than by the mode, which is the only
+               way it can be right for a colour somebody mixed themselves: Daylight's #0067c0
+               needs white on it and Midnight's #60cdff needs near-black, and the mode tells
+               you nothing about which of those a custom accent is.
+
+               Measured rather than judged by eye. isLight() -- perceived brightness, the
+               question "does this look light" -- gets this wrong for a saturated blue or
+               red, because the two questions cross over at different places: Azure #0088ff
+               looks dark and still reads better under near-black (4.89:1) than under white
+               (3.52:1), and Ember, Magenta, Violet and Crimson are the same story. So both
+               candidates are measured against the accent and the better one wins, which is
+               what readable() does for every other piece of text in this file.
+
+               Near-black rather than black, to match the ink used everywhere else on a
+               light surface. */
+            '--text-on-accent': contrast('#1b1b1b', main) >= contrast('#ffffff', main) ? '#1b1b1b' : '#ffffff',
             /* The quiet half of the text -- labels, captions, units -- is the ink faded
                towards the ground. How far it can fade before it stops being readable is not
                the same in both directions. On a dark ground 45% lands around 6:1 against it,
