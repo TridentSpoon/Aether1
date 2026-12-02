@@ -1663,12 +1663,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 : '';
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 

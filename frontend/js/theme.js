@@ -5,10 +5,15 @@
  * Eight words, eight blocks, and no way to have a ninth without writing a ninth block. It is
  * now two independent choices instead:
  *
- *   mode    solar | eclipse | cyberpunk
+ *   mode    solar | eclipse | cyberpunk | goth | steampunk | retro
  *           Decides the chrome. Solar and Eclipse are flat window shells modelled on Windows
- *           11; Cyberpunk keeps the scanlines, corner brackets, grid backdrop and neon glow.
- *           Chosen in CSS, via the data-theme attribute on <html>.
+ *           11; Cyberpunk keeps the scanlines, corner brackets, grid backdrop and neon glow;
+ *           Goth, Steampunk and Retro are the flat shell with a character laid over it -- a
+ *           serif and a hard corner, brass and walnut, aged paper and a hard-offset shadow.
+ *           Chosen in CSS, via the data-theme attribute on <html>, alongside data-chrome
+ *           ("lit" or "flat") and data-ground ("light" or "dark") so that a rule which is
+ *           really about the chrome family or about the lightness of the page does not have
+ *           to list every mode by name -- see CHARACTER below and A1theme.css.
  *
  *   colours background, main, highlight
  *           Three values, set as custom properties on <html>, from which every other colour
@@ -58,7 +63,7 @@
 
     const STORAGE_KEY = 'aether_theme';
     const LEGACY_KEY = 'aether_color_theme';   // the single-word themes this replaced
-    const MODES = ['solar', 'eclipse', 'cyberpunk'];
+    const MODES = ['solar', 'eclipse', 'cyberpunk', 'goth', 'steampunk', 'retro'];
 
     /* Not a mode. It is the value the fourth button in the mode row sends to setMode, meaning
        "stop choosing and follow the desktop", and it is never stored and never painted -- what
@@ -71,14 +76,40 @@
        eclipse -- every stored state and every data-theme attribute uses those -- but the
        two presets that draw them were always called Daylight and Midnight, and that is
        what they are called out loud now, in one place rather than two. */
-    const MODE_LABELS = { solar: 'Daylight', eclipse: 'Midnight', cyberpunk: 'Cyberpunk', system: 'Desktop' };
-    const DEFAULT_PRESET = { solar: 'solar', eclipse: 'eclipse', cyberpunk: 'halcy' };
+    const MODE_LABELS = {
+        solar: 'Daylight', eclipse: 'Midnight', cyberpunk: 'Cyberpunk',
+        goth: 'Goth', steampunk: 'Steampunk', retro: 'Retro',
+        system: 'Desktop'
+    };
+    const DEFAULT_PRESET = {
+        solar: 'solar', eclipse: 'eclipse', cyberpunk: 'halcy',
+        goth: 'goth', steampunk: 'steampunk', retro: 'retro'
+    };
+
+    /* One line per mode, shown at the top of the theme pane: what you are choosing, in the
+       terms somebody picking it would use. Here rather than in app.js because it belongs with
+       the labels -- a mode added without one shows no lede, which is a gap rather than a
+       wrong sentence. */
+    const MODE_LEDE = {
+        solar: 'The flat window shell in daylight, with an accent of your choosing.',
+        eclipse: 'The flat window shell after dark, with an accent of your choosing.',
+        cyberpunk: 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.',
+        goth: 'Near-black with a violet cast, oxblood and bone. A serif, corners that come to a point, and the edges of the window going dark.',
+        steampunk: 'Walnut, brass and patinated copper. A book serif, a softer corner, and a rivet at each corner of every panel.',
+        retro: 'Aged paper, rust and deep teal. A typewriter face, square corners, and a shadow printed rather than cast.'
+    };
 
     /* What a mode lets you change.
      *
      * Cyberpunk is the mode that is *made* of its colours: the ground is part of the look, the
      * washes, grid and scanlines are drawn out of it, and a near-black with a blue cast is as
      * much the theme as the cyan on top of it. All three are yours there.
+     *
+     * Goth, Steampunk and Retro are drawn the same way as the two flat modes and for the same
+     * reason. A Goth on a cream page is not a dark theme with a taste for the macabre, it is a
+     * mistake; Retro's aged paper is the whole of why rust and deep teal read as a 1980s manual
+     * rather than as two colours. So those three hand over their accents and keep their ground,
+     * which falls out of groundIsFixed below rather than needing a case of its own.
      *
      * Daylight and Midnight are not palettes, they are the light and the dark window shell --
      * a near-white page and a near-black one, drawn the way they were designed. Letting the
@@ -401,6 +432,87 @@
 
     // ---- deriving the stylesheet's variables ---------------------------------------------
 
+    /* The three later shells.
+     *
+     * Each is the flat chrome with a character laid over it rather than a fourth, fifth and
+     * sixth set of surfaces written out in full: they agree with Daylight and Midnight about
+     * what a panel *is* -- a shade lifted off the ground, separated by lightness -- and differ
+     * in the borders, the shadow and the washes, which is where a look actually lives. Each
+     * function returns only what it changes, so a fix to the flat chrome reaches all three.
+     *
+     * None of them touch --text-*: those are worked out above from the ground and run through
+     * readable(), which is the one part of this file that must not be a matter of taste.
+     *
+     * No `inset` and no bare colour in the glow variables. --glow-cyan is read as a text-shadow
+     * in two places and as a shadow *colour* in a third, so a value that is only valid as a
+     * box-shadow silently drops those declarations. */
+    const CHARACTER = {
+        /* Oxblood on a near-black with a violet cast. The light is low and comes from
+           nowhere: no lit edges, a deep soft shadow under everything, and a bone-coloured
+           hairline so a panel edge is a line of light rather than a glow. */
+        /* The panel is barely lifted -- 12% against the ground where Midnight's is 32% --
+           and the separation is carried by the bone hairline instead. That is the look, and
+           it is also what makes the accent readable: oxblood is a low-luminance colour, it
+           clears ACCENT_CONTRAST against this ground with nothing to spare, and every step
+           the panel is raised comes straight off the margin. Measured on the panel rather
+           than the ground: ink 14.0:1, labels 4.7:1, the accent 4.5:1. Raise the floor to 16
+           and the accent lands at 4.0, which is the whole of why it is 9. */
+        goth: ({ background, main, highlight }) => ({
+            '--bg-panel': rgba(mix(raise(background, 1.0, 9), highlight, 0.03), 0.92),
+            '--bg-panel-solid': rgba(mix(raise(background, 1.0, 9), highlight, 0.03), 0.96),
+            '--bg-panel-hover': mix(raise(background, 1.0, 18), highlight, 0.04),
+            '--border-neon': rgba(highlight, 0.26),
+            '--glow-cyan': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--glow-purple': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--glow-green': '0 8px 24px rgba(0, 0, 0, 0.6)',
+            '--viewport-bg': raise(background, 0.5, 0),
+            '--viewport-glow': rgba(main, 0.30),
+            '--bg-wash-main': rgba(main, 0.07),
+            '--bg-wash-highlight': rgba(highlight, 0.04),
+            '--tint-main': rgba(main, 0.14)
+        }),
+        /* Walnut, brass and patinated copper. Surfaces are warmed by the accent itself rather
+           than by a second brown, so a brass that somebody has swapped for copper or gunmetal
+           takes the panels with it. The border is the strongest of the three because brass on
+           wood is a visible fitting, not a hairline. */
+        steampunk: ({ background, main, highlight }) => ({
+            '--bg-panel': rgba(mix(raise(background, 1.0, 12), main, 0.05), 0.92),
+            '--bg-panel-solid': rgba(mix(raise(background, 1.0, 12), main, 0.05), 0.96),
+            '--bg-panel-hover': mix(raise(background, 1.0, 22), main, 0.06),
+            '--border-neon': rgba(main, 0.30),
+            '--glow-cyan': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--glow-purple': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--glow-green': '0 2px 6px rgba(0, 0, 0, 0.5)',
+            '--viewport-bg': raise(background, 0.55, 0),
+            '--viewport-glow': rgba(main, 0.30),
+            '--bg-wash-main': rgba(main, 0.08),
+            '--bg-wash-highlight': rgba(highlight, 0.05),
+            '--tint-main': rgba(main, 0.13)
+        }),
+        /* Aged paper, rust and deep teal, with the shadow a hard offset block rather than a
+           blur -- the one detail that reads as printed rather than rendered. Panels are paper
+           lifted off paper, so they are mixed toward white rather than tinted. */
+        retro: ({ background, main }) => ({
+            '--bg-panel': rgba(mix(background, '#ffffff', 0.50), 0.96),
+            '--bg-panel-solid': rgba(mix(background, '#ffffff', 0.50), 0.98),
+            '--bg-panel-hover': mix(background, '#ffffff', 0.78),
+            '--border-neon': rgba(mix(background, '#000000', 0.78), 0.55),
+            '--glow-cyan': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--glow-purple': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--glow-green': '2px 2px 0 rgba(0, 0, 0, 0.18)',
+            '--viewport-bg': '#2b2a26',
+            '--viewport-glow': rgba(main, 0.25),
+            '--tint-main': rgba(main, 0.10)
+        })
+    };
+
+    /* Which family of chrome a mode wears. Published as data-chrome so the stylesheet can say
+       "every flat shell" in one selector instead of naming five modes and forgetting the
+       sixth the next time one is added. */
+    function chromeFor(mode) {
+        return mode === 'cyberpunk' ? 'lit' : 'flat';
+    }
+
     /* One background, one main, one highlight in; every colour the stylesheet reads out. This
        is the whole reason the eight CSS blocks could go: they were eight hand-written answers
        to this function. */
@@ -422,6 +534,13 @@
                word somebody has to read. */
             '--text-accent': readable(main, background, ACCENT_CONTRAST),
             '--text-highlight': readable(highlight, background, ACCENT_CONTRAST),
+            /* The ink for a label reversed out *of* the accent -- a selected button, a filled
+               chip. Decided by the accent's own lightness rather than by the mode's, which is
+               the only way it can be right for a colour somebody mixed themselves: Daylight's
+               #0067c0 needs white on it and Midnight's #60cdff needs near-black, and the mode
+               tells you nothing about which of those a custom accent is. Near-black rather
+               than black, to match the ink used everywhere else on a light surface. */
+            '--text-on-accent': isLight(main) ? '#1b1b1b' : '#ffffff',
             /* The quiet half of the text -- labels, captions, units -- is the ink faded
                towards the ground. How far it can fade before it stops being readable is not
                the same in both directions. On a dark ground 45% lands around 6:1 against it,
@@ -489,6 +608,9 @@
                 '--tint-main': light ? rgba(main, 0.06) : rgba(main, 0.10)
             });
         }
+        if (CHARACTER[mode]) {
+            Object.assign(vars, CHARACTER[mode]({ background, main, highlight, mid, light }));
+        }
         return vars;
     }
 
@@ -499,9 +621,16 @@
     function paint(doc, mode, colours) {
         const root = doc.documentElement;
         root.setAttribute('data-theme', mode);
+        root.setAttribute('data-chrome', chromeFor(mode));
+        /* Read off the ground that will actually be painted rather than declared by the mode,
+           the same way every other light-or-dark decision in this file is made -- so a
+           Cyberpunk dragged light by the depth slider, or a mode added later, gets the right
+           answer without the stylesheet learning its name. */
+        const light = isLight(derive(colours).background);
+        root.setAttribute('data-ground', light ? 'light' : 'dark');
         const vars = variablesFor(mode, colours);
         Object.keys(vars).forEach((name) => root.style.setProperty(name, vars[name]));
-        root.style.colorScheme = isLight(derive(colours).background) ? 'light' : 'dark';
+        root.style.colorScheme = light ? 'light' : 'dark';
     }
 
     // ---- what is stored -----------------------------------------------------------------
@@ -937,6 +1066,7 @@
     global.Aether1Theme = {
         MODES: MODES,
         MODE_LABELS: MODE_LABELS,
+        MODE_LEDE: MODE_LEDE,
         STORAGE_KEY: STORAGE_KEY,
         presets: presets,
         preset: preset,

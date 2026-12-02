@@ -32,7 +32,19 @@ const THEME_PRESETS = [
     { id: 'red',        label: 'Crimson', mode: 'cyberpunk', background: '#0d0204', main: '#ff1133', highlight: '#00f0ff', mid: '#0066ff' },
     { id: 'night-city', label: 'Night',   mode: 'cyberpunk', background: '#0a0a06', main: '#fcee0a', highlight: '#ff003c', mid: '#00e5ff' },
     { id: 'solar',      label: 'Daylight', mode: 'solar',    background: '#f3f3f3', main: '#0067c0', highlight: '#8764b8', mid: '#005a9e' },
-    { id: 'eclipse',    label: 'Midnight', mode: 'eclipse',  background: '#202020', main: '#60cdff', highlight: '#b4a0ff', mid: '#4cc2ff' }
+    { id: 'eclipse',    label: 'Midnight', mode: 'eclipse',  background: '#202020', main: '#60cdff', highlight: '#b4a0ff', mid: '#4cc2ff' },
+    /* The three later shells. Each is a mode of its own rather than a palette, because what
+       makes them what they are is as much the chrome -- the serif, the hard corner, the
+       hard-offset shadow -- as the colours; and each therefore ships the one palette it was
+       drawn with, the way Daylight and Midnight do.
+
+       Goth is the dark one: a near-black with a violet cast, oxblood, and bone for the
+       companion. Steampunk is walnut, brass and the green of patinated copper. Retro is the
+       light one: aged paper, rust and a deep teal, the four colours a 1980s manual was
+       printed in. */
+    { id: 'goth',       label: 'Goth',       mode: 'goth',       background: '#120d16', main: '#c8415a', highlight: '#c9b3d6', mid: '#8e4f72' },
+    { id: 'steampunk',  label: 'Steampunk',  mode: 'steampunk',  background: '#1e1610', main: '#c89246', highlight: '#8fbfae', mid: '#a6763a' },
+    { id: 'retro',      label: 'Retro',      mode: 'retro',      background: '#e8dcc0', main: '#953c13', highlight: '#15584f', mid: '#6b4a1a' }
 ];
 
 const THEME_PRESETS_BY_ID = {};
