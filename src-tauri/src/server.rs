@@ -398,7 +398,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
         .route("/api/vault/notes", get(vault_notes))
-        .route("/api/vault/note", get(vault_note))
+        .route("/api/vault/note", get(vault_note).post(vault_save_note))
+        .route("/api/vault/note/undo", post(vault_restore_note))
         .route("/api/vault/graph", get(vault_graph))
         .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
@@ -2356,6 +2357,53 @@ async fn vault_note(
         // so a probe cannot use the difference to map the disk.
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct SaveNote {
+    name: String,
+    content: String,
+}
+
+/// The operator saving one of their own notes from the Memories pane.
+///
+/// A POST, so it is covered by `refuse_foreign_pages` the same way every other write here
+/// is: a page on another site cannot send one without an Origin that gives it away, and
+/// `--lan` is behind the pairing token. What it is *not* behind is the tool consent path,
+/// and `vault::save_note` says at length why that is right rather than an oversight.
+async fn vault_save_note(
+    State(state): State<AppState>,
+    Json(body): Json<SaveNote>,
+) -> Result<Json<vault::Saved>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        commands::vault_save_note(&engine, &body.name, &body.content)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused name or an oversized note is the caller's mistake, and saying which keeps
+    // the pane able to show the operator why their save did not take.
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct UndoNote {
+    name: String,
+}
+
+/// Puts back what the last save replaced.
+async fn vault_restore_note(
+    State(state): State<AppState>,
+    Json(body): Json<UndoNote>,
+) -> Result<Json<vault::Saved>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved =
+        tokio::task::spawn_blocking(move || commands::vault_restore_note(&engine, &body.name))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
 }
 
 #[derive(Deserialize)]

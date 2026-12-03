@@ -2367,6 +2367,25 @@ fn vault_note_rust(
     commands::vault_note(&engine, &name)
 }
 
+/// Rust-native equivalent of POST /api/vault/note.
+#[tauri::command(async)]
+fn vault_save_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    content: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_save_note(&engine, &name, &content)
+}
+
+/// Rust-native equivalent of POST /api/vault/note/undo.
+#[tauri::command(async)]
+fn vault_restore_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_restore_note(&engine, &name)
+}
+
 /// Rust-native equivalent of GET /api/vault/graph.
 #[tauri::command(async)]
 fn vault_graph_rust(engine: tauri::State<LlmEngine>) -> vault::reader::Graph {
@@ -3913,6 +3932,8 @@ fn main() {
             open_vault_folder_rust,
             vault_notes_rust,
             vault_note_rust,
+            vault_save_note_rust,
+            vault_restore_note_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,

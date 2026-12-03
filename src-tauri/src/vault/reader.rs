@@ -66,6 +66,13 @@ pub struct NoteView {
     /// Notes that link *here*. Obsidian's backlinks pane, and the reason a note is worth
     /// reading in a graph rather than as a list.
     pub backlinks: Vec<String>,
+    /// Whether the last save from the editor can still be taken back.
+    ///
+    /// Read from disk rather than remembered by the pane, because the stash outlives the
+    /// page: close the window after a save, come back tomorrow, and the edit is still one
+    /// click from being undone. A button that knew only what this session had done would
+    /// quietly stop offering something that is still perfectly possible.
+    pub undoable: bool,
 }
 
 /// A `[[wiki link]]`, and whether it goes anywhere.
@@ -188,6 +195,7 @@ pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     backlinks.sort();
 
     Ok(NoteView {
+        undoable: super::has_undo(db, &name),
         name,
         text,
         truncated,

@@ -794,20 +794,26 @@
                 </div>
             </div>
 
-            <!-- THE NOTES READER -- the vault, read inside Aether1.
-                 Read-only on purpose, and that is a boundary rather than a missing feature:
-                 notes are changed through the tools, behind the consent path, with a way
-                 back. A reader that could also write would be a second door into the same
-                 folder that nothing had approved. The folder is still just markdown on disk,
-                 so Obsidian or any editor opens the same notes; this is for when you do not
-                 want to leave.
+            <!-- THE NOTES READER -- the vault, read and edited inside Aether1.
+                 This was read-only, and the reasoning was that notes are changed through
+                 the tools, behind the consent path, with a way back, so a second door that
+                 skipped all three would be a hole. The first half of that still holds and
+                 the conclusion did not: consent is what stops the *companion* recording
+                 something without the operator, and an operator typing into their own vault
+                 and pressing Save is that approval rather than a way around it. The guards
+                 that were really doing the work are kept -- the name is resolved against the
+                 vault, the size is capped, and the previous text is stashed so Save has the
+                 same one step back a tool call has. The folder is still just markdown on
+                 disk, so Obsidian or any editor opens the same notes; this is for when you
+                 do not want to leave, and for `goals.md`, which is read before every answer
+                 and which nobody could fill in from in here.
 
                  The list is above the note rather than beside it. This is a column of the
                  HUD, not a modal across the whole window, and two columns inside a column
                  leaves neither wide enough to read. -->
             <div id="chat-view-notes" class="flex-1 min-h-0 flex-col hidden" data-chat-view="notes">
                 <div class="px-4 py-1.5 bg-slate-950/40 border-b border-cyan-500/10 flex items-center justify-between gap-2 text-[10px] font-mono">
-                    <span class="text-slate-400 truncate">Your vault, read-only</span>
+                    <span class="text-slate-400 truncate">Your vault, yours to edit</span>
                     <div class="flex items-center gap-3 shrink-0">
                         <button type="button" id="btn-notes-graph" class="text-cyan-300 hover:text-cyan-100">&#128376; Graph</button>
                         <button type="button" id="btn-notes-open-folder" class="text-cyan-300 hover:text-cyan-100">&#128194; Folder</button>
@@ -824,10 +830,28 @@
                     <div class="flex items-center gap-2 min-h-[1.5rem]">
                         <button id="btn-notes-back" class="hidden text-[11px] font-mono text-cyan-300 hover:text-cyan-100 cursor-pointer">&larr; Back</button>
                         <span id="notes-title" class="font-mono text-xs text-cyan-300 truncate"></span>
+                        <!-- The write controls. Only ever one of these pairs is showing:
+                             Edit while reading, Save and Cancel while editing. Undo appears
+                             after a save and goes away once it is spent, because a button
+                             that is always there and does nothing most of the time teaches
+                             people not to trust it. -->
+                        <div class="ml-auto flex items-center gap-3 shrink-0 text-[11px] font-mono">
+                            <button type="button" id="btn-note-edit" class="hidden text-cyan-300 hover:text-cyan-100 cursor-pointer">&#9998; Edit</button>
+                            <button type="button" id="btn-note-undo" class="hidden text-amber-300 hover:text-amber-100 cursor-pointer">&#8630; Undo</button>
+                            <button type="button" id="btn-note-save" class="hidden text-emerald-300 hover:text-emerald-100 cursor-pointer">&#10003; Save</button>
+                            <button type="button" id="btn-note-cancel" class="hidden text-slate-400 hover:text-slate-200 cursor-pointer">Cancel</button>
+                        </div>
                     </div>
+                    <div id="note-save-status" class="hidden text-[10px] font-mono text-amber-300"></div>
                     <div id="notes-body" class="flex-1 min-h-0 overflow-y-auto bg-slate-900/60 border border-cyan-500/20 rounded p-4 text-sm text-slate-200 leading-relaxed note-render">
                         <p class="text-xs font-mono text-slate-500">Pick a note above.</p>
                     </div>
+                    <!-- The same note as plain markdown. A textarea and not a rich editor
+                         on purpose: what is on disk is markdown, and anything that rendered
+                         while you typed would be deciding on your behalf what your own note
+                         means. -->
+                    <textarea id="note-editor" spellcheck="true"
+                              class="hidden flex-1 min-h-0 w-full resize-none bg-slate-950/70 border border-emerald-500/40 rounded p-4 font-mono text-[12px] text-slate-100 leading-relaxed"></textarea>
                     <div id="notes-backlinks" class="hidden text-[11px] font-mono text-slate-400 border-t border-cyan-500/20 pt-2 space-y-1"></div>
                 </div>
                 <!-- The same notes, drawn. Every dot is a note and every line a [[link]];

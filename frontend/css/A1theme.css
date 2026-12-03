@@ -384,16 +384,18 @@
 
 /* Status colours stay status colours, but the theme's readable version of them: Tailwind's
    green-400 and yellow-300 are picked to glow on black and all but vanish on Solar's white. */
-[data-theme] .text-green-400:not(.color-theme-btn):not(.avatar-btn):not(.theme-mode-btn) {
+[data-theme] :is(.text-green-400, .text-emerald-300,
+  .text-emerald-100):not(.color-theme-btn):not(.avatar-btn):not(.theme-mode-btn) {
   color: var(--neon-green);
 }
 
-[data-theme] :is(.text-amber-400, .text-amber-300,
+[data-theme] :is(.text-amber-400, .text-amber-300, .text-amber-100,
   .text-yellow-300):not(.color-theme-btn):not(.avatar-btn):not(.theme-mode-btn) {
   color: var(--neon-amber);
 }
 
-[data-theme] .text-red-400:not(.color-theme-btn):not(.avatar-btn):not(.theme-mode-btn) {
+[data-theme] :is(.text-red-400,
+  .text-red-300):not(.color-theme-btn):not(.avatar-btn):not(.theme-mode-btn) {
   color: var(--neon-red);
 }
 
