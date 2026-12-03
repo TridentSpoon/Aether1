@@ -195,7 +195,7 @@ pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     backlinks.sort();
 
     Ok(NoteView {
-        undoable: super::has_undo(&name),
+        undoable: super::has_undo(db, &name),
         name,
         text,
         truncated,

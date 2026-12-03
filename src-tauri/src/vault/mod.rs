@@ -397,17 +397,81 @@ const MAX_SAVED_BYTES: usize = 256 * 1024;
 /// One revision per note, replaced on each save, exactly matching what `Outcome::reversible`
 /// gives a tool call: one step back, not a history. Anything deeper is what git is for, and
 /// the folder is already a folder of plain files.
-fn undo_path(relative: &str) -> Option<PathBuf> {
-    let dir = crate::paths::app_data_dir()?.join("vault-undo");
+///
+/// **Keyed by the vault it came from.** `vault_path` is a setting, so an operator can point
+/// AETHER1 at a different folder, and both folders have a `profile.md`. Keyed by note name
+/// alone, Undo on the new vault's `profile.md` would quietly overwrite it with the old
+/// vault's text, on a note that had never been edited here at all. The key is a hash of the
+/// canonical root rather than the root spelled out, because a path is not a filename and
+/// the two vaults may differ only in a part no filesystem would keep.
+fn undo_path(db: &MemoryDb, relative: &str) -> Option<PathBuf> {
+    let root = vault_path(db);
+    let canonical = root
+        .canonicalize()
+        .unwrap_or(root)
+        .to_string_lossy()
+        .to_string();
+    let dir = crate::paths::app_data_dir()?
+        .join("vault-undo")
+        .join(&sha256_hex(&canonical)[..16]);
     // `relative` has been through `resolve_note` by the time this is called, so it cannot
     // be absolute and cannot contain `..`; mirroring it keeps `projects/foo.md` distinct
     // from a note called `projects-foo.md` without inventing an encoding.
     Some(dir.join(format!("{relative}.prev")))
 }
 
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Where a write may land, which is a stricter question than where a name may point.
+///
+/// `resolve_note` refuses the dangerous *shapes* of a path -- absolute, `..`, not a `.md`.
+/// It cannot refuse a dangerous *destination*, because a symlink inside the vault resolves
+/// to somewhere else entirely and `std::fs::write` follows it. `reader::read` has always
+/// closed that with `note_in_vault`, which canonicalises both sides; a writer that did not
+/// would let `external/important.md`, under a directory symlink in the vault, be written
+/// straight through to the symlink's target.
+///
+/// A note that does not exist yet cannot be canonicalised, so for those the nearest
+/// ancestor that *does* exist is canonicalised instead: anything created below it lands
+/// below it, and every symlink on the way there has already been resolved.
+fn resolve_note_for_write(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
+    let path = resolve_note(db, relative)?;
+    if path.exists() {
+        note_in_vault(db, &path)
+            .ok_or_else(|| format!("{relative} is not a note in this vault"))?;
+        return Ok(path);
+    }
+
+    let root = vault_path(db)
+        .canonicalize()
+        .map_err(|e| format!("could not resolve the vault folder: {e}"))?;
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        match dir.canonicalize() {
+            Ok(real) => {
+                return if real.starts_with(&root) {
+                    Ok(path)
+                } else {
+                    Err(format!("{relative} is not a note in this vault"))
+                };
+            }
+            // Not there yet: this is a folder the save would create. Keep walking up until
+            // something real is found, which is the vault root at the latest.
+            Err(_) => ancestor = dir.parent(),
+        }
+    }
+    Err(format!("{relative} is not a note in this vault"))
+}
+
 /// Whether a save on this note can still be taken back.
-pub fn has_undo(relative: &str) -> bool {
-    undo_path(relative.trim()).is_some_and(|path| path.exists())
+pub fn has_undo(db: &MemoryDb, relative: &str) -> bool {
+    undo_path(db, relative.trim()).is_some_and(|path| path.exists())
 }
 
 /// What a save did, for the pane that asked for it.
@@ -446,7 +510,9 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
         ));
     }
     let relative = relative.trim();
-    let path = resolve_note(db, relative)?;
+    // Before anything is created, let alone written: a directory made under a symlinked
+    // ancestor is already a write outside the vault.
+    let path = resolve_note_for_write(db, relative)?;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -457,7 +523,7 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
     // go back to, and writing an empty stash for it would turn Undo into a button that
     // silently blanks the note the operator just created.
     let previous = std::fs::read_to_string(&path).ok();
-    let undoable = match (&previous, undo_path(relative)) {
+    let undoable = match (&previous, undo_path(db, relative)) {
         (Some(previous), Some(stash)) => {
             let parent_made = stash
                 .parent()
@@ -488,8 +554,9 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
 /// file, would actually walk between the same two revisions for ever.
 pub fn restore_note(db: &MemoryDb, relative: &str) -> Result<Saved, String> {
     let relative = relative.trim();
-    let path = resolve_note(db, relative)?;
-    let stash = undo_path(relative).ok_or("there is nowhere to keep an undo on this machine")?;
+    let path = resolve_note_for_write(db, relative)?;
+    let stash =
+        undo_path(db, relative).ok_or("there is nowhere to keep an undo on this machine")?;
     let previous = std::fs::read_to_string(&stash)
         .map_err(|_| format!("there is nothing to undo on {relative}"))?;
 
@@ -914,8 +981,8 @@ mod tests {
 
     /// Clears whatever a save in these tests stashed, so a run does not leave files in the
     /// data directory of whoever is running it.
-    fn clear_stash(relative: &str) {
-        if let Some(path) = undo_path(relative) {
+    fn clear_stash(db: &MemoryDb, relative: &str) {
+        if let Some(path) = undo_path(db, relative) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1014,7 +1081,7 @@ mod tests {
         ensure(&db).unwrap();
         let huge = "x".repeat(MAX_SAVED_BYTES + 1);
         assert!(save_note(&db, "profile.md", &huge).is_err());
-        clear_stash("profile.md");
+        clear_stash(&db, "profile.md");
     }
 
     /// The one step back, which is what the editor promises in place of the consent path.
@@ -1039,7 +1106,86 @@ mod tests {
 
         // Spent, so Undo is one step and not a switch between two revisions.
         assert!(restore_note(&db, "goals.md").is_err());
-        clear_stash("goals.md");
+        clear_stash(&db, "goals.md");
+    }
+
+    /// A symlink inside the vault is a destination outside it, and a writer has to care.
+    ///
+    /// `resolve_note` refuses the dangerous shapes of a path and cannot refuse this one:
+    /// `external/important.md` is a perfectly ordinary relative name, and `std::fs::write`
+    /// follows the directory symlink without comment. `reader::read` has always
+    /// canonicalised; so must anything that writes.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_cannot_follow_a_symlink_out_of_the_vault() {
+        let (db, root) = fixture("save_symlink");
+        ensure(&db).unwrap();
+        let outside = root.parent().unwrap().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("important.md"), "not yours").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("external")).unwrap();
+
+        // The existing file beyond the link, and a new one that would be created there.
+        assert!(save_note(&db, "external/important.md", "owned").is_err());
+        assert!(save_note(&db, "external/new.md", "owned").is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("important.md")).unwrap(),
+            "not yours"
+        );
+        assert!(!outside.join("new.md").exists());
+
+        // A note in a folder the save creates itself is still fine -- the check is about
+        // where the path lands, not about whether the folder is there yet.
+        assert!(save_note(&db, "projects/real.md", "# Real\n").is_ok());
+        clear_stash(&db, "projects/real.md");
+    }
+
+    /// Pointing AETHER1 at a different vault must not carry the first one's undo across.
+    ///
+    /// Both folders have a `profile.md`. Keyed by note name alone, Undo on the second
+    /// vault's note would overwrite it with the first vault's text, on a note nobody had
+    /// edited there.
+    #[test]
+    fn an_undo_belongs_to_the_vault_it_was_made_in() {
+        let (db, first) = fixture("undo_vault_a");
+        ensure(&db).unwrap();
+        clear_stash(&db, "profile.md");
+        save_note(
+            &db,
+            "profile.md",
+            "# Profile\n\n## Preferences\n\nFirst vault.\n",
+        )
+        .unwrap();
+        assert!(has_undo(&db, "profile.md"));
+
+        // Same database, a second folder: the setting is the only thing that moved.
+        let second = first.parent().unwrap().join("vault-b");
+        std::fs::create_dir_all(&second).unwrap();
+        db.set_setting(
+            VAULT_PATH_SETTING,
+            &serde_json::Value::String(second.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        ensure(&db).unwrap();
+        let untouched = std::fs::read_to_string(second.join("profile.md")).unwrap();
+
+        assert!(
+            !has_undo(&db, "profile.md"),
+            "the other vault's revision is not this vault's undo"
+        );
+        assert!(restore_note(&db, "profile.md").is_err());
+        assert_eq!(
+            std::fs::read_to_string(second.join("profile.md")).unwrap(),
+            untouched
+        );
+
+        clear_stash(&db, "profile.md");
+        db.set_setting(
+            VAULT_PATH_SETTING,
+            &serde_json::Value::String(first.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        clear_stash(&db, "profile.md");
     }
 
     /// The offer of an undo is a fact on disk, not something a page remembers.
@@ -1051,20 +1197,20 @@ mod tests {
     fn whether_a_save_can_be_undone_is_read_from_disk() {
         let (db, _root) = fixture("undo_known");
         ensure(&db).unwrap();
-        clear_stash("profile.md");
-        assert!(!has_undo("profile.md"));
+        clear_stash(&db, "profile.md");
+        assert!(!has_undo(&db, "profile.md"));
         assert!(!reader::read(&db, "profile.md").unwrap().undoable);
 
         save_note(&db, "profile.md", "# Profile\n\n## Preferences\n\nTerse.\n").unwrap();
-        assert!(has_undo("profile.md"));
+        assert!(has_undo(&db, "profile.md"));
         assert!(
             reader::read(&db, "profile.md").unwrap().undoable,
             "the reader reports it, so a fresh page knows too"
         );
 
         restore_note(&db, "profile.md").unwrap();
-        assert!(!has_undo("profile.md"), "spent");
-        clear_stash("profile.md");
+        assert!(!has_undo(&db, "profile.md"), "spent");
+        clear_stash(&db, "profile.md");
     }
 
     /// A note that did not exist has nothing to go back to, and saying it did would make
@@ -1073,7 +1219,7 @@ mod tests {
     fn a_brand_new_note_is_not_undoable() {
         let (db, root) = fixture("save_new");
         ensure(&db).unwrap();
-        clear_stash("projects/fresh.md");
+        clear_stash(&db, "projects/fresh.md");
 
         let saved = save_note(&db, "projects/fresh.md", "# Fresh\n").unwrap();
         assert!(!saved.undoable);
