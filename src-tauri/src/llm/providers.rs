@@ -1069,6 +1069,51 @@ fn ollama_url(endpoint: &str) -> String {
     format!("{}/api/chat", endpoint.trim_end_matches('/'))
 }
 
+/// One request to `/api/chat`, with the same bargain `openai_send` makes for `tools`.
+///
+/// `/api/show` capabilities are how this path is *supposed* to learn whether a model can
+/// take a tool list, and against Ollama itself that works. It is not the only thing that
+/// answers on this shape: an `/api/chat`-compatible server that has no `/api/show`, or has
+/// one that overstates the model, used to end the turn with nothing -- the request was
+/// refused for carrying `tools` and there was no second attempt. A harness that writes a
+/// whole model off because the server would not carry one field is the failure this
+/// exists to prevent, so the field is dropped, the refusal is remembered per
+/// endpoint+model exactly as the OpenAI-shaped path remembers it, and the turn carries on
+/// over the fenced text protocol instead.
+fn ollama_send(
+    endpoint: &str,
+    timeout: std::time::Duration,
+    payload: &mut OllamaChatRequest,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    /* The memo is consulted here as well as by `native_tools_for`, and not only as a
+    belt. Everything above this line can rebuild the payload after the decision was
+    taken -- the retry that drops streaming does exactly that -- and a rebuilt payload
+    carries a tool list the server has already refused. One request, wasted, at the
+    heaviest size the body ever reaches. */
+    if payload.tools.is_some() && refused_tools(endpoint, &payload.model) {
+        payload.tools = None;
+    }
+    let once = |payload: &OllamaChatRequest| {
+        checked(
+            Provider::Ollama,
+            crate::net::post(&ollama_url(endpoint), "the model was not asked")?
+                .config()
+                .timeout_global(Some(timeout))
+                .http_status_as_error(false)
+                .build()
+                .send_json(payload),
+        )
+    };
+    match once(payload) {
+        Err(refusal) if payload.tools.is_some() && refused_the_tools_field(&refusal) => {
+            remember_tool_refusal(endpoint, &payload.model);
+            payload.tools = None;
+            once(payload)
+        }
+        other => other,
+    }
+}
+
 /// The context size to ask for: the smallest of what the model was built with, what
 /// AETHER1 will ever ask for, and **what this machine has room for once the weights are
 /// paid for**.
@@ -1127,23 +1172,11 @@ pub fn call_ollama(endpoint: &str, model: &str, ctx: &ChatContext) -> Result<Com
     // Ollama on loopback or on the LAN is what local-only mode exists to keep working,
     // and the gate judges that by the endpoint rather than by the provider's name: an
     // `endpoint` pointing at a rented box is outbound traffic whatever it is running.
-    let response: OllamaResponse = checked(
-        Provider::Ollama,
-        crate::net::post(&ollama_url(endpoint), "the model was not asked")?
-            .config()
-            .timeout_global(Some(CALL_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .send_json(ollama_payload(
-                model,
-                ctx,
-                false,
-                ollama_facts(endpoint, model),
-            )),
-    )?
-    .into_body()
-    .read_json()
-    .map_err(|e| e.to_string())?;
+    let mut payload = ollama_payload(model, ctx, false, ollama_facts(endpoint, model));
+    let response: OllamaResponse = ollama_send(endpoint, CALL_TIMEOUT, &mut payload)?
+        .into_body()
+        .read_json()
+        .map_err(|e| e.to_string())?;
 
     // Through a relay even with nowhere to stream to: a model that writes `<think>` into
     // its answer does it on the blocking path too, and the two paths must not disagree
@@ -1162,20 +1195,8 @@ pub fn stream_ollama(
     ctx: &ChatContext,
     relay: &mut Relay,
 ) -> Result<Completion, String> {
-    let response = checked(
-        Provider::Ollama,
-        crate::net::post(&ollama_url(endpoint), "the model was not asked")?
-            .config()
-            .timeout_global(Some(STREAM_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .send_json(ollama_payload(
-                model,
-                ctx,
-                true,
-                ollama_facts(endpoint, model),
-            )),
-    )?;
+    let mut payload = ollama_payload(model, ctx, true, ollama_facts(endpoint, model));
+    let response = ollama_send(endpoint, STREAM_TIMEOUT, &mut payload)?;
 
     let mut usage = None;
     let mut calls: Vec<NativeCall> = Vec::new();
@@ -2055,6 +2076,14 @@ pub fn refused_tools(endpoint: &str, model: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `remember_tool_refusal` for a test in a sibling module, which cannot reach a private
+/// function here. Deliberately not `pub` beyond the crate and not used outside tests: the
+/// refusal is something a server says, and nothing but a real refusal should record one.
+#[cfg(test)]
+pub fn remember_tool_refusal_for_test(endpoint: &str, model: &str) {
+    remember_tool_refusal(endpoint, model);
+}
+
 fn remember_tool_refusal(endpoint: &str, model: &str) {
     if let Ok(mut seen) = NO_NATIVE_TOOLS.lock() {
         seen.insert((endpoint.to_string(), model.to_string()));
@@ -2107,6 +2136,14 @@ fn openai_send(
     timeout: std::time::Duration,
     payload: &mut OpenAiRequest,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
+    /* The memo is consulted here as well as by `native_tools_for`, and not only as a
+    belt. Everything above this line can rebuild the payload after the decision was
+    taken -- the retry that drops streaming does exactly that -- and a rebuilt payload
+    carries a tool list the server has already refused. One request, wasted, at the
+    heaviest size the body ever reaches. */
+    if payload.tools.is_some() && refused_tools(endpoint, &payload.model) {
+        payload.tools = None;
+    }
     let sent = checked(
         provider,
         openai_request(provider, url, api_key, timeout)?.send_json(&*payload),
@@ -4944,6 +4981,47 @@ mod failure_tests {
             None,
             "an older Ollama says nothing, which is not the same as no"
         );
+    }
+
+    /// The Ollama path makes the same bargain, and the request it builds honours the memo
+    /// however it was built.
+    ///
+    /// Two separate holes, both reachable before this: `/api/chat` had no
+    /// retry-without-tools at all, so a server that would not carry the field ended the
+    /// turn with nothing rather than falling back to the fenced protocol; and the payload
+    /// is rebuilt below the decision -- the retry that drops streaming does exactly
+    /// that -- so a rebuilt one re-sent a list already refused.
+    #[test]
+    fn a_remembered_refusal_strips_tools_from_a_rebuilt_ollama_payload() {
+        let endpoint = "http://127.0.0.1:65535";
+        let model = "a-server-that-said-no";
+        forget_local_facts();
+        assert!(
+            !refused_tools(endpoint, model),
+            "nothing is assumed about a server that has not been asked"
+        );
+        remember_tool_refusal(endpoint, model);
+
+        let mut payload = OllamaChatRequest {
+            model: model.to_string(),
+            messages: Vec::new(),
+            stream: false,
+            options: OllamaOptions {
+                temperature: 0.7,
+                top_p: 0.9,
+                num_ctx: 16_384,
+            },
+            tools: Some(Vec::new()),
+            think: None,
+        };
+        // The send itself cannot reach anything on port 65535, which is the point: the
+        // field has to be gone before the request leaves, not after it is refused again.
+        let _ = ollama_send(endpoint, std::time::Duration::from_millis(50), &mut payload);
+        assert!(
+            payload.tools.is_none(),
+            "a refusal already on record is not paid for a second time"
+        );
+        forget_local_facts();
     }
 
     /// Both local providers carry tools now. LM Studio was excluded on the guess that it
