@@ -83,6 +83,15 @@ fn native_tools_for(config: &Config) -> bool {
     if config.provider != Provider::Ollama {
         return true;
     }
+    /* A refusal outranks the capability list. `/api/show` is the better source when the
+    two agree, but it describes the model and the refusal describes the server, and it is
+    the server that has to carry the field: an `/api/chat`-shaped server whose `/api/show`
+    overstates its model used to be re-sent a tool list every round of the turn, refused
+    every time, and retried without it every time -- the heaviest part of the body, paid
+    for twice, to learn something already known. */
+    if providers::refused_tools(&config.endpoint, &config.model_name) {
+        return false;
+    }
     providers::ollama_facts(&config.endpoint, &config.model_name)
         .tools
         .unwrap_or(true)
@@ -1745,7 +1754,7 @@ impl LlmEngine {
         differ in three places and nowhere else: what goes into the request, where the
         calls are read from, and how the round is carried into the next one -- a native
         round becomes an Exchange, a text round becomes two more history messages. */
-        let native = native_tools_for(config);
+        let mut native = native_tools_for(config);
         let mut malformed_retries = 0usize;
         let schemas = registry.schemas();
         let none: Vec<crate::tools::ToolSchema> = Vec::new();
@@ -1754,6 +1763,17 @@ impl LlmEngine {
         let mut repeats = 0usize;
 
         for _round in 0..MAX_TOOL_ROUNDS {
+            /* Asked again every round, not once a turn. `probe_tool_field` settles this
+            before the prompt is written, so by here the answer is normally already known;
+            this is for the server that changes its mind mid-turn, or whose probe went
+            unanswered. A value read once at the top meant every later round of the same
+            turn re-sent a list already refused, paid a request to be told so again, and
+            only then retried without it -- twelve requests where six would do on a turn of
+            six rounds, and the wasted one is the big one, because the tool definitions are
+            the heaviest thing in the body. Re-reading it here costs a lock, and it only
+            ever turns native off: a turn that started on the text protocol keeps the prompt
+            that goes with it. */
+            native = native && native_tools_for(config);
             // Where this round's text starts, so a round that turns out to have forged a
             // tool result can be taken back off the end rather than left on screen. The
             // frontend re-renders from the returned text, so dropping it here drops it
@@ -2308,23 +2328,69 @@ impl LlmEngine {
             // the `tools` field. An operator on LM Studio could not see this line at all,
             // which is the state the 0.4.247 log was in -- three withheld forgeries, and
             // nothing anywhere saying the model was never able to call anything.
-            let server_said_no = match config.provider {
-                Provider::Ollama => {
-                    providers::ollama_facts(&config.endpoint, &config.model_name).tools
-                        == Some(false)
-                }
-                Provider::LmStudio => {
-                    providers::refused_tools(&config.endpoint, &config.model_name)
-                }
-                _ => false,
-            };
-            if !native_tools_for(&config) && server_said_no {
-                cannot_call_tools = Some(crate::tools::protocol::trace_of(&format!(
-                    "{} cannot call tools -- it has no tool template, so nothing can be \
-                     looked up with it. The Brain suggests one that can.",
-                    config.model_name
-                )));
+            /* Three states, not two, and the notice used to read them all as the first:
+            the model has no tool template, the *server* would not carry a tool list, or
+            nothing is wrong. They want different words because they want different
+            actions. "No tool template" is a model fact and changing the model is the fix.
+            A refused `tools` field is a fact about the server, and the model behind it may
+            call tools perfectly well over the fenced text protocol -- it has been watched
+            doing exactly that one round after the refusal. Telling that operator their
+            model cannot call tools and to pick another one is wrong, and is the mistake
+            worth not making twice: a shape problem charged to the model is how "the local
+            model just will not tool-call" survived three rounds of harness fixes. */
+            enum ToolShape {
+                /// The server named the model and said it has no tool template.
+                ModelHasNone,
+                /// The server rejected the request for carrying a `tools` field at all.
+                ServerRefusedTheField,
+                Fine,
             }
+            let refused_field = providers::refused_tools(&config.endpoint, &config.model_name);
+            let shape = match config.provider {
+                Provider::Ollama
+                    if providers::ollama_facts(&config.endpoint, &config.model_name).tools
+                        == Some(false) =>
+                {
+                    ToolShape::ModelHasNone
+                }
+                // Both local shapes can now reach this: the Ollama path makes the same
+                // retry-without-tools bargain the OpenAI-shaped one always did.
+                Provider::Ollama | Provider::LmStudio if refused_field => {
+                    ToolShape::ServerRefusedTheField
+                }
+                _ => ToolShape::Fine,
+            };
+            if !native_tools_for(&config) {
+                cannot_call_tools = match shape {
+                    ToolShape::ModelHasNone => Some(crate::tools::protocol::trace_of(&format!(
+                        "{} cannot call tools -- it has no tool template, so nothing can be \
+                         looked up with it. The Brain suggests one that can.",
+                        config.model_name
+                    ))),
+                    ToolShape::ServerRefusedTheField => {
+                        Some(crate::tools::protocol::trace_of(&format!(
+                            "the server at {} will not carry a tool list, so {} is being \
+                             asked for tool calls as text instead. Nothing is wrong with the \
+                             model -- this is the server's shape.",
+                            config.endpoint, config.model_name
+                        )))
+                    }
+                    ToolShape::Fine => None,
+                };
+            }
+            /* Asked here, and not left to the send path to find out, because the branch
+            just below writes the prompt and **the prompt is half of the protocol**. A
+            refusal discovered during a round leaves the retry with no tools on the request
+            and a prompt that never mentioned fenced calls -- the model answers in prose
+            and the turn looks like a model that will not call a tool. One tiny request, at
+            most once per endpoint and model, settles it before a word of the prompt is
+            written. An unanswered probe records nothing and changes nothing. */
+            providers::probe_tool_field(
+                config.provider,
+                &config.endpoint,
+                &config.api_key,
+                &config.model_name,
+            );
             let field = config.persona.domain().field();
             // The same question the tool loop asks, and it has to get the same answer: a
             // prompt that says "the tools are attached to this request" to a model that is
@@ -3005,6 +3071,38 @@ mod tests {
         adopt_ollama_behind_openai_label(db);
 
         assert_eq!(db.get_setting_string("llm_provider", ""), "lmstudio");
+    }
+
+    /// A refusal outranks the capability list, on Ollama as on LM Studio.
+    ///
+    /// `/api/show` describes the model; the refusal describes the *server*, and it is the
+    /// server that has to carry the field. While this answered from the capability list
+    /// alone, every round of a turn behind a server that would not take `tools` re-sent
+    /// the heaviest part of the body to be told so again.
+    #[test]
+    fn a_server_that_refused_the_tool_field_is_not_asked_again() {
+        // Nothing is listening, so `/api/show` cannot answer and the unknown default
+        // applies -- which is the case worth pinning: unknown means yes until a refusal
+        // is on record, and then it means no.
+        let endpoint = "http://127.0.0.1:65534";
+        for provider in [Provider::Ollama, Provider::LmStudio] {
+            providers::forget_local_facts();
+            let config = config_for(provider, endpoint, "said-no");
+            assert!(
+                native_tools_for(&config),
+                "{provider}: a server that has not refused is asked"
+            );
+            providers::remember_tool_refusal_for_test(endpoint, "said-no");
+            assert!(
+                !native_tools_for(&config),
+                "{provider}: one refusal is enough"
+            );
+            providers::forget_local_facts();
+            assert!(
+                native_tools_for(&config),
+                "{provider}: changing the server clears the memo"
+            );
+        }
     }
 
     /// One companion turn put to a scripted model on Ollama's native tool path: what the
