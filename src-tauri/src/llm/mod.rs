@@ -595,6 +595,20 @@ const HISTORY_ROWS_FLOOR: usize = 2;
 /// model with no room to answer in. A quarter is what the field settled on.
 const REPLY_RESERVE: u64 = 4;
 
+/// What is left of the window for conversation, once this turn's fixed parts are paid for.
+///
+/// `schemas` is the serialised tool definitions, and it must be empty on the text protocol:
+/// there the catalogue is written into the system prompt itself, so `system_prompt` has
+/// already paid for it and charging it again would reserve about 3,500 tokens of a
+/// 16,384-token window for bytes that are not separately sent -- halving the conversation
+/// on exactly the path a model that refuses a tool list lands on.
+fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
+    let fixed = estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas);
+    window
+        .saturating_sub(window / REPLY_RESERVE)
+        .saturating_sub(fixed)
+}
+
 /// How many of these messages fit in `budget` tokens, counting back from the newest.
 ///
 /// Returns them in the order they were said, with the number left off the front. Counting
@@ -2507,22 +2521,18 @@ impl LlmEngine {
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
         /* Now that the prompt is whole, the conversation can be measured against what is
-        actually left of the window rather than against a count. The tool definitions are
-        the heaviest fixed thing in the body (twenty-two of them, about 14 KB), so they are
-        costed too, and a quarter of the window is held back for the reply. */
+        actually left of the window rather than against a count. */
         let (history, dropped) = match self.window_tokens(&config) {
             Some(window) => {
-                let fixed = estimate_tokens(&system_prompt)
-                    + estimate_tokens(prompt)
-                    + if tools_on {
-                        estimate_tokens(&registry.schemas_json())
-                    } else {
-                        0
-                    };
-                let budget = window
-                    .saturating_sub(window / REPLY_RESERVE)
-                    .saturating_sub(fixed);
-                history_within_budget(history, budget)
+                let schemas = if tools_on && native_tools_for(&config) {
+                    registry.schemas_json()
+                } else {
+                    String::new()
+                };
+                history_within_budget(
+                    history,
+                    conversation_budget(window, &system_prompt, prompt, &schemas),
+                )
             }
             /* Nothing to budget against, so the rule that applied before a budget existed
             still does: the newest few rows and no claim about why. */
@@ -4369,6 +4379,47 @@ mod tests {
         let (kept, dropped) = history_within_budget(rows, 0);
         assert_eq!(kept.len(), HISTORY_ROWS_FLOOR);
         assert_eq!(dropped, 4);
+    }
+
+    /// The text protocol writes the catalogue into the system prompt, so charging the
+    /// serialised schemas as well would pay for the same bytes twice -- about 3,500 tokens
+    /// of a 16,384-token window, which more than halves the conversation on exactly the
+    /// path a model that refuses a tool list lands on (#320).
+    #[test]
+    fn the_tool_catalogue_is_charged_once_whichever_protocol_carries_it() {
+        let catalogue = "t".repeat(14_000); // about what twenty-two definitions come to
+        let question = "a short question";
+
+        // Native: the catalogue travels in the body, so the prompt does not hold it.
+        let native = conversation_budget(16_384, "a short system prompt", question, &catalogue);
+        // Text: the same catalogue is inside the prompt, and `schemas` is empty.
+        let text = conversation_budget(
+            16_384,
+            &format!("a short system prompt{catalogue}"),
+            question,
+            "",
+        );
+        assert_eq!(
+            native, text,
+            "the same tools cost the same whichever way they are sent"
+        );
+        assert!(
+            text > 8_000,
+            "one catalogue leaves most of the window, not a third of it: {text}"
+        );
+
+        // And what the fault cost: charging the prompt's own catalogue a second time.
+        let twice = conversation_budget(
+            16_384,
+            &format!("a short system prompt{catalogue}"),
+            question,
+            &catalogue,
+        );
+        assert_eq!(
+            text - twice,
+            estimate_tokens(&catalogue),
+            "paying twice costs the conversation one whole catalogue: {text} against {twice}"
+        );
     }
 
     #[test]
