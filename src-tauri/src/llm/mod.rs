@@ -1763,14 +1763,16 @@ impl LlmEngine {
         let mut repeats = 0usize;
 
         for _round in 0..MAX_TOOL_ROUNDS {
-            /* Asked again every round, not once a turn. A server gets to refuse the tool
-            field by being sent one, and the refusal is recorded while this turn is still
-            running -- so a value read once at the top meant every later round of the same
-            turn re-sent a list that had already been refused, paid a request to be told so
-            again, and only then retried without it. On a turn of six rounds that is twelve
-            requests where six would do, and the wasted one is the big one: the tool
-            definitions are the heaviest thing in the body. Re-reading it here costs a
-            lock. */
+            /* Asked again every round, not once a turn. `probe_tool_field` settles this
+            before the prompt is written, so by here the answer is normally already known;
+            this is for the server that changes its mind mid-turn, or whose probe went
+            unanswered. A value read once at the top meant every later round of the same
+            turn re-sent a list already refused, paid a request to be told so again, and
+            only then retried without it -- twelve requests where six would do on a turn of
+            six rounds, and the wasted one is the big one, because the tool definitions are
+            the heaviest thing in the body. Re-reading it here costs a lock, and it only
+            ever turns native off: a turn that started on the text protocol keeps the prompt
+            that goes with it. */
             native = native && native_tools_for(config);
             // Where this round's text starts, so a round that turns out to have forged a
             // tool result can be taken back off the end rather than left on screen. The
@@ -2376,6 +2378,19 @@ impl LlmEngine {
                     ToolShape::Fine => None,
                 };
             }
+            /* Asked here, and not left to the send path to find out, because the branch
+            just below writes the prompt and **the prompt is half of the protocol**. A
+            refusal discovered during a round leaves the retry with no tools on the request
+            and a prompt that never mentioned fenced calls -- the model answers in prose
+            and the turn looks like a model that will not call a tool. One tiny request, at
+            most once per endpoint and model, settles it before a word of the prompt is
+            written. An unanswered probe records nothing and changes nothing. */
+            providers::probe_tool_field(
+                config.provider,
+                &config.endpoint,
+                &config.api_key,
+                &config.model_name,
+            );
             let field = config.persona.domain().field();
             // The same question the tool loop asks, and it has to get the same answer: a
             // prompt that says "the tools are attached to this request" to a model that is

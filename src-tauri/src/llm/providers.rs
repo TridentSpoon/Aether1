@@ -1641,7 +1641,7 @@ pub fn forget_local_facts() {
     if let Ok(mut cache) = LOCAL_FACTS.lock() {
         cache.clear();
     }
-    if let Ok(mut seen) = NO_NATIVE_TOOLS.lock() {
+    if let Ok(mut seen) = TOOL_FIELD.lock() {
         seen.clear();
     }
 }
@@ -2060,8 +2060,12 @@ fn openai_request(
 /// Keyed on endpoint and model, like `LOCAL_FACTS`, and cleared by the same
 /// `forget_local_facts` -- an operator who has changed something and reopened the hub is
 /// asking for everything cached about their server to be dropped, and this is that.
-static NO_NATIVE_TOOLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+///
+/// Three states, not two, and the third is what makes `probe_tool_field` affordable: a
+/// *yes* has to be remembered as well as a no, or the probe would run again every turn
+/// against every server that does carry the field.
+static TOOL_FIELD: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Whether this server has already said it cannot take a `tools` field for this model.
@@ -2070,10 +2074,22 @@ static NO_NATIVE_TOOLS: std::sync::LazyLock<
 /// capability endpoint to probe. Unknown means yes: a server is asked rather than assumed
 /// about, and it gets to say no once.
 pub fn refused_tools(endpoint: &str, model: &str) -> bool {
-    NO_NATIVE_TOOLS
-        .lock()
-        .map(|seen| seen.contains(&(endpoint.to_string(), model.to_string())))
-        .unwrap_or(false)
+    tool_field_known(endpoint, model) == Some(false)
+}
+
+/// What this server has already said about carrying a `tools` field for this model, or
+/// `None` when it has not been asked.
+pub fn tool_field_known(endpoint: &str, model: &str) -> Option<bool> {
+    TOOL_FIELD.lock().ok().and_then(|seen| {
+        seen.get(&(endpoint.to_string(), model.to_string()))
+            .copied()
+    })
+}
+
+fn remember_tool_field(endpoint: &str, model: &str, carries: bool) {
+    if let Ok(mut seen) = TOOL_FIELD.lock() {
+        seen.insert((endpoint.to_string(), model.to_string()), carries);
+    }
 }
 
 /// `remember_tool_refusal` for a test in a sibling module, which cannot reach a private
@@ -2085,10 +2101,111 @@ pub fn remember_tool_refusal_for_test(endpoint: &str, model: &str) {
 }
 
 fn remember_tool_refusal(endpoint: &str, model: &str) {
-    if let Ok(mut seen) = NO_NATIVE_TOOLS.lock() {
-        seen.insert((endpoint.to_string(), model.to_string()));
+    remember_tool_field(endpoint, model, false);
+}
+
+/// Settles, before a turn's prompt is written, whether this server will carry a `tools`
+/// field for this model.
+///
+/// The reason this exists rather than letting the send path find out: **the protocol has
+/// to be decided before the system prompt is built, because the prompt is half of the
+/// protocol.** A turn that attaches native tools writes `native_instructions`, which
+/// deliberately leaves out the tool catalogue and the fenced-call rules -- they would be a
+/// second, incompatible description of tools the model can already see. So a refusal
+/// discovered *during* the round leaves the retry in the worst of both worlds: no tools on
+/// the request, and a prompt that never told the model fenced calls were an option. The
+/// model answers in prose, the turn looks like a model that would not call a tool, and the
+/// operator is told as much. That is the exact mistake this whole change is about.
+///
+/// One tiny request, at most once per endpoint and model, and only for the two local
+/// shapes that cannot be asked any other way. `/api/show` answers for Ollama whenever it
+/// answers at all; this is for the server that has no such endpoint, or has one that
+/// overstates its model. Nothing is generated: the request asks for a single token and the
+/// reply is thrown away. Only the question "did the field come back refused?" is kept.
+///
+/// A failure that is *not* about the field -- unreachable, wrong model name, a timeout --
+/// records nothing. The server has not answered the question, and guessing an answer here
+/// would pin a turn to the text protocol over a dropped packet.
+pub fn probe_tool_field(
+    provider: Provider,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<bool> {
+    if let Some(known) = tool_field_known(endpoint, model) {
+        return Some(known);
+    }
+    let only = [probe_tool()];
+    let probe = ChatContext {
+        system_prompt: "",
+        history: &[],
+        prompt: "hi",
+        images: &[],
+        agent_name: "",
+        tools: &only,
+        exchanges: &[],
+        reasoning: Reasoning::Off,
+    };
+    let refused = match provider {
+        Provider::Ollama => {
+            let mut payload = ollama_payload(model, &probe, false, LocalFacts::default());
+            payload.options.num_ctx = LOCAL_CTX_FLOOR;
+            send_once_for_probe(provider, || {
+                Ok(
+                    crate::net::post(&ollama_url(endpoint), "the server was not asked")?
+                        .config()
+                        .timeout_global(Some(PROBE_TIMEOUT))
+                        .http_status_as_error(false)
+                        .build()
+                        .send_json(&payload),
+                )
+            })
+        }
+        Provider::LmStudio => {
+            let (url, payload) = openai_payload(provider, endpoint, model, &probe, false);
+            send_once_for_probe(provider, || {
+                Ok(openai_request(provider, &url, api_key, PROBE_TIMEOUT)?.send_json(&payload))
+            })
+        }
+        // Everything else either has no server to ask or documents the field.
+        _ => return None,
+    }?;
+    remember_tool_field(endpoint, model, !refused);
+    Some(!refused)
+}
+
+/// `Some(true)` the field was refused, `Some(false)` it was carried, `None` the server did
+/// not answer the question and nothing should be recorded.
+fn send_once_for_probe<F>(provider: Provider, send: F) -> Option<bool>
+where
+    F: FnOnce() -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, String>,
+{
+    // The outer Result is the egress gate refusing to make the call at all, which says
+    // nothing about the server and so records nothing.
+    match send().map(|sent| checked(provider, sent)) {
+        Ok(Ok(_)) => Some(false),
+        Ok(Err(refusal)) if refused_the_tools_field(&refusal) => Some(true),
+        Ok(Err(_)) | Err(_) => None,
     }
 }
+
+/// The smallest thing that is still a tool definition. Its only job is to be in the
+/// request so the server has something to refuse; it is never offered to a model that
+/// could call it, because the probe's reply is discarded.
+fn probe_tool() -> crate::tools::ToolSchema {
+    crate::tools::ToolSchema {
+        name: "noop",
+        description: "Does nothing. Never call this.",
+        input_schema: json!({"type": "object", "properties": {}}),
+        mutating: false,
+        always_allowable: false,
+    }
+}
+
+/// Short on purpose. A probe is in front of the operator's first question, so a server
+/// that is slow to answer should not be allowed to hold the turn -- an unanswered probe
+/// records nothing and the turn proceeds exactly as it did before.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether a refusal is the provider objecting to `tools` specifically.
 ///
@@ -4980,6 +5097,84 @@ mod failure_tests {
             decode("{}"),
             None,
             "an older Ollama says nothing, which is not the same as no"
+        );
+    }
+
+    /// The probe records nothing when the server did not answer the question.
+    ///
+    /// Nothing is listening on this port, so the send fails for a reason that has nothing
+    /// to do with the tool field. Recording a refusal here would pin every later turn to
+    /// the text protocol over a dropped packet -- and because a `yes` is cached too, it
+    /// would stay pinned.
+    #[test]
+    fn a_probe_that_went_unanswered_decides_nothing() {
+        let endpoint = "http://127.0.0.1:65533";
+        for provider in [Provider::Ollama, Provider::LmStudio] {
+            forget_local_facts();
+            assert_eq!(
+                probe_tool_field(provider, endpoint, "", "no-one-home"),
+                None,
+                "{provider}: an unreachable server has not said anything"
+            );
+            assert_eq!(
+                tool_field_known(endpoint, "no-one-home"),
+                None,
+                "{provider}: and nothing is cached about it"
+            );
+            assert!(
+                !refused_tools(endpoint, "no-one-home"),
+                "{provider}: silence is not a refusal"
+            );
+        }
+        forget_local_facts();
+    }
+
+    /// A provider that documents the field is not probed at all, and neither is one with
+    /// no server to ask.
+    #[test]
+    fn only_the_two_local_shapes_are_probed() {
+        forget_local_facts();
+        for provider in [
+            Provider::OpenAi,
+            Provider::Groq,
+            Provider::Gemini,
+            Provider::Anthropic,
+            Provider::Offline,
+        ] {
+            assert_eq!(
+                probe_tool_field(provider, "http://127.0.0.1:65533", "", "m"),
+                None,
+                "{provider} is not asked a question it has already answered"
+            );
+        }
+        forget_local_facts();
+    }
+
+    /// An answer already on record is the answer, and costs no request. The `yes` half
+    /// matters as much as the `no`: without it the probe would run again every turn
+    /// against every server that does carry the field.
+    #[test]
+    fn a_settled_question_is_not_asked_again() {
+        let endpoint = "http://127.0.0.1:65533";
+        forget_local_facts();
+        remember_tool_field(endpoint, "yes-model", true);
+        remember_tool_field(endpoint, "no-model", false);
+        // Nothing is listening, so a value coming back at all proves the memo answered.
+        assert_eq!(
+            probe_tool_field(Provider::Ollama, endpoint, "", "yes-model"),
+            Some(true)
+        );
+        assert_eq!(
+            probe_tool_field(Provider::Ollama, endpoint, "", "no-model"),
+            Some(false)
+        );
+        assert!(refused_tools(endpoint, "no-model"));
+        assert!(!refused_tools(endpoint, "yes-model"));
+        forget_local_facts();
+        assert_eq!(
+            tool_field_known(endpoint, "yes-model"),
+            None,
+            "changing the server drops both answers"
         );
     }
 
