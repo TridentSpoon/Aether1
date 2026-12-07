@@ -229,6 +229,16 @@ impl Registry {
         self.tools.is_empty()
     }
 
+    /// The tool definitions as bytes, for costing them against a context window.
+    ///
+    /// Serialised rather than guessed at from the count: the definitions are the heaviest
+    /// fixed part of a request -- twenty-two of them come to about 14 KB -- and how heavy
+    /// depends on which persona is registered and what each tool's schema says, neither of
+    /// which a per-tool average survives.
+    pub fn schemas_json(&self) -> String {
+        serde_json::to_string(&self.schemas()).unwrap_or_default()
+    }
+
     pub fn schemas(&self) -> Vec<ToolSchema> {
         self.tools
             .iter()
