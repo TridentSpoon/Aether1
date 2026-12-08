@@ -229,6 +229,26 @@ fn import_old_memories(db: &MemoryDb, root: &Path) -> Result<(), String> {
 /// Resolves a note path *relative to the vault*, refusing anything that would land outside
 /// it. Notes are markdown by definition here -- a tool that could write any file anywhere
 /// under a "note" name would just be write_file with a friendlier description.
+/// **The rule, and it is the same rule everywhere the vault touches a path.** A name is
+/// refused when its *spelling* leaves the vault: absolute, containing `..`, or not a `.md`
+/// file. A name that stays inside the vault by spelling is then followed wherever it goes,
+/// symlinks included.
+///
+/// That second half is a deliberate departure from `code_openat`, which follows a link only
+/// when its target stays inside the project (PR #195). The two folders are not the same kind
+/// of place. A project is where the model runs commands, and a `build.rs` can plant a link
+/// between the check and the open, which is why that path is walked with `O_NOFOLLOW` from a
+/// directory handle. **Nothing in AETHER1 can put a symlink in the vault**: `ln` is not in
+/// the starter allowlist, the note tools write files and never links, and the vault is not
+/// among the folders mounted into the sandbox. So a link in the vault is the operator's own,
+/// made with their own file manager, and following it is doing what they asked -- the same
+/// decision as `vault_path` itself, which is a folder they chose.
+///
+/// The residual risk, stated rather than argued away: anything that *could* plant a link in
+/// the vault could also write the note directly, so containment was not what was protecting
+/// the machine. What it was doing was making `research/rag.md` unopenable in the pane while
+/// the list, the graph, search, the related index and the system prompt all followed the
+/// link and showed the note.
 pub fn resolve_note(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
     let root = vault_path(db);
     let relative = relative.trim();
@@ -428,47 +448,6 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
-/// Where a write may land, which is a stricter question than where a name may point.
-///
-/// `resolve_note` refuses the dangerous *shapes* of a path -- absolute, `..`, not a `.md`.
-/// It cannot refuse a dangerous *destination*, because a symlink inside the vault resolves
-/// to somewhere else entirely and `std::fs::write` follows it. `reader::read` has always
-/// closed that with `note_in_vault`, which canonicalises both sides; a writer that did not
-/// would let `external/important.md`, under a directory symlink in the vault, be written
-/// straight through to the symlink's target.
-///
-/// A note that does not exist yet cannot be canonicalised, so for those the nearest
-/// ancestor that *does* exist is canonicalised instead: anything created below it lands
-/// below it, and every symlink on the way there has already been resolved.
-fn resolve_note_for_write(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
-    let path = resolve_note(db, relative)?;
-    if path.exists() {
-        note_in_vault(db, &path)
-            .ok_or_else(|| format!("{relative} is not a note in this vault"))?;
-        return Ok(path);
-    }
-
-    let root = vault_path(db)
-        .canonicalize()
-        .map_err(|e| format!("could not resolve the vault folder: {e}"))?;
-    let mut ancestor = path.parent();
-    while let Some(dir) = ancestor {
-        match dir.canonicalize() {
-            Ok(real) => {
-                return if real.starts_with(&root) {
-                    Ok(path)
-                } else {
-                    Err(format!("{relative} is not a note in this vault"))
-                };
-            }
-            // Not there yet: this is a folder the save would create. Keep walking up until
-            // something real is found, which is the vault root at the latest.
-            Err(_) => ancestor = dir.parent(),
-        }
-    }
-    Err(format!("{relative} is not a note in this vault"))
-}
-
 /// Whether a save on this note can still be taken back.
 pub fn has_undo(db: &MemoryDb, relative: &str) -> bool {
     undo_path(db, relative.trim()).is_some_and(|path| path.exists())
@@ -510,9 +489,7 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
         ));
     }
     let relative = relative.trim();
-    // Before anything is created, let alone written: a directory made under a symlinked
-    // ancestor is already a write outside the vault.
-    let path = resolve_note_for_write(db, relative)?;
+    let path = resolve_note(db, relative)?;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -554,7 +531,7 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
 /// file, would actually walk between the same two revisions for ever.
 pub fn restore_note(db: &MemoryDb, relative: &str) -> Result<Saved, String> {
     let relative = relative.trim();
-    let path = resolve_note_for_write(db, relative)?;
+    let path = resolve_note(db, relative)?;
     let stash =
         undo_path(db, relative).ok_or("there is nowhere to keep an undo on this machine")?;
     let previous = std::fs::read_to_string(&stash)
@@ -914,14 +891,28 @@ fn collect_notes(root: &Path, dir: &Path, into: &mut Vec<String>, depth: usize) 
     }
 }
 
-/// The note's name if `path` is inside the vault, and nothing if it is anywhere else.
+/// The note's name if `path` is a note of this vault, and nothing if it is anywhere else.
 ///
-/// Both sides are canonicalised before they are compared, because the vault path is a
-/// setting the operator typed and the path being checked has been through `fs_guard`: one
-/// may have a symlink or a `..` in it that the other does not, and a string comparison
-/// would answer "not in the vault" for a file plainly in the vault.
+/// Two questions in order, because there are two ways to arrive at the same note. **How it
+/// was spelled**: a path written as `<vault>/<name>` with no `..` in it is a note of the
+/// vault whatever its entries turn out to be links to -- the rule `resolve_note` states.
+/// **Where it ends up**: a path given as the link's target, or spelled with a `..` in the
+/// middle, is canonicalised and compared, because the vault path is a setting the operator
+/// typed and the path being checked has been through `fs_guard`, so one may carry a link or
+/// a `..` that the other does not.
 pub fn note_in_vault(db: &MemoryDb, path: &Path) -> Option<String> {
-    let root = vault_path(db).canonicalize().ok()?;
+    let root = vault_path(db);
+    if let Ok(relative) = path.strip_prefix(&root) {
+        // A `..` anywhere means the spelling is not self-evidently inside the vault, so the
+        // question falls through to where the path actually lands.
+        if !relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Some(relative.to_string_lossy().to_string());
+        }
+    }
+    let root = root.canonicalize().ok()?;
     let path = path.canonicalize().ok()?;
     let name = path.strip_prefix(&root).ok()?;
     Some(name.to_string_lossy().to_string())
@@ -1109,35 +1100,78 @@ mod tests {
         clear_stash(&db, "goals.md");
     }
 
-    /// A symlink inside the vault is a destination outside it, and a writer has to care.
+    /// The editor writes through the operator's own link, and the note it edits is the one
+    /// the rest of the app has been showing them all along.
     ///
-    /// `resolve_note` refuses the dangerous shapes of a path and cannot refuse this one:
-    /// `external/important.md` is a perfectly ordinary relative name, and `std::fs::write`
-    /// follows the directory symlink without comment. `reader::read` has always
-    /// canonicalised; so must anything that writes.
+    /// The inverse of this test shipped in #319, on the reasoning that a writer must refuse
+    /// a destination outside the root. `resolve_note` now says why that was the wrong half
+    /// of the problem to solve, and the shape checks that were doing the real work are
+    /// still here -- `a_save_cannot_leave_the_vault` covers them.
     #[cfg(unix)]
     #[test]
-    fn a_save_cannot_follow_a_symlink_out_of_the_vault() {
+    fn a_save_follows_a_link_the_operator_placed() {
         let (db, root) = fixture("save_symlink");
         ensure(&db).unwrap();
-        let outside = root.parent().unwrap().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("important.md"), "not yours").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("external")).unwrap();
+        let shared = root.parent().unwrap().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("rag.md"), "# RAG\n").unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("research")).unwrap();
 
-        // The existing file beyond the link, and a new one that would be created there.
-        assert!(save_note(&db, "external/important.md", "owned").is_err());
-        assert!(save_note(&db, "external/new.md", "owned").is_err());
-        assert_eq!(
-            std::fs::read_to_string(outside.join("important.md")).unwrap(),
-            "not yours"
+        save_note(&db, "research/rag.md", "# RAG\n\n## Now\n\nEdited here.\n").unwrap();
+        assert!(
+            std::fs::read_to_string(shared.join("rag.md"))
+                .unwrap()
+                .contains("Edited here."),
+            "the edit reached the file the link points at"
         );
-        assert!(!outside.join("new.md").exists());
 
-        // A note in a folder the save creates itself is still fine -- the check is about
-        // where the path lands, not about whether the folder is there yet.
-        assert!(save_note(&db, "projects/real.md", "# Real\n").is_ok());
-        clear_stash(&db, "projects/real.md");
+        // And it is undoable like any other note, because it is any other note.
+        restore_note(&db, "research/rag.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shared.join("rag.md")).unwrap(),
+            "# RAG\n"
+        );
+        clear_stash(&db, "research/rag.md");
+    }
+
+    /// A link is the operator's; a `..` in the name is the caller's. Only the second is an
+    /// attempt at something, and only the second is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_climbs_out_is_still_refused_even_through_a_link() {
+        let (db, root) = fixture("save_symlink_climb");
+        ensure(&db).unwrap();
+        let shared = root.parent().unwrap().join("shared2");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.parent().unwrap().join("sibling.md"), "untouched").unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("research")).unwrap();
+
+        assert!(save_note(&db, "research/../../sibling.md", "owned").is_err());
+        assert!(save_note(&db, "/etc/passwd.md", "owned").is_err());
+        assert_eq!(
+            std::fs::read_to_string(shared.parent().unwrap().join("sibling.md")).unwrap(),
+            "untouched"
+        );
+    }
+
+    /// `read_file` reporting "this came from your memory" has to agree with the rule, or a
+    /// linked note is consulted and the HUD never says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_still_counts_as_a_note_of_the_vault() {
+        let (db, root) = fixture("in_vault_link");
+        ensure(&db).unwrap();
+        let elsewhere = root.parent().unwrap().join("elsewhere.md");
+        std::fs::write(&elsewhere, "x").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("link.md")).unwrap();
+
+        assert_eq!(
+            note_in_vault(&db, &root.join("link.md")),
+            Some("link.md".to_string()),
+            "spelled inside the vault, so it is a note of the vault"
+        );
+        // Named by where it really is, it is not: that path is somebody else's file.
+        assert_eq!(note_in_vault(&db, &elsewhere), None);
     }
 
     /// Pointing AETHER1 at a different vault must not carry the first one's undo across.
