@@ -75,6 +75,33 @@ const CTX_LADDER: [u32; 4] = [16_384, 12_288, 10_240, 8_192];
 /// its nominal bit width: `Q4_K_M` is not four bits a parameter, because the K-quants keep
 /// some tensors at higher precision and every GGUF carries embeddings that are not
 /// quantised as far as the body. These are what the files on the hub actually weigh.
+///
+/// ## The block-scaled formats, and why `NVFP4` is not the 4.5 bits it looks like
+///
+/// `MXFP4`, `MXFP8` and `NVFP4` are not GGUF schemes at all -- they are the precisions
+/// models are increasingly *trained and shipped* in, and a model that arrives already in
+/// one of them is never converted, so its label reaches here instead of a `Q` label. Two of
+/// the three follow from their block layout:
+///
+///   * `MXFP4`: four-bit elements with one eight-bit exponent scale per block of 32, so
+///     4 + 8/32 = 4.25 bits, which is 0.53 bytes.
+///   * `MXFP8`: eight-bit elements, same scale per block of 32, so 8.25 bits, 1.03 bytes.
+///
+/// `NVFP4`'s block layout says 4 + 8/16 = 4.5 bits, or 0.56 bytes -- and the figure here is
+/// **0.76 instead, measured rather than derived**. The reason is that nobody ships a model
+/// that is only NVFP4. The recipe both NVIDIA and Thinking Machines use puts the body in
+/// NVFP4 and keeps a tail of layers at eight bits, and the checkpoint carries *one* label
+/// for the mixture, which is the label that arrives here. Inkling 2 Mini is the worked
+/// example and the only one so far: 26.4B parameters, twenty layers NVFP4 and four MXFP8,
+/// shipping at 20GB. That is 0.76 bytes a parameter, where the derived figure would have
+/// promised 14.9GB and been wrong by five gigabytes in the direction that #249 made
+/// expensive -- a model declared to fit, loaded, and then not fitting.
+///
+/// So this row is deliberately the conservative one, and it is a judgement rather than an
+/// arithmetic certainty: **if a genuinely pure-NVFP4 model ever ships, this figure will
+/// refuse it on a card it would have fitted, and should be split in two at that point.**
+/// Erring large refuses a model that would have run; erring small is #249. Of the two, this
+/// module has already chosen.
 const QUANT_BPP: &[(&str, f64)] = &[
     ("Q2_K", 0.40),
     ("IQ2", 0.36),
@@ -96,6 +123,11 @@ const QUANT_BPP: &[(&str, f64)] = &[
     ("Q5_K", 0.73),
     ("Q6_K", 0.84),
     ("Q8_0", 1.09),
+    // Shipped precisions rather than conversions. See the note above: `MXFP4` and `MXFP8`
+    // are their block layouts, `NVFP4` is measured off the one checkpoint that exists.
+    ("MXFP4", 0.53),
+    ("MXFP8", 1.03),
+    ("NVFP4", 0.76),
     ("BF16", 2.0),
     ("FP16", 2.0),
     ("F16", 2.0),
@@ -429,6 +461,75 @@ mod tests {
         assert_eq!(bytes_per_param("Q3_K_L"), Some(0.55));
         assert_eq!(bytes_per_param("q8_0"), Some(1.09), "case is not a quant");
         assert_eq!(bytes_per_param("MOSTLY"), None, "not a quantisation");
+    }
+
+    /// A model trained in a block-scaled precision is never converted, so the label that
+    /// reaches `bytes_per_param` is the one it was shipped in. Before these rows that was
+    /// a `None`, and a `None` here is not a smaller answer -- it is `model_size_of`
+    /// returning nothing, `local_context_room` returning nothing, and
+    /// `providers::local_context_window` falling back to clamping the model's own figure to
+    /// the ceiling with no memory check performed at all. For a model advertising a
+    /// million tokens that is a 16K window chosen from nothing, which is #249's shape.
+    #[test]
+    fn a_precision_a_model_was_shipped_in_is_a_quantisation_too() {
+        assert_eq!(bytes_per_param("MXFP4"), Some(0.53));
+        assert_eq!(bytes_per_param("MXFP8"), Some(1.03));
+        assert_eq!(bytes_per_param("NVFP4"), Some(0.76));
+        assert_eq!(bytes_per_param("nvfp4"), Some(0.76), "case is not a quant");
+    }
+
+    /// Inkling 2 Mini, the model the NVFP4 row is measured from: 26.4B total, 5.4B active
+    /// once its looped layers' three passes are counted, shipped at 20GB.
+    ///
+    /// Three things are asserted. The weight comes out at the size the file actually is,
+    /// rather than the 14.9GB its block layout would have promised. It is refused outright
+    /// on a 16GB card with 16GB behind it, which is the machine in the brief. And the thing
+    /// that refuses it is the weights and not the cache.
+    ///
+    /// The last of the three is the finding worth keeping: on every model this module has
+    /// sized before, the card was the constraint. Here the card cannot hold it at any
+    /// quantisation anyone publishes, and what decides whether it runs at all is **system
+    /// memory** -- 16GB refuses it, 32GB runs it off the card at the full ceiling. That is
+    /// a different sentence from "buy a bigger card" and the operator should get it right.
+    #[test]
+    fn the_looped_moe_is_sized_from_what_it_weighs_and_refused_honestly() {
+        let model = Model::from_quant(26.4, 5.4, "NVFP4").expect("NVFP4 is a known precision");
+        assert!(
+            (model.weights_gb - 20.064).abs() < 0.01,
+            "26.4B at 0.76 is the 20GB the checkpoint really is, not the 14.9GB 4.5 bits \
+             would have claimed: {}",
+            model.weights_gb
+        );
+
+        // The machine in the brief: a 6800 XT with 16GB, and 16GB of system memory behind
+        // it rather than the 32GB the `desktop` fixture assumes.
+        let sixteen = Machine {
+            ram_total_gb: 16.0,
+            vram_gb: Some(16.0),
+        };
+        let refused = plan(model, sixteen);
+        assert_eq!(refused.on_gpu, Some(false), "20GB does not sit on 14.4");
+        assert_eq!(
+            refused.context, None,
+            "no window fits, and that is not the same sentence as a small window"
+        );
+        assert!(!refused.fits);
+
+        /* Twice the memory, same card: it runs, off the card, at the ceiling. The card
+        never became big enough -- the host did. */
+        let plenty = plan(model, desktop());
+        assert_eq!(plenty.on_gpu, Some(false), "still not on the card");
+        assert_eq!(plenty.context, Some(CTX_CEILING));
+        assert!(plenty.fits, "32GB of system memory is what makes it run");
+
+        /* And the cache is emphatically not what refuses it: at the floor a 5.4B active
+        count costs under half a gigabyte against twenty gigabytes of weights. Sizing this
+        model's cache at 26.4B would have been the mistake the module warns about, and
+        would have changed neither verdict. */
+        assert!(
+            kv_gb(5.4, CTX_FLOOR) < 0.5,
+            "a looped mixture-of-experts caches like its active count"
+        );
     }
 
     #[test]
