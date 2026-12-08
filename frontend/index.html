@@ -843,6 +843,11 @@
                         </div>
                     </div>
                     <div id="note-save-status" class="hidden text-[10px] font-mono text-amber-300"></div>
+                    <!-- Where a note really lives, when it is a symlink the operator put in
+                         their vault. Shown because editing one writes through to wherever it
+                         points, and this line is the only visible sign the folder has a link
+                         in it at all -- everything else about such a note looks ordinary. -->
+                    <div id="note-linked" class="hidden text-[10px] font-mono text-slate-400"></div>
                     <div id="notes-body" class="flex-1 min-h-0 overflow-y-auto bg-slate-900/60 border border-cyan-500/20 rounded p-4 text-sm text-slate-200 leading-relaxed note-render">
                         <p class="text-xs font-mono text-slate-500">Pick a note above.</p>
                     </div>
