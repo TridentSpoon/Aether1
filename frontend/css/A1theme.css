@@ -574,6 +574,16 @@
   background-color: var(--neon-cyan);
 }
 
+/* accent-cyan-400 sets `accent-color`, which is how a browser paints the parts of a native
+   control it draws itself: a range's thumb and the filled half of its track, a checkbox's
+   tick and box. Tailwind's value is a fixed cyan, so the two Tone sliders in the theme pane
+   stayed cyan in every theme -- cyan on Retro's cream page and on Steampunk's walnut, in the
+   one pane whose whole subject is what colour the app is. Same remap as the colours above,
+   and it reaches the Model hub's checkbox too. */
+[data-theme] .accent-cyan-400 {
+  accent-color: var(--neon-cyan);
+}
+
 /* The whole avatar panel is the stage, not just the canvas inside it. The waveform strip sits
    below #hologram-viewport rather than within it, so colouring only the viewport left a lit
    ledge under a dark bay on the flat shells. One surface reads as a screen; two read as a
