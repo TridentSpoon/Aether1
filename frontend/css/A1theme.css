@@ -2077,6 +2077,77 @@ select,
     flex: 0 0 auto;
 }
 
+/* ---- modes and shelves ------------------------------------------------------------
+ *
+ * Three of the tabs are modes -- a tool belt each, one in force at a time -- and five are
+ * shelves of what the work left behind. They were drawn identically, which is why the
+ * strip was needed to say which of the two models named in this panel was about to
+ * answer. The weight does half of that job before a word is read.
+ */
+.chat-tab[data-chat-kind="mode"] {
+    letter-spacing: 0.08em;
+    font-weight: 600;
+}
+
+.chat-tab[data-chat-kind="shelf"] {
+    letter-spacing: 0.04em;
+    opacity: 0.82;
+}
+
+/* The mode you are in while you glance at a shelf. Dimmer than selected and brighter
+   than the rest: you have not left it, and you are not looking at it. */
+.chat-tab.mode-live,
+.studio-nav.mode-live {
+    color: var(--text-accent);
+    opacity: 0.75;
+}
+
+.chat-tab.mode-live {
+    border-bottom-color: var(--border-neon);
+}
+
+/* ---- what the mode in force brings -------------------------------------------------
+ *
+ * One line, under the tabs in the HUD and under the stage bar in the studio, saying the
+ * model that will answer, the tools it has, how far it may act and where. Quiet by
+ * design: it is a label on the room, not a control, and nothing on it can be pressed.
+ */
+.mode-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.9rem;
+    padding: 0.3rem 0.75rem;
+    border-bottom: 1px solid var(--border-neon);
+    background: var(--tint-main);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    line-height: 1.5;
+    color: var(--text-dim);
+}
+
+.mode-strip-name {
+    color: var(--text-accent);
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+}
+
+.mode-strip-field b {
+    color: var(--text-main);
+    font-weight: 500;
+}
+
+/* The folder, last and allowed to be cut: it is the longest value on the line and the
+   one whose beginning matters least. */
+.mode-strip-where {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 40%;
+    opacity: 0.85;
+}
+
 /* The seam between talking and looking. */
 .chat-tab-rule {
     flex: 0 0 auto;
