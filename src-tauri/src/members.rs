@@ -58,9 +58,10 @@
 //! any of this existed. That is deliberate: this change must be invisible on his desktop.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::llm::MemoryDb;
-use crate::serve_auth::DeviceOwner;
+use crate::serve_auth::{self, DeviceOwner};
 
 /// The owner's member id. Fixed rather than generated so that a database opened by an
 /// older build, a migration, and a fresh install all name the same member -- and so that
@@ -260,6 +261,107 @@ pub fn describe_device_owner(owner: &DeviceOwner, db: &MemoryDb) -> String {
             _ => "nobody (that member was removed)".to_string(),
         },
     }
+}
+
+/// Which of the four answers `describe_device_owner` is giving, as a word a pane can branch
+/// on.
+///
+/// The prose is for a person to read and must stay prose -- "nobody (that member was
+/// removed)" is the right sentence and the wrong thing to compare a string against. A pane
+/// that wants to draw a loose end differently from a kitchen screen needs the kind, and a
+/// pane that wants to preselect a member in a menu needs the id. Both are added beside the
+/// sentence rather than in place of it, because the sentence is what `aether1 devices`
+/// prints.
+pub fn device_owner_kind(owner: &DeviceOwner, db: &MemoryDb) -> &'static str {
+    match owner {
+        DeviceOwner::Owner => "owner",
+        DeviceOwner::Shared => "shared",
+        DeviceOwner::Member(id) => match db.member(id) {
+            Ok(Some(_)) => "member",
+            // Not "shared", even though `resolve` treats it as one. The two questions are
+            // different: what this device *may do* is shared, and what the owner needs to
+            // *see* is that somebody left a machine behind.
+            _ => "gone",
+        },
+    }
+}
+
+/// The paired-device list in the one shape every pane draws it in.
+///
+/// There were two of these: `lan.rs` built one with `whose` on it and said in its own doc
+/// comment that it was "shared with profile.rs's half of the same list so the two panes can
+/// never disagree about who is paired" -- while `profile.rs::devices` built its own without
+/// `whose` at all. The comment described an intention rather than the code. So the builder
+/// lives here, next to the member rules it has to read, and both panes call it.
+pub fn devices_payload(db: &MemoryDb) -> Value {
+    let devices: Vec<Value> = serve_auth::paired_devices()
+        .into_iter()
+        .map(|device| {
+            json!({
+                "id": device.id,
+                "label": device.label,
+                "paired_at": device.paired_at,
+                "whose": describe_device_owner(&device.owner, db),
+                "whose_kind": device_owner_kind(&device.owner, db),
+                // The member id only when it is still a member's. A `gone` device's stored
+                // id points at nobody, and handing it to a pane invites the pane to
+                // preselect a name that is not in its menu.
+                "whose_id": match &device.owner {
+                    DeviceOwner::Member(id) if db.member(id).ok().flatten().is_some() => {
+                        Value::String(id.clone())
+                    }
+                    _ => Value::Null,
+                },
+            })
+        })
+        .collect();
+    json!({
+        "pairing_set_up": serve_auth::pairing_is_set_up(),
+        "devices": devices,
+    })
+}
+
+/// Who the screen in front of you thinks you are, and what that lets you do.
+///
+/// The app has never had to ask this, because the answer was always "the operator". Now a
+/// page can be loaded on a phone that belongs to one member, or on a screen that belongs to
+/// nobody, and three things in the interface change with the answer: whether a refusal is
+/// worth explaining before it happens, whether to offer the household list as a way of
+/// saying which of you is here, and whose name the companion greets.
+///
+/// `may_approve` and `may_write_settings` are sent rather than derived from `kind` in the
+/// page, so the interface cannot drift from the gate: both are read from `Authority`, which
+/// is the thing `owner_only` consults.
+pub fn whoami(caller: &Caller) -> Value {
+    let (kind, id, name) = match caller {
+        Caller::Member(member) if member.id == OWNER_ID => {
+            ("owner", Some(member.id.clone()), member.name.clone())
+        }
+        Caller::Member(member) => ("member", Some(member.id.clone()), member.name.clone()),
+        Caller::Shared { device } => ("shared", None, device.clone()),
+    };
+    json!({
+        "kind": kind,
+        "id": id,
+        // The member's name, or the device's label when nobody in particular is asking.
+        // Never an id: see `Caller::describe`.
+        "name": name,
+        "may_approve": caller.may_approve(),
+        "may_write_settings": caller.may_write_settings(),
+        // What a refusal *would* say, built by the one function that words refusals, so
+        // the notice a shared screen shows before trying something and the 403 it gets if
+        // it tries anyway are the same sentence.
+        //
+        // Null for a caller who would not be refused. `refusal` is written for the person
+        // being turned down and reads as nonsense about anybody else -- the owner's own
+        // came out as "is the owner's to do; Operator can ask, and the owner approves it",
+        // which is the owner being told to ask themselves. Driven, not reasoned about.
+        "refusal": if caller.may_write_settings() {
+            Value::Null
+        } else {
+            Value::String(refusal(caller, "Changing what this machine will do"))
+        },
+    })
 }
 
 /// A fresh member id.
@@ -490,6 +592,98 @@ mod tests {
         assert_eq!(tidy_name("Chloe\u{0007}"), "Chloe");
         assert_eq!(tidy_name("   "), OWNER_DEFAULT_NAME);
         assert_eq!(tidy_name(&"m".repeat(100)).chars().count(), 40);
+    }
+
+    #[test]
+    fn the_kind_of_owner_a_device_has_is_a_word_a_pane_can_branch_on() {
+        let db = temp_db("device_owner_kind");
+        let millie = db.add_member("Millie").unwrap();
+        assert_eq!(device_owner_kind(&DeviceOwner::Owner, &db), "owner");
+        assert_eq!(device_owner_kind(&DeviceOwner::Shared, &db), "shared");
+        assert_eq!(
+            device_owner_kind(&DeviceOwner::Member(millie.id.clone()), &db),
+            "member"
+        );
+
+        // The one that matters: a device left behind by a removed member *resolves* to a
+        // shared device, because that is the authority it should have -- but it must not
+        // be *reported* as one, or the pane draws a loose end as a kitchen screen working
+        // as intended.
+        db.remove_member(&millie.id).unwrap();
+        assert_eq!(
+            device_owner_kind(&DeviceOwner::Member(millie.id.clone()), &db),
+            "gone"
+        );
+        assert_eq!(
+            resolve(&DeviceOwner::Member(millie.id), "Her tablet", &db).authority(),
+            Authority::Member
+        );
+    }
+
+    #[test]
+    fn whoami_says_what_the_gate_says() {
+        // The page is told `may_approve` rather than working it out from `kind`, so these
+        // two have to be the same answer or the interface offers what the gate refuses.
+        let owner = whoami(&Caller::Member(Member::owner("Trident")));
+        assert_eq!(owner["kind"], "owner");
+        assert_eq!(owner["name"], "Trident");
+        assert_eq!(owner["may_approve"], true);
+        assert_eq!(owner["may_write_settings"], true);
+        // Nothing would refuse the owner, so there is no refusal to word.
+        assert_eq!(owner["refusal"], serde_json::Value::Null);
+
+        let member = whoami(&Caller::Member(Member {
+            id: "m1".to_string(),
+            name: "Millie".to_string(),
+            authority: Authority::Member,
+        }));
+        assert_eq!(member["kind"], "member");
+        assert_eq!(member["may_approve"], false);
+        // The refusal is the one `refusal()` words, so the notice a page shows before
+        // trying and the 403 it gets if it tries anyway are the same sentence.
+        assert!(
+            member["refusal"].as_str().unwrap().contains("Millie"),
+            "{member}"
+        );
+
+        let shared = whoami(&Caller::Shared {
+            device: "Kitchen screen".to_string(),
+        });
+        assert_eq!(shared["kind"], "shared");
+        assert_eq!(shared["id"], serde_json::Value::Null);
+        assert_eq!(shared["name"], "Kitchen screen");
+        assert_eq!(shared["may_approve"], false);
+        assert!(
+            shared["refusal"]
+                .as_str()
+                .unwrap()
+                .contains("Kitchen screen"),
+            "{shared}"
+        );
+    }
+
+    #[test]
+    fn a_member_raised_to_owner_can_approve_and_write_settings() {
+        // Written down because `server.rs` once claimed the opposite. `set_member_authority`
+        // refuses the owner's *own row* and nothing else, so this call succeeds and grants
+        // the machine. Nothing in the interface offers it; if that ever changes, it is a
+        // decision somebody made rather than one this test let slide.
+        let db = temp_db("raise_to_owner");
+        let millie = db.add_member("Millie").unwrap();
+        assert_eq!(millie.authority, Authority::Member);
+        assert!(db
+            .set_member_authority(&millie.id, Authority::Owner)
+            .unwrap());
+        let raised = db.member(&millie.id).unwrap().unwrap();
+        assert!(raised.authority.may_approve());
+        assert!(raised.authority.may_write_settings());
+
+        // And the owner's own row still cannot be demoted, so the house always has
+        // somebody who can approve things.
+        assert!(!db
+            .set_member_authority(OWNER_ID, Authority::Member)
+            .unwrap());
+        assert!(db.owner().authority.may_approve());
     }
 
     #[test]

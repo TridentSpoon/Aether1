@@ -309,6 +309,10 @@ pub fn run_with_events(
         &crate::code_sandbox::Access {
             write_workspace: level.writes_the_project(),
             extra: crate::code_policy::mounts(&root),
+            // The toolchain, the headers and the system's own files: a build needs them,
+            // and the operator pointed this at their own project on purpose. See
+            // `Access::system_only` for the box that leaves them out.
+            system_only: false,
             engine_state: Some(state),
         },
     )
@@ -733,6 +737,7 @@ mod tests {
                 &crate::code_sandbox::Access {
                     write_workspace: true,
                     extra: Vec::new(),
+                    system_only: false,
                     engine_state,
                 },
             )

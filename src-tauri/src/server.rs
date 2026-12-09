@@ -445,6 +445,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/whoami", get(whoami))
         .route("/api/members", get(list_members).post(add_member))
         .route("/api/members/rename", post(rename_member))
         .route("/api/members/authority", post(set_member_authority))
@@ -456,6 +457,12 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/sessions/delete", post(delete_session))
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
+        .route(
+            "/api/connectors",
+            get(connectors_list).post(connectors_save),
+        )
+        .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/allow", post(connectors_allow))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
@@ -2424,6 +2431,19 @@ struct SessionBody {
     title: Option<String>,
 }
 
+/// Who is asking, and what that lets them do.
+///
+/// Every page in the interface was written when the answer was "the operator", and several
+/// of them still assume it: a member's phone draws the owner's consent cards and a kitchen
+/// screen offers a Save button that cannot save. This is the one read that lets a page know
+/// better before it offers something that will be refused.
+///
+/// Readable by anybody, because the answer is about the caller and tells them nothing they
+/// could not find out by trying.
+async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
+    Json(members::whoami(&caller))
+}
+
 /// Who lives here.
 ///
 /// Readable by anybody who got through the door, including a shared screen: a household
@@ -2493,9 +2513,16 @@ async fn rename_member(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Changes what a member may do. Raising somebody to the owner is not reachable here and
-/// not reachable anywhere: `MemoryDb::set_member_authority` refuses the owner's own row, so
-/// there is always exactly one owner and no call can leave the house without one.
+/// Changes what a member may do.
+///
+/// `MemoryDb::set_member_authority` refuses the *owner's own row*, so no call can leave the
+/// house without somebody who can approve things. It does **not** refuse raising another
+/// member to `Authority::Owner`, and an earlier version of this comment said it did. The
+/// difference matters: the second reading would make this route incapable of granting
+/// approval, and the code has always been capable of it. Nothing in the interface offers
+/// it -- the Household pane shows a member's authority and has no control that changes it --
+/// so the capability is reachable by a request and by nothing a person can tap. Said out
+/// loud here rather than left to be rediscovered.
 async fn set_member_authority(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
@@ -2681,6 +2708,73 @@ async fn open_vault_folder(
 /// outside the vault folder than the companion's own tools can -- vault::reader checks
 /// every name it is handed, both for its shape and, after canonicalising, for where it
 /// actually lands.
+async fn connectors_list(State(state): State<AppState>) -> Json<Vec<crate::connectors::Server>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::connectors(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+async fn connectors_save(
+    State(state): State<AppState>,
+    Json(servers): Json<Vec<crate::connectors::Server>>,
+) -> Result<Json<Vec<crate::connectors::Server>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || commands::save_connectors(&engine, servers))
+        .await
+        .map_err(internal_error)?
+        // A name that is not a name, a missing command, two connectors sharing a name: all
+        // of them are the caller's mistake rather than the server's.
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct ConnectorName {
+    name: String,
+}
+
+/// Starts one connector and asks it what it offers.
+///
+/// Deliberately a request of its own rather than something saving a connector does for
+/// you: starting somebody else's program is an act, and it happens when the operator
+/// presses the button that says so.
+async fn connectors_check(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorName>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server =
+        tokio::task::spawn_blocking(move || commands::probe_connector(&engine, &body.name))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorAllow {
+    name: String,
+    tool: String,
+    allowed: bool,
+}
+
+async fn connectors_allow(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorAllow>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::allow_connector_tool(&engine, &body.name, &body.tool, body.allowed)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
 async fn vault_notes(State(state): State<AppState>) -> Json<Vec<vault::reader::NoteSummary>> {
     let engine = state.engine.clone();
     Json(

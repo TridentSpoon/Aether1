@@ -422,6 +422,16 @@
                word somebody has to read. */
             '--text-accent': readable(main, background, ACCENT_CONTRAST),
             '--text-highlight': readable(highlight, background, ACCENT_CONTRAST),
+            /* The colour of something wrong. Not one of the preset's own colours: a theme
+               picks what it wants to look like, and "this is a loose end" has to be the
+               same idea in every one of them or it is decoration. Put through `readable`
+               for the same reason the two accents are -- Daylight's near-white page turns
+               an ordinary red into something a caption cannot be written in.
+               It had no definition at all until now, and `.code-effective-mismatch` has
+               been asking for it since the effective-permissions report shipped: the one
+               line that says the sandbox is not what the settings claim was drawn in
+               whatever colour it happened to inherit. */
+            '--text-danger': readable('#ff4d6d', background, ACCENT_CONTRAST),
             /* The quiet half of the text -- labels, captions, units -- is the ink faded
                towards the ground. How far it can fade before it stops being readable is not
                the same in both directions. On a dark ground 45% lands around 6:1 against it,
