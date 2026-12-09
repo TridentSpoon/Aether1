@@ -1093,38 +1093,20 @@ async fn handle(mut inbound: tokio::net::UnixStream, db: MemoryDb) -> std::io::R
         return Ok(());
     };
 
-    // Where this would actually go, settled before anybody is asked.
+    // This machine, by name, before anything is looked up.
     //
-    // Resolved once, here, and connected to **by address** below. Connecting by name would
-    // ask the question a second time, and a name may answer differently each time it is
-    // asked -- which is the whole of a rebinding attack: the lookup the policy was checked
-    // against and the lookup the kernel makes need to be the same one.
-    //
-    // Before the `covers` check below, not after, for two reasons. A card is an invitation
-    // to say yes, and whether the box may reach this machine is not a question worth putting
-    // to anybody. And `remember_pending` would otherwise list the host as something the
-    // operator could allow, which it is not.
-    let resolved = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::lookup_host((target.host.as_str(), target.port)),
-    )
-    .await;
-    let found: Vec<std::net::SocketAddr> = match resolved {
-        Ok(Ok(addresses)) => addresses.collect(),
-        // A name that does not resolve is a 502 below, where every other unreachable
-        // destination is handled; it is not a policy decision.
-        Ok(Err(_)) | Err(_) => Vec::new(),
-    };
-    let destinations = match public_destinations(&target.host, found) {
-        Ok(addresses) => addresses,
-        Err(_) => {
-            remember_denied(&db, &target.host, LOCAL_DESTINATION);
-            inbound
-                .write_all(local_refusal_response(&target.host).as_bytes())
-                .await?;
-            return Ok(());
-        }
-    };
+    // Ahead of the `covers` check for two reasons. A card is an invitation to say yes, and
+    // whether the box may reach this machine is not a question worth putting to anybody. And
+    // `remember_pending` would otherwise list the host as something the operator could
+    // allow, which it is not. The address half of the same question is below, after the
+    // host has been permitted -- see there for why it cannot come first.
+    if !local_destinations_allowed() && is_local_host_name(&target.host) {
+        remember_denied(&db, &target.host, LOCAL_DESTINATION);
+        inbound
+            .write_all(local_refusal_response(&target.host).as_bytes())
+            .await?;
+        return Ok(());
+    }
 
     // The policy is read per connection, from the workspace, so allowing a domain takes
     // effect on the next request rather than the next restart.
@@ -1166,9 +1148,47 @@ async fn handle(mut inbound: tokio::net::UnixStream, db: MemoryDb) -> std::io::R
         }
     }
 
-    // To the addresses already vetted above, in the order the resolver gave them, and never
-    // to the name again. An empty list is a name that did not resolve, and falls into the
-    // same 502 as a host that refused the connection.
+    // Where this would actually go, settled now that the host itself is permitted.
+    //
+    // *After* the policy and the card, not before: a lookup is itself a message out, and the
+    // name is the box's to choose. Resolving first would let a command spell data into the
+    // labels of a host nobody allowed and have the configured resolver carry it, with the
+    // refusal arriving too late to matter. Nothing here is reached until the host is one the
+    // policy covers or the operator said yes to.
+    //
+    // Resolved once, and connected to **by address** below. Connecting by name would ask the
+    // question a second time, and a name may answer differently each time it is asked --
+    // which is the whole of a rebinding attack: the lookup the policy was checked against
+    // and the lookup the kernel makes need to be the same one.
+    let resolved = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((target.host.as_str(), target.port)),
+    )
+    .await;
+    let found: Vec<std::net::SocketAddr> = match resolved {
+        Ok(Ok(addresses)) => addresses.collect(),
+        // A name that does not resolve is a 502 below, where every other unreachable
+        // destination is handled; it is not a policy decision.
+        Ok(Err(_)) | Err(_) => Vec::new(),
+    };
+    // An allowed host that answers with a local address is still refused. This is the half
+    // of the local question that a name cannot settle: `nip.io` and friends look like
+    // ordinary domains and are allowed as such, and what they resolve to is only knowable
+    // here.
+    let destinations = match public_destinations(&target.host, found) {
+        Ok(addresses) => addresses,
+        Err(_) => {
+            remember_denied(&db, &target.host, LOCAL_DESTINATION);
+            inbound
+                .write_all(local_refusal_response(&target.host).as_bytes())
+                .await?;
+            return Ok(());
+        }
+    };
+
+    // To the addresses just vetted, in the order the resolver gave them, and never to the
+    // name again. An empty list is a name that did not resolve, and falls into the same 502
+    // as a host that refused the connection.
     let mut connecting = Err(std::io::Error::new(
         ErrorKind::AddrNotAvailable,
         format!("{} did not resolve to any address", target.host),
@@ -1956,6 +1976,10 @@ mod tests {
     /// The decision on its own, which the end-to-end test can only reach one way round.
     #[test]
     fn a_destination_on_this_machine_is_refused_whatever_the_policy_says() {
+        // Held because the decision reads `local_destinations_allowed`, which the far-end
+        // tests set for their duration. Without this, one of them running alongside would
+        // turn this test's refusals into passes.
+        let _guard = alone();
         let address = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
 
         // Public: through, and the addresses come back in the order they were given, because
@@ -2058,6 +2082,9 @@ mod tests {
     /// to delete.
     #[test]
     fn a_domain_is_a_host_and_not_a_url() {
+        // `domain_name` refuses local names only while local destinations are not permitted,
+        // so this test and a far-end test cannot be in flight at the same time.
+        let _guard = alone();
         assert_eq!(domain_name(" Crates.IO. ").unwrap(), "crates.io");
         for (bad, says) in [
             ("https://crates.io", "URL"),
