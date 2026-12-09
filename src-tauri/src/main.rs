@@ -1692,6 +1692,22 @@ fn code_local_models_rust() -> Vec<commands::LocalModelChoice> {
     commands::code_local_models()
 }
 
+/// Every job and what it runs on, for the pane that lists them.
+#[tauri::command(async)]
+fn task_seats_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::seats::Seat> {
+    commands::task_seats(&engine)
+}
+
+/// Earmarks a model for a job, or clears it when `model` is None.
+#[tauri::command(async)]
+fn set_task_model_rust(
+    engine: tauri::State<LlmEngine>,
+    kind: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    commands::set_task_model(&engine, &kind, model.as_deref())
+}
+
 #[tauri::command(async)]
 fn code_set_model_preference_rust(
     engine: tauri::State<LlmEngine>,
@@ -3965,6 +3981,8 @@ fn main() {
             code_agents_ask_rust,
             code_local_models_rust,
             code_set_model_preference_rust,
+            task_seats_rust,
+            set_task_model_rust,
             code_run_approved_rust,
             code_engine_run_rust,
             code_chat_history_rust,

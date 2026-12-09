@@ -14,6 +14,7 @@ mod persona;
 mod pricing;
 pub(crate) mod providers;
 pub mod routing;
+pub mod seats;
 mod stt;
 pub mod telemetry;
 pub mod tts;
