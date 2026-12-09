@@ -699,7 +699,15 @@ class VoiceAudioEngine {
                     // Mid-queue, the next clip is about to start: staying SPEAKING keeps
                     // the avatar steady across the seam. enqueueTTS emits IDLE when it
                     // drains.
-                    if (!this.ttsQueue.length) {
+                    //
+                    // The claim check is what the wait below made necessary: reporting is
+                    // no longer synchronous with `ended`, so a Replay, the voice test or an
+                    // avatar tap can take the speaker in between -- and it has already set
+                    // SPEAKING for its own clip by the time this runs. Saying IDLE here
+                    // would blank the avatar and the frequency readout while that clip is
+                    // still talking. A cut that left the speaker free is reported by
+                    // enqueueTTS's own IDLE, which tests `currentAudio` for exactly this.
+                    if (!this.ttsQueue.length && claim === this.playClaim) {
                         if (this.onStateChange) this.onStateChange('IDLE');
                         if (this.onAudioFrequency) this.onAudioFrequency(new Uint8Array(64));
                     }
