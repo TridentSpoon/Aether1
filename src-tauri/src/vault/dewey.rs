@@ -192,9 +192,20 @@ pub struct Filed {
 pub fn classify(text: &str, note: &str) -> Filed {
     let (frontmatter, body) = crate::tools::skills::split_frontmatter(text);
 
+    /* Padded to three digits here, at the one place a class enters the program, so that
+    everything downstream can assume one width.
+
+    Found by review on this PR, and it was a real hole rather than untidiness. A note written
+    `class: 2` was *grouped* under division `20` by the listing -- which pads for display --
+    but narrowing to `"20"` matched note codes by prefix, and `"2"` does not start with
+    `"20"`. So the listing offered a call that could not return the note it had just counted,
+    and past the three sample names a division shows, the note was unreachable by any class
+    walk at all. Padding at the edge rather than teaching each comparison about short codes:
+    one rule in one place cannot drift out of step with another. */
     let class = crate::tools::skills::frontmatter_value(frontmatter, "class")
         .map(|c| c.trim().to_string())
         .filter(|c| is_code(c))
+        .map(|c| format!("{c:0<3}"))
         .unwrap_or_else(|| UNFILED.to_string());
 
     let description = crate::tools::skills::frontmatter_value(frontmatter, "description")
@@ -290,7 +301,7 @@ fn as_prefix(asked: &str) -> String {
 
     match asked.len() {
         // A class or a division, written at its own length: it already says what it means.
-        0 | 1 | 2 => asked,
+        0..=2 => asked,
         // Three digits, so the zeroes are padding and say which level was meant. `000` is a
         // real class rather than an empty request, which is why this is a match on the
         // suffix and not a trim.
@@ -604,7 +615,34 @@ mod tests {
     /// would unfile the note.
     #[test]
     fn a_short_class_is_still_a_class() {
-        assert_eq!(classify("---\nclass: 2\n---\nx", "n.md").class, "2");
+        assert_eq!(classify("---\nclass: 2\n---\nx", "n.md").class, "200");
+        assert_eq!(classify("---\nclass: 21\n---\nx", "n.md").class, "210");
+    }
+
+    /// The hole review found: a note written `class: 2` was counted in division 20 and then
+    /// could not be reached from it, because `"2"` does not start with `"20"`. Walked here
+    /// the whole way -- class listing, division listing, the call it offers, the notes --
+    /// because the fault was in the join between those steps and not in any one of them.
+    #[test]
+    fn a_shorthand_class_is_reachable_by_the_walk_that_counts_it() {
+        let filed = classify("---\nclass: 2\n---\n# Shorthand\n", "shorthand.md");
+        let notes = vec![filed];
+
+        let divisions = render_divisions(&notes, "2", false);
+        assert!(divisions.contains("shorthand.md"), "{divisions}");
+
+        let offered = divisions
+            .rsplit_once("class: \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(code, _)| code.to_string())
+            .expect("the listing offers a next call");
+
+        let narrowed = as_prefix(&offered);
+        let page = render_notes(&notes, &narrowed, |n| n.class.starts_with(&narrowed), false);
+        assert!(
+            page.contains("shorthand.md"),
+            "narrowing to {offered:?} lost the note it had just counted: {page}"
+        );
     }
 
     #[test]
