@@ -180,6 +180,23 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   opacity: 0.6;
 }
 
+/* The names on the seam. The rule drew the split between the modes and the shelves
+   from the start; this says which is which, because the split is the whole idea the
+   mode strip is built on and a bare line says nothing about it. */
+.studio-nav-head {
+  margin: 10px 9px 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  opacity: 0.75;
+}
+
+.studio-nav-list > .studio-nav-head:first-child {
+  margin-top: 2px;
+}
+
 /* ---- recents --------------------------------------------------------------------- */
 
 .studio-recents {
@@ -1571,5 +1588,34 @@ html[data-shell="studio"][data-studio-avatar="background"] #stage-avatar-opacity
  */
 .chat-tab.module-off,
 .studio-nav.module-off {
+  display: none;
+}
+
+/* ---- the mode strip in the studio --------------------------------------------------
+ *
+ * The tab strip is hidden here because the sidebar says the same thing. This is not,
+ * because nothing else in the studio says what the mode in force brings. Centred on the
+ * conversation's own column so it reads as a label on that column rather than a band
+ * across the stage.
+ */
+html[data-shell="studio"] .mode-strip {
+  border-bottom: 0;
+  background: transparent;
+  padding-top: 6px;
+  padding-bottom: 0;
+}
+
+/* Only in Chat, where the conversation below it is a centred 820px column and a
+   full-width line over it would belong to nothing. Code and Terminal fill the stage, so
+   the strip lines up with their left edge instead. */
+html[data-shell="studio"][data-mode="conversation"] .mode-strip {
+  width: min(820px, 100%);
+  margin: 0 auto;
+}
+
+/* The stage bar names the companion's model. In Code that model is not the one about to
+   answer -- the strip names that one -- and two models named a centimetre apart, both
+   correct and neither explained, is the confusion the strip was built to end. */
+html[data-shell="studio"]:not([data-mode="conversation"]) #studio-model-trigger {
   display: none;
 }
