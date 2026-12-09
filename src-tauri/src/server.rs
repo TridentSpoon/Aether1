@@ -1261,7 +1261,7 @@ async fn revoke_device(
     // `id: "all"` revokes every device including the owner's, so without this a member
     // could lock the owner out of their own machine until they paired again. Taking access
     // away is the same authority as giving it.
-    owner_only(&caller, "Revoking a device")?;
+    the_owner_alone(&caller, "Revoking a device")?;
     crate::profile::revoke(&req.id)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1428,15 +1428,13 @@ async fn set_always_allowed(
     CallerOf(caller): CallerOf,
     Json(req): Json<AlwaysAllowRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // A standing exception is approval given once for every time afterwards. It used to be
-    // gated on `may_approve`, which was the same set of people as the owner; now that an
-    // approver exists the two questions come apart, and this one is the owner's. What it
-    // changes is what the machine will do *without asking anybody*, and the point of a
-    // second approver is somebody who can be asked. So an admin may answer this card
-    // and may not remove the card. See `Authority::may_allow_without_asking`.
-    //
-    // This takes nothing from anybody: every caller who could grant one before is an owner.
-    if !caller.may_allow_without_asking() {
+    // A standing exception is approval given once for every time afterwards, so it belongs
+    // to whoever may approve at all -- which, since Trident chose a full admin, is an admin
+    // as well as the owner. Worth saying why it is not held back: `tool_always_allow` is
+    // not a key `/api/settings` will write (the allowlist from #304 refuses it), so this is
+    // genuinely a second door rather than a lock in front of an open one -- and a lock kept
+    // against somebody who may turn the sandbox off would be the decoration.
+    if !caller.may_approve() {
         return Err((
             StatusCode::FORBIDDEN,
             members::refusal(&caller, "Allowing a tool without asking"),
@@ -2449,7 +2447,7 @@ async fn add_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberName>,
 ) -> Result<Json<members::Member>, (StatusCode, String)> {
-    owner_only(&caller, "Adding somebody to the household")?;
+    the_owner_alone(&caller, "Adding somebody to the household")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || engine.db().add_member(&req.name))
         .await
@@ -2463,7 +2461,7 @@ async fn rename_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberRename>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Renaming somebody")?;
+    the_owner_alone(&caller, "Renaming somebody")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || engine.db().rename_member(&req.id, &req.name))
         .await
@@ -2478,19 +2476,18 @@ async fn rename_member(
 /// house without somebody who can approve things. It does **not** refuse raising another
 /// member to `Authority::Owner`, and an earlier version of this comment said it did.
 ///
-/// The Household pane now has a control on this route, and it offers two of the three
-/// values: a member can be raised to `Admin` and lowered back. A second `Owner` is
-/// reachable by a request and by nothing a person can tap -- deliberately, and it is the
-/// answer to a different question than the one that got asked. What was wanted was a second
-/// person who can say yes to a card; a second owner is also a second person who can turn
-/// the sandbox off, and if that is ever wanted it should be chosen on purpose rather than
-/// arrived at by pressing the only button there was.
+/// The Household pane has a control on this route, and it offers two of the three values:
+/// a member can be made an `Admin` and taken back down. A second `Owner` is reachable by a
+/// request and by nothing a person can tap. That is still the right shape now that an admin
+/// runs the machine, because the one thing the owner has left is deciding who lives here --
+/// a button that hands *that* away as a side effect of promoting somebody would be a
+/// different decision from the one that was made, and it is not this route's to make.
 async fn set_member_authority(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberAuthority>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Changing what somebody may do")?;
+    the_owner_alone(&caller, "Changing what somebody may do")?;
     let engine = state.engine.clone();
     let changed = tokio::task::spawn_blocking(move || {
         engine.db().set_member_authority(&req.id, req.authority)
@@ -2515,7 +2512,7 @@ async fn remove_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberId>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Removing somebody from the household")?;
+    the_owner_alone(&caller, "Removing somebody from the household")?;
     let engine = state.engine.clone();
     let removed = tokio::task::spawn_blocking(move || engine.db().remove_member(&req.id))
         .await
@@ -2555,7 +2552,7 @@ async fn set_device_owner(
     CallerOf(caller): CallerOf,
     Json(req): Json<DeviceOwnerRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Saying whose a device is")?;
+    the_owner_alone(&caller, "Saying whose a device is")?;
     let owner = if req.shared {
         serve_auth::DeviceOwner::Shared
     } else {
@@ -2587,9 +2584,24 @@ async fn set_device_owner(
     }
 }
 
-/// Refuses anybody but the owner, in the words `members::refusal` chooses.
+/// Refuses anybody who may not change what the machine will do -- the owner and, since
+/// Trident's call, an admin. In the words `members::refusal` chooses.
 fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
     if caller.may_write_settings() {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
+}
+
+/// Refuses anybody but the owner for the handful of calls that decide **who lives here**.
+///
+/// Kept apart from `owner_only` rather than folded into it, because the two now admit
+/// different people and the difference is the entire remaining meaning of the `Owner` rung.
+/// An admin runs the machine; the owner decides who may run it. The two directions an admin
+/// could otherwise take the house away from the person whose house it is are making more
+/// admins, and `revoke` with `id: "all"`, which cuts off every paired device at once.
+fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_change_the_household() {
         return Ok(());
     }
     Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))

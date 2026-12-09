@@ -1334,7 +1334,7 @@ mod tests {
         // migration -- but it does need the word to come back as itself. A row that went in
         // as `admin` and came back as `member` would silently take a yes away from
         // somebody who had been given one.
-        let db = temp_db("members_approver_round_trip");
+        let db = temp_db("members_admin_round_trip");
         let steph = db.add_member("Steph").unwrap();
         assert!(db
             .set_member_authority(&steph.id, Authority::Admin)
@@ -1343,7 +1343,9 @@ mod tests {
         let read = db.member(&steph.id).unwrap().unwrap();
         assert_eq!(read.authority, Authority::Admin);
         assert!(read.authority.may_approve());
-        assert!(!read.authority.may_write_settings());
+        assert!(read.authority.may_write_settings());
+        // The one thing the word still has to carry: an admin is not the owner.
+        assert!(!read.authority.may_change_the_household());
 
         // And through the whole list, which is what the Household pane draws from.
         let listed = db.members().unwrap();

@@ -1551,10 +1551,11 @@
 
             <!-- SECTION: HOUSEHOLD -- who lives here.
                  The list is the household's: a name, one line saying what that person may
-                 do, and one control that changes it. That control makes an admin and never an owner: a
-                 second owner is also a second person who can turn the sandbox off, which
-                 is the answer to a question nobody asked here. It does take one back down,
-                 because a row a request has raised must be one this pane can undo. See
+                 do, and one control that changes it. That control makes an admin and never
+                 an owner: what the owner has that an admin does not is deciding who lives
+                 here, and a button that handed that away as a side effect would be making a
+                 decision of its own. It does take an owner back down, because a row a
+                 request has raised must be one this pane can undo. See
                  src-tauri/src/members.rs. -->
             <section class="settings-pane" data-settings-section="household">
                 <div class="settings-pane-head">
@@ -1586,11 +1587,14 @@
                         and memories. They approve nothing to begin with: a proposal raised
                         in their conversation waits for an admin.
                         <strong>Make them an admin</strong> gives you a second pair of hands
-                        on the consent card &mdash; they can say yes to what the companion
-                        has just asked about, from their own device. It does not let them
-                        change settings, turn the sandbox off, decide which hosts it may
-                        reach, or tick &ldquo;don&rsquo;t ask again&rdquo; on a tool: those
-                        stay yours. Removing somebody leaves what they wrote alone &mdash;
+                        on the machine &mdash; they can say yes to what the companion has
+                        just asked about, from their own device, and they can change its
+                        settings, which includes turning the sandbox off. Make somebody an
+                        admin because you would let them use this machine as you do.
+                        <strong>Who lives here stays yours alone</strong>: adding somebody,
+                        removing somebody, making another admin, saying whose a device is
+                        and revoking one are the owner&rsquo;s, so an admin can never hand
+                        the house on. Removing somebody leaves what they wrote alone &mdash;
                         it is their access that goes, not their words &mdash; and their
                         devices drop to approving nothing with them.
                     </p>

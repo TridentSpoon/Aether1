@@ -100,17 +100,23 @@ pub enum Authority {
     /// Approves nothing: a proposal raised in their conversation waits for somebody who
     /// may approve. The default for a member who has just been added.
     Member,
-    /// Everything a member can do, plus answering a consent card: the second adult in the
-    /// house, who can let the companion do the thing it has just asked about.
+    /// Runs the machine: answers a consent card, writes settings, sets the autonomy level,
+    /// says which hosts the sandbox may reach. The second adult in the house.
     ///
-    /// Not a co-owner. They cannot write settings, which is the same sentence as "they
-    /// cannot turn the sandbox off", and they cannot give a tool a standing exception --
-    /// see `may_allow_without_asking`. What they can do is say yes to *this*, now, with
-    /// the proposal in front of them, which is the thing that cannot wait for somebody to
-    /// come home.
+    /// Trident's call, after being shown the narrower rung this started as and turning it
+    /// down: *"They should be able to approve as an admin"*, then **Full admin, settings
+    /// too**, with the consequence spelled out on the card as including the sandbox
+    /// switch. So an admin is trusted with the machine, not merely with a card.
+    ///
+    /// One thing is still not theirs: **who lives here**. Adding somebody, removing
+    /// somebody, making somebody else an admin, saying whose a device is and revoking a
+    /// device are the owner's -- see `may_change_the_household`. That is the line between
+    /// running the machine and deciding who may run it, and it is the whole remaining
+    /// difference between this rung and the one above.
     Admin,
-    /// Everything an admin can do, plus writing settings and granting standing
-    /// exceptions. There is always exactly one owner, and it is whoever set the machine up.
+    /// Everything an admin can do, plus deciding who lives here. There is always exactly
+    /// one owner, it is whoever set the machine up, and their row can be neither demoted
+    /// nor removed -- so a house can never end up with nobody who can let anybody back in.
     Owner,
 }
 
@@ -147,8 +153,8 @@ impl Authority {
     /// Whether this authority may approve a proposal raised by the companion -- the
     /// consent card that stands between a conversation and a tool that changes something.
     ///
-    /// The one bit an `Admin` has and a `Member` does not, and the whole reason that
-    /// rung exists: a card raised at seven in the evening should not have to wait for one
+    /// The first bit an `Admin` has and a `Member` does not, and the reason the rung was
+    /// asked for: a card raised at seven in the evening should not have to wait for one
     /// particular person to walk in.
     pub fn may_approve(self) -> bool {
         matches!(self, Authority::Owner | Authority::Admin)
@@ -161,27 +167,27 @@ impl Authority {
     /// from the coding agent. The allowlist added in #304 decided *which* keys a request may
     /// write; this decides *who* may write one, and the two are different questions.
     ///
-    /// This is the bit `Admin` deliberately does not have. If the two were ever made to
-    /// agree with `may_approve` again, "let somebody answer a card" would silently become
-    /// "let somebody turn the sandbox off", which is why `check_member_authority.sh` reads
-    /// these two bodies and fails if they match.
+    /// An admin has this, by Trident's choice: an admin who could answer a card but not
+    /// change a setting was the first shape of this rung and he turned it down. The two
+    /// bits stay separate predicates because they are separate questions -- a later rung
+    /// could have one and not the other, and the call sites read better for saying which
+    /// one they mean -- but today the same people pass both.
     pub fn may_write_settings(self) -> bool {
-        matches!(self, Authority::Owner)
+        matches!(self, Authority::Owner | Authority::Admin)
     }
 
-    /// Whether this authority may give a tool a standing exception -- the "don't ask again"
-    /// beside a consent card, which `/api/tools/always-allow` writes.
+    /// Whether this authority may decide **who lives here**: add or remove a member, make
+    /// somebody an admin, say whose a device is, revoke a device.
     ///
-    /// Owner only, and this is the one judgement in the `Admin` rung that could have
-    /// gone the other way. A standing exception is approval given once for every time
-    /// afterwards: it is answered in the same place as a card, so it reads like approving,
-    /// and it outlives the moment, so it behaves like a setting. It is treated as the
-    /// latter, because what it changes is what the machine will do *without asking anybody*
-    /// -- and the point of a second admin is somebody who can be asked.
+    /// The owner's alone, and the only thing left that an admin cannot do. The line is
+    /// between *running* the machine and deciding *who may run it*. It matters in the two
+    /// directions an admin could otherwise take the house away from the person whose house
+    /// it is: making more admins, and `revoke` with `id: "all"`, which cuts off every
+    /// paired device at once.
     ///
-    /// Nothing moved when this was split out: every caller who could grant one before is an
-    /// `Owner`, who still can.
-    pub fn may_allow_without_asking(self) -> bool {
+    /// It is not a boundary in the sandbox sense -- an admin writes settings, and that
+    /// reaches a great deal. It is a statement about whose household this is.
+    pub fn may_change_the_household(self) -> bool {
         matches!(self, Authority::Owner)
     }
 }
@@ -245,8 +251,8 @@ impl Caller {
         self.authority().may_write_settings()
     }
 
-    pub fn may_allow_without_asking(&self) -> bool {
-        self.authority().may_allow_without_asking()
+    pub fn may_change_the_household(&self) -> bool {
+        self.authority().may_change_the_household()
     }
 
     /// How to name this caller in a refusal, a log line, or an action record. Never an id:
@@ -437,12 +443,11 @@ pub fn whoami(caller: &Caller) -> Value {
         "name": name,
         "may_approve": caller.may_approve(),
         "may_write_settings": caller.may_write_settings(),
-        // Sent beside `may_approve` rather than folded into it, because the "don't ask
-        // again" tick sits on the consent card next to Approve and an admin may press
-        // one and not the other. A page that derived this from `may_approve` would offer a
-        // standing exception the gate refuses, which is the fault this whole payload
-        // exists to stop.
-        "may_allow_without_asking": caller.may_allow_without_asking(),
+        // The Household pane's own bit. An admin writes settings and still cannot add or
+        // remove anybody, so a pane that drew its buttons from `may_write_settings` -- as
+        // it did while the owner was the only person who had that bit -- would offer an
+        // admin four controls that answer 403.
+        "may_change_household": caller.may_change_the_household(),
         // What a refusal *would* say, built by the one function that words refusals, so
         // the notice a shared screen shows before trying something and the 403 it gets if
         // it tries anyway are the same sentence.
@@ -529,19 +534,17 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_may_say_yes_and_may_not_change_the_machine() {
-        // The whole rung in one test. Two bits that used to agree, now deliberately
-        // disagreeing: the second adult in the house can answer the card in front of them
-        // and cannot reach the switch that turns the sandbox off.
+    fn an_admin_runs_the_machine_and_does_not_decide_who_lives_here() {
+        // The whole rung in one test, and the one line left between it and the owner.
         let caller = Caller::Member(Member {
             id: "m1".to_string(),
             name: "Steph".to_string(),
             authority: Authority::Admin,
         });
         assert!(caller.may_approve());
-        assert!(!caller.may_write_settings());
-        // And cannot make an approval permanent, which is the judgement call in this rung.
-        assert!(!caller.may_allow_without_asking());
+        assert!(caller.may_write_settings());
+        // Adding somebody, making another admin, revoking a device: the owner's.
+        assert!(!caller.may_change_the_household());
     }
 
     #[test]
@@ -561,7 +564,7 @@ mod tests {
             // the one below it is not a rung.
             assert!(!lower.may_approve() || higher.may_approve());
             assert!(!lower.may_write_settings() || higher.may_write_settings());
-            assert!(!lower.may_allow_without_asking() || higher.may_allow_without_asking());
+            assert!(!lower.may_change_the_household() || higher.may_change_the_household());
         }
     }
 
@@ -618,11 +621,12 @@ mod tests {
         }));
         assert_eq!(approver["kind"], "member");
         assert_eq!(approver["may_approve"], true);
-        assert_eq!(approver["may_write_settings"], false);
-        assert_eq!(approver["may_allow_without_asking"], false);
-        // Nothing to say about approving; a sentence about changing the machine.
+        assert_eq!(approver["may_write_settings"], true);
+        // The one thing an admin is still refused, and the pane reads this bit for it.
+        assert_eq!(approver["may_change_household"], false);
+        // Refused by neither gate that words a refusal, so there is no sentence for either.
         assert_eq!(approver["approval_refusal"], serde_json::Value::Null);
-        assert!(approver["refusal"].as_str().unwrap().contains("Steph"));
+        assert_eq!(approver["refusal"], serde_json::Value::Null);
 
         // And a plain member gets both.
         let member = whoami(&Caller::Member(Member {
@@ -638,7 +642,7 @@ mod tests {
         // The owner is refused by neither, so there is no sentence for either.
         let owner = whoami(&Caller::Member(Member::owner("Trident")));
         assert_eq!(owner["approval_refusal"], serde_json::Value::Null);
-        assert_eq!(owner["may_allow_without_asking"], true);
+        assert_eq!(owner["may_change_household"], true);
     }
 
     #[test]

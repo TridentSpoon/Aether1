@@ -3058,16 +3058,6 @@ document.addEventListener('DOMContentLoaded', () => {
             : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
     }
 
-    /* Why the "don't ask again" tick is not there, which is a different refusal from the
-       one above and now reaches a different set of people: an admin may answer this
-       card and may not remove it. `members::refusal` writes the backend's sentence for the
-       same call. */
-    function members_standingRefusalFor(caller, tool) {
-        return caller.kind === 'shared'
-            ? `Allowing ${tool} without asking has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `Allowing ${tool} without asking is the owner's to do — you can say yes to this one.`;
-    }
-
     async function toolsApi(path, options) {
         if (IS_TAURI) return null; // callers branch; this is the browser arm only
         const resp = await apiFetch(path, options);
@@ -3202,24 +3192,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!card.isConnected) return;
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
-            /* The standing exception is a narrower question than the card itself, and the
-               two came apart when `Authority::Admin` arrived: an admin answers this
-               proposal, and a promise about every one afterwards is the owner's. Read from
-               its own bit rather than from `allowed`, or this offers what the gate
-               refuses. */
-            const mayPromise = mayAllowWithoutAsking();
-            always.classList.toggle('hidden', !mayPromise);
-            notAllowed.classList.toggle('hidden', allowed && mayPromise);
-            notAllowed.textContent = !callerState
-                ? 'Working out what this screen may do…'
-                : !allowed
+            // The promise is about a tool and belongs to whoever may approve at all, which
+            // is an admin as well as the owner.
+            always.classList.toggle('hidden', !allowed);
+            notAllowed.classList.toggle('hidden', allowed);
+            notAllowed.textContent = allowed
+                ? ''
+                : callerState
                     ? members_refusalFor(callerState, action.tool)
-                    // Allowed to approve, not allowed to promise. Said rather than left as
-                    // a missing tick, because a tick that is there on one screen and gone
-                    // on another reads as a fault in the app.
-                    : !mayPromise
-                        ? members_standingRefusalFor(callerState, action.tool)
-                        : '';
+                    : 'Working out what this screen may do…';
         };
         const notAllowed = document.createElement('p');
         notAllowed.className = 'text-[10px] font-mono text-slate-400 mt-2 leading-snug';
@@ -6960,11 +6941,11 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
-    /* Read separately from `mayApprove`, because an admin has one and not the other: a
-       standing exception is what the machine will do without asking anybody, and the point
-       of a second admin is somebody who can be asked. Deriving this from `mayApprove`
-       would draw a tick the gate refuses. */
-    const mayAllowWithoutAsking = () => !!(callerState && callerState.may_allow_without_asking);
+    /* Who lives here is the owner's alone, and it is the only thing an admin may not do.
+       Read as its own bit rather than from `mayWriteSettings`, which an admin now has: a
+       pane that drew the Household buttons from that would offer an admin four controls
+       that answer 403. Fails closed like the other two. */
+    const mayChangeHousehold = () => !!(callerState && callerState.may_change_household);
 
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
@@ -7032,14 +7013,14 @@ document.addEventListener('DOMContentLoaded', () => {
         // A second owner is reachable by a request and by nothing a person can tap, and the
         // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
-        if (authority === 'admin') return 'admin \u2014 can approve what the companion asks, not change settings';
+        if (authority === 'admin') return 'admin \u2014 approves what the companion asks, and can change this machine';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
     function renderHousehold(members) {
         if (!householdListEl) return;
         householdListEl.replaceChildren();
-        const mayEdit = mayWriteSettings();
+        const mayEdit = mayChangeHousehold();
 
         (members || []).forEach(member => {
             const isOwner = member.id === 'owner';
@@ -7128,13 +7109,13 @@ document.addEventListener('DOMContentLoaded', () => {
                  */
                 const AUTHORITY_SWITCH = {
                     owner: { label: 'Make them a member again', to: 'member',
-                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things and to change this machine's settings.` },
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things, to change this machine's settings, and to decide who lives here.` },
                     admin: { label: 'Stop them being an admin', to: 'member',
-                        ask: name => `Stop ${name} being an admin? Anything raised in their conversation will wait for you again.` },
+                        ask: name => `Stop ${name} being an admin? They go back to talking to it and keeping their own conversations; anything raised in their conversation will wait for you again.` },
                     member: { label: 'Make them an admin', to: 'admin',
                         // Said as what it does and what it does not, both, because the
                         // thing people fear about this button is the thing it does not do.
-                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks, from their own device. They still cannot change settings, turn the sandbox off, or allow a tool without asking.` },
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks and to change this machine's settings, which includes turning the sandbox off. Who lives here stays yours alone.` },
                 };
                 const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
                 const authority = document.createElement('button');
@@ -7169,9 +7150,11 @@ document.addEventListener('DOMContentLoaded', () => {
             householdListEl.appendChild(empty);
         }
 
-        // Somebody who cannot write settings cannot add or remove a member either, and the
+        // Somebody who may not decide who lives here cannot add or remove a member, and the
         // honest thing is to say so where the buttons would have been rather than let them
-        // press one and collect a 403. The sentence is the backend's own.
+        // press one and collect a 403. The sentence is the backend's own. Note this now
+        // catches an *admin* too, who may change every setting on the machine and still may
+        // not add somebody to the house.
         const canAdd = mayEdit;
         if (householdAddName) householdAddName.disabled = !canAdd;
         if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
@@ -7181,7 +7164,12 @@ document.addEventListener('DOMContentLoaded', () => {
         // this screen is did not come back -- which fails closed, so the pane has to say
         // that rather than leave an owner looking at a list with no buttons and no reason.
         householdSays(callerState
-            ? (callerState.refusal || '')
+            // An admin has no `refusal` -- nothing about *changing the machine* refuses
+            // them -- so the household refusal is worded here, where the distinction
+            // between running the machine and deciding who runs it lives.
+            ? (callerState.may_write_settings
+                ? 'Who lives here is the owner\u2019s to decide. You can change everything else about this machine.'
+                : (callerState.refusal || ''))
             : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
     }
 
@@ -7200,14 +7188,20 @@ document.addEventListener('DOMContentLoaded', () => {
             : callerState.kind === 'member'
                 ? `This screen is ${name}'s.`
                 : `This screen is ${name}, which belongs to nobody in particular.`;
-        const may = callerState.may_write_settings
+        /* Ordered from the top of the ladder down, and read from the bit that is true of
+           exactly that rung. `may_write_settings` was the first branch while it meant "the
+           owner"; the moment an admin had it too, an admin's screen said "You approve what
+           the machine does", which is the owner's sentence and says nothing about the one
+           thing she is refused. Driven, not reasoned about -- it read correctly in every
+           test and wrongly on her phone. */
+        const may = callerState.may_change_household
             ? 'You approve what the machine does.'
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
-                : callerState.may_approve
-                    // An admin, who is told what they can do before what they cannot:
-                    // the first half is why they were given the rung.
-                    ? 'You are an admin here: you can approve what the companion asks. Changing the machine itself stays with the owner.'
+                : callerState.may_write_settings
+                    // An admin, told what they can do before what they cannot: the first
+                    // half is why they were given the rung.
+                    ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
                     : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }

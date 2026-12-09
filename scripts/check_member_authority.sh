@@ -115,59 +115,67 @@ if [ "$layers" != "1" ]; then
   fail=1
 fi
 
-# The two permission bits stay apart.
+# Who lives here stays the owner's.
 #
-# `Authority` has three rungs because somebody had to be able to answer a consent card
-# without being able to turn the sandbox off. That distinction is one `matches!` away from
-# being undone: add `Authority::Admin` to `may_write_settings` and "let my partner say
-# yes to things" quietly becomes "let my partner switch the sandbox off", with no route
-# changed and no test obviously failing. So the two bodies are read here and must not be
-# the same set.
+# `Authority` has three rungs, and since Trident chose a full admin the only thing left
+# between `Admin` and `Owner` is deciding who lives here: adding somebody, removing
+# somebody, making another admin, saying whose a device is, revoking a device. If those
+# routes ever drift back onto `owner_only` -- which now admits an admin -- an admin becomes
+# able to make more admins and to revoke every device in the house, and nothing in a diff
+# would say so, because the call would read exactly like the ones around it.
 MEMBERS=src-tauri/src/members.rs
 test -f "$MEMBERS" || { echo "check_member_authority: $MEMBERS is not there"; exit 1; }
 
-# The `matches!` line in each of the three bit functions, by name.
-bit_arms() {
-  awk -v fn="pub fn $1(self) -> bool" '
-    index($0, fn) { inside = 1; next }
-    inside && /matches!/ { print; exit }
-  ' "$MEMBERS"
-}
+# `the_owner_alone` is the gate that reads `may_change_the_household`; `owner_only` reads
+# `may_write_settings`. The handlers below must call the first one.
+HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device"
 
-approve=$(bit_arms may_approve)
-settings=$(bit_arms may_write_settings)
-standing=$(bit_arms may_allow_without_asking)
+for handler in $HOUSEHOLD_HANDLERS; do
+  body=$(awk -v fn="async fn $handler(" '
+    index($0, fn) { inside = 1 }
+    inside { print }
+    inside && /^}/ { exit }
+  ' "$SERVER")
 
-for pair in "may_approve|$approve" "may_write_settings|$settings" "may_allow_without_asking|$standing"; do
-  if [ -z "${pair##*|}" ]; then
-    echo "check_member_authority: could not read ${pair%%|*}'s \`matches!\` line in $MEMBERS."
-    echo "    If the bit is now written another way, teach this check how to read it."
+  if [ -z "$body" ]; then
+    echo "check_member_authority: could not find \`async fn $handler(\` in $SERVER"
+    fail=1
+    continue
+  fi
+  if ! printf '%s' "$body" | grep -q "the_owner_alone("; then
+    echo "check_member_authority: $handler does not go through \`the_owner_alone\`."
+    echo "    It decides who lives here, which is the owner's and not an admin's."
+    echo "    \`owner_only\` is not enough: an admin passes that one. See"
+    echo "    Authority::may_change_the_household in $MEMBERS."
     fail=1
   fi
 done
 
-if [ "$approve" = "$settings" ]; then
-  echo "check_member_authority: may_approve and may_write_settings now allow the same authorities."
-  echo "    That is the two-value world again: the only way to let a second person answer a"
-  echo "    consent card becomes handing them the switch that turns the sandbox off."
-  echo "    See Authority::Admin in $MEMBERS."
+# And the gate itself reads the household bit rather than the settings bit.
+gate=$(awk '
+  /^fn the_owner_alone\(/ { inside = 1 }
+  inside { print }
+  inside && /^}/ { exit }
+' "$SERVER")
+if [ -z "$gate" ]; then
+  echo "check_member_authority: \`fn the_owner_alone\` is gone from $SERVER."
+  echo "    If the household gate has another name now, point this check at it."
+  fail=1
+elif ! printf '%s' "$gate" | grep -q "may_change_the_household()"; then
+  echo "check_member_authority: the_owner_alone no longer asks may_change_the_household()."
+  echo "    Then it is a second spelling of owner_only, and an admin passes it."
   fail=1
 fi
 
-for bit in settings standing; do
-  eval "line=\$$bit"
-  case "$line" in
-    *Admin*)
-      echo "check_member_authority: an admin is allowed through the $bit bit."
-      echo "    An admin may answer a card. Writing settings and granting standing"
-      echo "    exceptions are the owner's, which is what makes the rung worth having."
-      fail=1
-      ;;
-  esac
-done
+# A shared screen stays the bottom rung whatever rungs exist.
+if ! grep -q "Caller::Shared { .. } => Authority::LOWEST" "$MEMBERS"; then
+  echo "check_member_authority: Caller::authority no longer answers Authority::LOWEST for a shared device."
+  echo "    A screen on a wall must not inherit a rung because the house gained one."
+  fail=1
+fi
 
 if [ "$fail" != "0" ]; then
   exit 1
 fi
 
-echo "check_member_authority: every boundary route asks who is calling, and the two permission bits are still apart."
+echo "check_member_authority: every boundary route asks who is calling, and who lives here is still the owner's."
