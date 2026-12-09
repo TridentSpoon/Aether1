@@ -1526,37 +1526,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     /* The named palettes, built from the preset list rather than from markup.
-       What a swatch *does* depends on the mode, which is the whole of the change here:
-       in Cyberpunk it is the palette, ground included; in Daylight and Midnight it is the
-       two accents, worn on the shell those modes were designed with. The two flat presets
-       are not offered as swatches -- they are what those modes already are, which is what
-       the mode buttons above and the reset button below already say. */
+       What a swatch *does* depends on where it came from:
+
+         - a palette drawn for this shell (Steampunk's brass, pewter, orichalcum, emerald)
+           brings its ground as well as its accents, because the ground is part of the
+           drawing -- pewter wants a cool charcoal and emerald a green-black, and either of
+           them on walnut is the wrong machine;
+         - a palette borrowed from Cyberpunk hands over its two accents only, worn on the
+           shell you are already in.
+
+       In Cyberpunk itself every swatch is the whole palette, which is the same rule: there
+       they are all its own. */
     function renderThemePalette(theme) {
         const grid = document.getElementById('theme-palette-grid');
         if (!grid) return;
         const accentOnly = Aether1Theme.groundIsFixed(theme.mode);
-        const list = Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk');
-        if (accentOnly) {
-            // The mode's own accents belong in the row too, or the palette it ships with is
-            // the one thing you cannot pick.
-            const own = Aether1Theme.preset(theme.mode);
-            if (own) list.unshift(own);
-        }
+        // Its own first, then the borrowable ones. A mode's own palettes are the answer to
+        // "what does this shell look like"; the rest are a question about accents.
+        const list = (accentOnly ? Aether1Theme.presetsFor(theme.mode) : [])
+            .concat(Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk'));
         grid.innerHTML = '';
         list.forEach((p) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'theme-palette-btn';
             btn.dataset.colorTheme = p.id;
-            btn.title = accentOnly
-                ? `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`
-                : `${p.label}: the whole palette, background included`;
+            const isOwn = p.mode === theme.mode;
+            btn.title = (!accentOnly || isOwn)
+                ? `${p.label}: the whole palette, background included`
+                : `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`;
             const bars = document.createElement('span');
             bars.className = 'theme-palette-bars';
             bars.setAttribute('aria-hidden', 'true');
             // In accent mode the ground bar is the mode's own, not the preset's, so the
             // swatch shows what pressing it would actually paint.
-            const ground = accentOnly ? theme.colours.background : p.background;
+            const ground = (!accentOnly || isOwn) ? p.background : theme.colours.background;
             [ground, p.main, p.highlight].forEach((hex) => {
                 const bar = document.createElement('span');
                 bar.className = 'theme-palette-bar';
@@ -1576,7 +1580,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.appendChild(label);
             btn.addEventListener('click', () => {
                 voiceEngine.playSFX('click');
-                paintTheme(accentOnly ? Aether1Theme.setAccents(p.id) : Aether1Theme.setPreset(p.id));
+                paintTheme((!accentOnly || isOwn) ? Aether1Theme.setPreset(p.id) : Aether1Theme.setAccents(p.id));
             });
             grid.appendChild(btn);
         });
@@ -1658,17 +1662,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const groundNote = document.getElementById('theme-ground-note');
         if (groundNote) {
-            groundNote.textContent = accentOnly
-                ? `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`
-                : '';
+            const family = accentOnly ? Aether1Theme.presetsFor(theme.mode).length : 0;
+            groundNote.textContent = !accentOnly
+                ? ''
+                : family > 1
+                    /* A shell with several drawn colourways: the ground still is not a
+                       colour you mix, but it is not one fixed colour either. */
+                    ? `${Aether1Theme.MODE_LABELS[theme.mode]} comes in ${family} colourways, each with the page it was drawn on. The accents are yours on any of them, and Depth below moves how dark that page sits.`
+                    : `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`;
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 
@@ -1684,9 +1693,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // palette is simply untouched, which is worth saying instead.
             themeEntryMeta.textContent = !named
                 ? 'Colours of your own'
-                : named.id === theme.mode
+                : named.id === Aether1Theme.DEFAULT_PRESET[theme.mode]
                     ? 'As it was designed'
-                    : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
+                    /* One of the shell's other drawn colourways: its name is the whole
+                       answer, because it is this shell and not a borrowing. */
+                    : named.mode === theme.mode
+                        ? named.label
+                        : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
         }
         const painted = Aether1Theme.variablesFor(theme.mode, theme.colours);
         [['main', '--neon-cyan'], ['mid', '--neon-blue'], ['highlight', '--neon-purple']].forEach(([name, variable]) => {
