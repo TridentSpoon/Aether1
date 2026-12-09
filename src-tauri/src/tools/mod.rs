@@ -320,6 +320,10 @@ pub fn registry() -> &'static Registry {
             // model that does not call this does not know they exist -- which is the
             // point: the cost is paid by the turns that use it.
             Box::new(skills::FindSkill),
+            /* The same bargain for memory. The vault's class notation is in the prompt and
+            costs the same whatever the vault holds; this is what walks it, so the turns
+            that need a note pay for finding it and the turns that do not pay nothing. */
+            Box::new(crate::vault::dewey::FindMemory),
             // Looks over the vault and says what wants attention. Reads only: it
             // reports what to propose, and `archive_note` is what acts.
             Box::new(crate::vault::curator::ReviewMemory),
