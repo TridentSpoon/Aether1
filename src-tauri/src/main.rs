@@ -39,6 +39,7 @@ mod code_tasks;
 mod code_tools;
 mod code_workspace;
 mod commands;
+mod connectors;
 mod desktop_theme;
 mod discovery;
 mod doctor;
@@ -2352,6 +2353,41 @@ fn open_vault_folder_rust(engine: tauri::State<LlmEngine>) -> Result<(), String>
     commands::open_vault_folder(&engine)
 }
 
+/// Rust-native equivalent of GET /api/connectors.
+#[tauri::command(async)]
+fn connectors_rust(engine: tauri::State<LlmEngine>) -> Vec<connectors::Server> {
+    commands::connectors(&engine)
+}
+
+/// Rust-native equivalent of POST /api/connectors.
+#[tauri::command(async)]
+fn save_connectors_rust(
+    engine: tauri::State<LlmEngine>,
+    servers: Vec<connectors::Server>,
+) -> Result<Vec<connectors::Server>, String> {
+    commands::save_connectors(&engine, servers)
+}
+
+/// Rust-native equivalent of POST /api/connectors/check.
+#[tauri::command(async)]
+fn check_connector_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<connectors::Server, String> {
+    commands::probe_connector(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/connectors/allow.
+#[tauri::command(async)]
+fn allow_connector_tool_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    tool: String,
+    allowed: bool,
+) -> Result<connectors::Server, String> {
+    commands::allow_connector_tool(&engine, &name, &tool, allowed)
+}
+
 /// Rust-native equivalent of GET /api/vault/notes.
 #[tauri::command(async)]
 fn vault_notes_rust(engine: tauri::State<LlmEngine>) -> Vec<vault::reader::NoteSummary> {
@@ -3911,6 +3947,10 @@ fn main() {
             terminal_close_rust,
             reset_benchmarks_rust,
             open_vault_folder_rust,
+            connectors_rust,
+            save_connectors_rust,
+            check_connector_rust,
+            allow_connector_tool_rust,
             vault_notes_rust,
             vault_note_rust,
             vault_graph_rust,
