@@ -378,6 +378,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/advice", get(code_advice))
         .route("/api/code/models", get(code_local_models))
         .route("/api/task/models", get(task_seats))
+        .route("/api/task/choices", get(task_seat_choices))
         .route("/api/task/model", post(set_task_model))
         .route("/api/code/model", post(code_set_model_preference))
         .route("/api/code/conventions", get(code_conventions))
@@ -1651,6 +1652,16 @@ async fn task_seats(State(state): State<AppState>) -> Json<Vec<crate::llm::seats
             .await
             .unwrap_or_default(),
     )
+}
+
+/// What a seat may be set to, from the endpoint these jobs run against.
+async fn task_seat_choices(State(state): State<AppState>) -> Json<Value> {
+    let engine = state.engine.clone();
+    let choices = tokio::task::spawn_blocking(move || commands::task_seat_choices(&engine)).await;
+    Json(match choices {
+        Ok(choices) => serde_json::to_value(choices).unwrap_or_else(|_| serde_json::json!({})),
+        Err(_) => serde_json::json!({"endpoint": "", "models": []}),
+    })
 }
 
 #[derive(Deserialize)]

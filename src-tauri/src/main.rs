@@ -1698,6 +1698,12 @@ fn task_seats_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::seats::Seat> {
     commands::task_seats(&engine)
 }
 
+/// What a seat may be set to, from the endpoint these jobs run against.
+#[tauri::command(async)]
+fn task_seat_choices_rust(engine: tauri::State<LlmEngine>) -> commands::SeatChoices {
+    commands::task_seat_choices(&engine)
+}
+
 /// Earmarks a model for a job, or clears it when `model` is None.
 #[tauri::command(async)]
 fn set_task_model_rust(
@@ -3982,6 +3988,7 @@ fn main() {
             code_local_models_rust,
             code_set_model_preference_rust,
             task_seats_rust,
+            task_seat_choices_rust,
             set_task_model_rust,
             code_run_approved_rust,
             code_engine_run_rust,

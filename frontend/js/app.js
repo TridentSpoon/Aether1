@@ -2034,16 +2034,20 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshTaskSeats() {
         if (!elTaskSeats) return;
         let seats = [];
-        let models = [];
+        let choices = null;
         try {
-            [seats, models] = await Promise.all([
+            [seats, choices] = await Promise.all([
                 IS_TAURI
                     ? tauriInvoke('task_seats_rust')
                     : apiFetch('/api/task/models').then(r => (r.ok ? r.json() : [])),
+                // Deliberately not /api/code/models, which lists every local server that
+                // answered. These jobs run against one endpoint, and a name that exists only
+                // on some other server would be stored, offered, and then ignored at the
+                // moment it mattered.
                 (IS_TAURI
-                    ? tauriInvoke('code_local_models_rust')
-                    : apiFetch('/api/code/models').then(r => (r.ok ? r.json() : [])))
-                    .catch(() => []),
+                    ? tauriInvoke('task_seat_choices_rust')
+                    : apiFetch('/api/task/choices').then(r => (r.ok ? r.json() : null)))
+                    .catch(() => null),
             ]);
         } catch (e) {
             taskSeatsSay('Could not read which model does which job.');
@@ -2051,7 +2055,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!Array.isArray(seats) || seats.length === 0) return;
 
-        const names = [...new Set((models || []).map(m => m.name).filter(Boolean))].sort();
+        const names = [...new Set(((choices && choices.models) || []).filter(Boolean))].sort();
         elTaskSeats.innerHTML = '';
         // A dropdown with nothing in it looks broken and invites a click that cannot do
         // anything, the same judgment the speciality row makes. The rows still draw, because
