@@ -3046,6 +3046,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // the operator answers. The card carries what will happen, in the tool's own words,
     // plus the option to stop being asked about that tool at all.
 
+    /* The sentence a card shows instead of an Approve button. `members::refusal` writes
+       the backend's, and this says the same thing about the same tool, so the notice shown
+       before trying and the 403 collected by trying anyway do not read as two different
+       rules. Deliberately not sent from Rust per tool: that would be a round trip per
+       card to say something the page already knows. */
+    function members_refusalFor(caller, tool) {
+        const what = `Approving ${tool}`;
+        return caller.kind === 'shared'
+            ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
+            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+    }
+
     async function toolsApi(path, options) {
         if (IS_TAURI) return null; // callers branch; this is the browser arm only
         const resp = await apiFetch(path, options);
@@ -3164,7 +3176,38 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
+        /* Who may answer this card.
+         *
+         * Approving is the owner's (`members::Authority::may_approve`), and until now the
+         * card offered Approve to everybody and let the backend turn them down -- a
+         * member's conversation drew the one control in the app that most looks like
+         * permission, and it was refused on the way back. Declining is *not* gated and
+         * must not be: anybody can say no to something raised in their own conversation,
+         * and a card nobody present can dismiss sits there forever.
+         *
+         * Repainted when the caller read lands, rather than guessed at while it is in
+         * flight: not known means not offered, and this is drawn from a model turn, which
+         * is long after startup in every case but a card that was already on screen. */
+        const paintWhoMayAnswer = () => {
+            if (!card.isConnected) return;
+            const allowed = mayApprove();
+            approveBtn.classList.toggle('hidden', !allowed);
+            // The promise is about a tool and only the approver can make it.
+            always.classList.toggle('hidden', !allowed);
+            notAllowed.classList.toggle('hidden', allowed);
+            notAllowed.textContent = allowed
+                ? ''
+                : (callerState && callerState.refusal)
+                    ? members_refusalFor(callerState, action.tool)
+                    : 'Working out what this screen may do…';
+        };
+        const notAllowed = document.createElement('p');
+        notAllowed.className = 'text-[10px] font-mono text-slate-400 mt-2 leading-snug';
+        paintWhoMayAnswer();
+        whenCallerKnown().then(paintWhoMayAnswer);
+
         card.appendChild(buttons);
+        card.appendChild(notAllowed);
         card.appendChild(always);
         card.appendChild(status);
         chatContainer.appendChild(card);
@@ -6639,7 +6682,7 @@ document.addEventListener('DOMContentLoaded', () => {
         /* Whether this screen may change any of it. Read once for the whole list: the
            answer is about the caller, not about a device, and asking per row invites the
            two halves of a row to disagree. */
-        const mayAssign = !callerState || callerState.may_write_settings;
+        const mayAssign = mayWriteSettings();
         revokeAllBtn?.classList.toggle('hidden', devices.length === 0 || !mayAssign);
 
         if (!devices.length) {
@@ -6794,7 +6837,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function refreshProfile() {
         // The device rows draw a menu of the household's names, so the list has to be
-        // there before they are drawn.
+        // there before they are drawn -- and what this screen may change has to be known
+        // before a control for changing it is drawn at all.
+        await whenCallerKnown();
         await loadHouseholdMembers();
         if (!profileStatsEl) return;
         let report;
@@ -6883,6 +6928,19 @@ document.addEventListener('DOMContentLoaded', () => {
     // an unknown caller is how a boundary turns into a suggestion.
     let callerState = null;
 
+    /* Settled when the first `/api/whoami` has answered, however it answered. Anything
+       that decides what to offer waits for it: before it lands the answer is "not known",
+       and not known has to mean *not offered*. The alternative -- defaulting to the owner
+       while the read is in flight -- draws exactly the dead buttons this change exists to
+       stop, for however long the round trip takes. Codex caught it on the first review. */
+    let callerKnown = null;
+    const whenCallerKnown = () => callerKnown || Promise.resolve();
+
+    /* The two permission bits, read in one place so "not known yet" and "not allowed"
+       cannot be spelled differently in two of them. Both fail closed. */
+    const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
+    const mayApprove = () => !!(callerState && callerState.may_approve);
+
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
        either pane that draws devices renders, and by every write in the Household pane. */
@@ -6946,6 +7004,8 @@ document.addEventListener('DOMContentLoaded', () => {
        reading a list of their own family wants to decipher. */
     function authorityWords(authority, isOwner) {
         if (isOwner) return 'sets this machine up, and approves what it does';
+        // Reachable by a request and by nothing a person can tap, and the list still has
+        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
         if (authority === 'owner') return 'can approve things and change settings';
         return 'talks to it, and keeps their own conversations and memories';
     }
@@ -6953,7 +7013,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderHousehold(members) {
         if (!householdListEl) return;
         householdListEl.replaceChildren();
-        const mayEdit = !callerState || callerState.may_write_settings;
+        const mayEdit = mayWriteSettings();
 
         (members || []).forEach(member => {
             const isOwner = member.id === 'owner';
@@ -7043,25 +7103,43 @@ document.addEventListener('DOMContentLoaded', () => {
         const canAdd = mayEdit;
         if (householdAddName) householdAddName.disabled = !canAdd;
         if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
-        if (!canAdd && callerState) householdSays(callerState.refusal || '');
+        if (canAdd) return;
+        // Two reasons the controls are gone, and they are not the same thing to read. One
+        // is a refusal, in the backend's own words. The other is that the read saying who
+        // this screen is did not come back -- which fails closed, so the pane has to say
+        // that rather than leave an owner looking at a list with no buttons and no reason.
+        householdSays(callerState
+            ? (callerState.refusal || '')
+            : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
     }
 
+    /* What this screen is, said by what it may do rather than by which of the three kinds
+       of caller it is. Those are not the same question: a member raised to `owner`
+       authority is still `kind: "member"`, and describing them by their kind told somebody
+       who can change the machine that their changes wait for the owner. Codex caught it;
+       the capability exists by request and nothing here offers it, but the sentence has to
+       be true of whoever is reading it. */
     function renderWhoami() {
         if (!householdWhoamiEl) return;
         if (!callerState) { householdWhoamiEl.textContent = ''; return; }
         const name = callerState.name || 'somebody';
-        if (callerState.kind === 'owner') {
-            householdWhoamiEl.textContent = `This screen is yours, ${name}. You approve what the machine does.`;
-        } else if (callerState.kind === 'member') {
-            householdWhoamiEl.textContent = `This screen is ${name}'s. It can talk, and anything that changes the machine waits for the owner.`;
-        } else {
-            householdWhoamiEl.textContent = `This screen is ${name}, which belongs to nobody in particular. It can talk and it approves nothing — that is deliberate.`;
-        }
+        const whose = callerState.kind === 'owner'
+            ? `This screen is yours, ${name}.`
+            : callerState.kind === 'member'
+                ? `This screen is ${name}'s.`
+                : `This screen is ${name}, which belongs to nobody in particular.`;
+        const may = callerState.may_write_settings
+            ? 'You approve what the machine does.'
+            : callerState.kind === 'shared'
+                ? 'It can talk and it approves nothing — that is deliberate.'
+                : 'It can talk, and anything that changes the machine waits for the owner.';
+        householdWhoamiEl.textContent = `${whose} ${may}`;
     }
 
     async function refreshHousehold() {
         try {
             householdSays('');
+            await whenCallerKnown();
             renderHousehold(await loadHouseholdMembers());
         } catch (e) {
             householdSays(`Could not read the household: ${e.message || e}`);
@@ -7138,16 +7216,19 @@ document.addEventListener('DOMContentLoaded', () => {
     /* Read once at startup, because what the interface offers depends on it and an
        interface that offers the wrong thing for a second has already misled somebody. The
        answer is stamped on <html> so CSS can act on it with no second source of truth. */
-    async function refreshCaller() {
-        try {
-            callerState = await fetchWhoami();
-        } catch (e) {
-            callerState = null;
-            console.debug('could not read who is asking:', e);
-        }
-        document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
-        renderWhoami();
-        paintWhoHere();
+    function refreshCaller() {
+        callerKnown = (async () => {
+            try {
+                callerState = await fetchWhoami();
+            } catch (e) {
+                callerState = null;
+                console.debug('could not read who is asking:', e);
+            }
+            document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
+            renderWhoami();
+            paintWhoHere();
+        })();
+        return callerKnown;
     }
 
     document.addEventListener('aether-settings-section', event => {
@@ -7261,6 +7342,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function refreshLan() {
+        await whenCallerKnown();
         await loadHouseholdMembers();
         if (!IS_TAURI || !lanStateEl) return;
         // The phrase is shown by the press that made it and by nothing else. Leaving it on
