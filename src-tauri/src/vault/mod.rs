@@ -266,8 +266,45 @@ pub fn resolve_note(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
     }
     // Checked before any filesystem call, because the point is to refuse the shape of the
     // path, not to discover where it happens to land.
-    if relative.split('/').any(|part| part == ".." || part == ".") {
+    //
+    // Both separators, on both platforms, deliberately. A name is read by `Path::join`,
+    // which treats `\` as a separator on Windows and as an ordinary character on Linux, so
+    // splitting on `/` alone let `..\outside.md` through as one innocent-looking component
+    // here and out of the vault there. The operator carries this vault between his desktop
+    // and his laptops; a note name has to mean the same thing on each, which means the
+    // stricter reading wins everywhere rather than the running platform deciding. A
+    // backslash in a note name costs nothing to give up: nothing in the app makes one, and
+    // a vault that holds one does not open on Windows at all.
+    if relative
+        .split(['/', '\\'])
+        .any(|part| part == ".." || part == ".")
+    {
         return Err(format!("{relative} must not step outside the vault"));
+    }
+    // `is_absolute` is not enough on its own: on Windows a leading `\` has a root but no
+    // drive prefix, and `C:note.md` has a prefix but no root, so neither is "absolute" --
+    // yet `join` honours both and drops the vault. Ask about the pieces instead of the
+    // verdict.
+    if relative.starts_with('\\')
+        || Path::new(relative).components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("{relative} must be relative to the vault"));
+    }
+    // A Windows drive-relative name (`C:note.md`) is a `Prefix` there and a plain filename
+    // on Linux, where the check above sees nothing. Refuse the shape by hand so the two
+    // agree.
+    if relative.len() >= 2
+        && relative.as_bytes()[1] == b':'
+        && relative.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Err(format!("{relative} must be relative to the vault"));
     }
 
     Ok(root.join(relative))
@@ -1657,6 +1694,27 @@ mod tests {
 
         let good = resolve_note(&db, "projects/aether1.md").unwrap();
         assert!(good.starts_with(&root));
+    }
+
+    /// A note name means the same thing on every machine the vault is carried to.
+    ///
+    /// Found by review on #323. The shape check split the name on `/` alone, so
+    /// `..\outside.md` was one ordinary-looking component on Linux and a step out of the
+    /// vault on Windows, where `Path::join` reads `\` as a separator -- and #323 had just
+    /// removed the canonical containment check that used to catch it on the way past. The
+    /// same name must be refused on both, because the operator's vault moves between his
+    /// desktop and his laptops and a note cannot resolve differently on each.
+    #[test]
+    fn a_backslash_is_a_separator_too() {
+        let (db, _root) = fixture("backslash");
+        for bad in [
+            "..\\outside.md",
+            "notes\\..\\..\\outside.md",
+            "\\\\server\\share\\outside.md",
+            "C:outside.md",
+        ] {
+            assert!(resolve_note(&db, bad).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]
