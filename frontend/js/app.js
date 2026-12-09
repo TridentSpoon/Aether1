@@ -3055,7 +3055,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const what = `Approving ${tool}`;
         return caller.kind === 'shared'
             ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+            : `${what} is for somebody the owner has let approve things; ${caller.name} can ask, and it waits for one of them.`;
+    }
+
+    /* Why the "don't ask again" tick is not there, which is a different refusal from the
+       one above and now reaches a different set of people: an approver may answer this
+       card and may not remove it. `members::refusal` writes the backend's sentence for the
+       same call. */
+    function members_standingRefusalFor(caller, tool) {
+        return caller.kind === 'shared'
+            ? `Allowing ${tool} without asking has to be done from a device that belongs to one person, and ${caller.name} is not one.`
+            : `Allowing ${tool} without asking is the owner's to do — you can say yes to this one.`;
     }
 
     async function toolsApi(path, options) {
@@ -3192,14 +3202,24 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!card.isConnected) return;
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
-            // The promise is about a tool and only the approver can make it.
-            always.classList.toggle('hidden', !allowed);
-            notAllowed.classList.toggle('hidden', allowed);
-            notAllowed.textContent = allowed
-                ? ''
-                : (callerState && callerState.refusal)
+            /* The standing exception is a narrower question than the card itself, and the
+               two came apart when `Authority::Approver` arrived: an approver answers this
+               proposal, and a promise about every one afterwards is the owner's. Read from
+               its own bit rather than from `allowed`, or this offers what the gate
+               refuses. */
+            const mayPromise = mayAllowWithoutAsking();
+            always.classList.toggle('hidden', !mayPromise);
+            notAllowed.classList.toggle('hidden', allowed && mayPromise);
+            notAllowed.textContent = !callerState
+                ? 'Working out what this screen may do…'
+                : !allowed
                     ? members_refusalFor(callerState, action.tool)
-                    : 'Working out what this screen may do…';
+                    // Allowed to approve, not allowed to promise. Said rather than left as
+                    // a missing tick, because a tick that is there on one screen and gone
+                    // on another reads as a fault in the app.
+                    : !mayPromise
+                        ? members_standingRefusalFor(callerState, action.tool)
+                        : '';
         };
         const notAllowed = document.createElement('p');
         notAllowed.className = 'text-[10px] font-mono text-slate-400 mt-2 leading-snug';
@@ -6940,6 +6960,11 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
+    /* Read separately from `mayApprove`, because an approver has one and not the other: a
+       standing exception is what the machine will do without asking anybody, and the point
+       of a second approver is somebody who can be asked. Deriving this from `mayApprove`
+       would draw a tick the gate refuses. */
+    const mayAllowWithoutAsking = () => !!(callerState && callerState.may_allow_without_asking);
 
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
@@ -7004,9 +7029,10 @@ document.addEventListener('DOMContentLoaded', () => {
        reading a list of their own family wants to decipher. */
     function authorityWords(authority, isOwner) {
         if (isOwner) return 'sets this machine up, and approves what it does';
-        // Reachable by a request and by nothing a person can tap, and the list still has
-        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
+        // A second owner is reachable by a request and by nothing a person can tap, and the
+        // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
+        if (authority === 'approver') return 'can approve what the companion asks \u2014 not change settings';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
@@ -7084,6 +7110,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 });
 
+                /* The switch this pane did not have.
+                 *
+                 * One button with two directions rather than a menu of authorities,
+                 * because there are two values a person can be put at from here and the
+                 * third -- a second owner -- is deliberately not among them: it is also a
+                 * second person who can turn the sandbox off. See the comment on
+                 * `set_member_authority` in server.rs.
+                 *
+                 * Three labels and not two, because a second owner that a request has
+                 * made is a row this pane must be able to undo. Drawing nothing there was
+                 * the first attempt and it was a dead end: the one authority the interface
+                 * cannot create would have been the one authority it cannot take back,
+                 * and the owner would have had to send a request to fix a row they could
+                 * see. Every direction this button goes is downward or sideways; none of
+                 * them makes an owner.
+                 */
+                const AUTHORITY_SWITCH = {
+                    owner: { label: 'Make them a member again', to: 'member',
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things and to change this machine's settings.` },
+                    approver: { label: 'Stop them approving', to: 'member',
+                        ask: name => `Stop ${name} approving things? Anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Let them approve', to: 'approver',
+                        // Said as what it does and what it does not, both, because the
+                        // thing people fear about this button is the thing it does not do.
+                        ask: name => `Let ${name} approve what the companion asks? They will be able to say yes to a proposal from their own device. They still cannot change settings, turn the sandbox off, or allow a tool without asking.` },
+                };
+                const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
+                const authority = document.createElement('button');
+                authority.type = 'button';
+                authority.className = 'cyber-btn text-[10px] py-1 px-2';
+                authority.dataset.memberAuthority = member.id;
+                authority.textContent = step.label;
+                authority.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(step.ask(member.name))) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/authority', 'member_authority_rust',
+                            { id: member.id, authority: step.to });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(authority);
+
                 buttons.append(rename, remove);
                 row.appendChild(buttons);
             }
@@ -7132,7 +7204,11 @@ document.addEventListener('DOMContentLoaded', () => {
             ? 'You approve what the machine does.'
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
-                : 'It can talk, and anything that changes the machine waits for the owner.';
+                : callerState.may_approve
+                    // An approver, who is told what they can do before what they cannot:
+                    // the first half is why they were given the rung.
+                    ? 'You can approve what the companion asks. Changing the machine itself stays with the owner.'
+                    : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }
 

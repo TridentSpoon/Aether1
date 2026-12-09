@@ -115,8 +115,59 @@ if [ "$layers" != "1" ]; then
   fail=1
 fi
 
+# The two permission bits stay apart.
+#
+# `Authority` has three rungs because somebody had to be able to answer a consent card
+# without being able to turn the sandbox off. That distinction is one `matches!` away from
+# being undone: add `Authority::Approver` to `may_write_settings` and "let my partner say
+# yes to things" quietly becomes "let my partner switch the sandbox off", with no route
+# changed and no test obviously failing. So the two bodies are read here and must not be
+# the same set.
+MEMBERS=src-tauri/src/members.rs
+test -f "$MEMBERS" || { echo "check_member_authority: $MEMBERS is not there"; exit 1; }
+
+# The `matches!` line in each of the three bit functions, by name.
+bit_arms() {
+  awk -v fn="pub fn $1(self) -> bool" '
+    index($0, fn) { inside = 1; next }
+    inside && /matches!/ { print; exit }
+  ' "$MEMBERS"
+}
+
+approve=$(bit_arms may_approve)
+settings=$(bit_arms may_write_settings)
+standing=$(bit_arms may_allow_without_asking)
+
+for pair in "may_approve|$approve" "may_write_settings|$settings" "may_allow_without_asking|$standing"; do
+  if [ -z "${pair##*|}" ]; then
+    echo "check_member_authority: could not read ${pair%%|*}'s \`matches!\` line in $MEMBERS."
+    echo "    If the bit is now written another way, teach this check how to read it."
+    fail=1
+  fi
+done
+
+if [ "$approve" = "$settings" ]; then
+  echo "check_member_authority: may_approve and may_write_settings now allow the same authorities."
+  echo "    That is the two-value world again: the only way to let a second person answer a"
+  echo "    consent card becomes handing them the switch that turns the sandbox off."
+  echo "    See Authority::Approver in $MEMBERS."
+  fail=1
+fi
+
+for bit in settings standing; do
+  eval "line=\$$bit"
+  case "$line" in
+    *Approver*)
+      echo "check_member_authority: an approver is allowed through the $bit bit."
+      echo "    An approver may answer a card. Writing settings and granting standing"
+      echo "    exceptions are the owner's, which is what makes the rung worth having."
+      fail=1
+      ;;
+  esac
+done
+
 if [ "$fail" != "0" ]; then
   exit 1
 fi
 
-echo "check_member_authority: every boundary route asks who is calling."
+echo "check_member_authority: every boundary route asks who is calling, and the two permission bits are still apart."

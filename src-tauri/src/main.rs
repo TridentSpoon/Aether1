@@ -631,6 +631,29 @@ fn member_rename_rust(
         .map_err(|e| e.to_string())
 }
 
+/// Changes what a member may do, from the window.
+///
+/// The window is always the owner (see `whoami_rust`), so there is no gate here -- the
+/// check lives on the door in `server.rs`. The authority arrives as the word the database
+/// stores and is read through `Authority::from_key`, which reads anything it does not know
+/// as the value that can do least: a page sending a typo raises nobody.
+#[tauri::command(async)]
+fn member_authority_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    authority: String,
+) -> Result<(), String> {
+    let authority = members::Authority::from_key(&authority);
+    match engine
+        .db()
+        .set_member_authority(&id, authority)
+        .map_err(|e| e.to_string())?
+    {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner's own row".to_string()),
+    }
+}
+
 #[tauri::command(async)]
 fn member_remove_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
     match engine.db().remove_member(&id).map_err(|e| e.to_string())? {
@@ -4091,6 +4114,7 @@ fn main() {
             members_list_rust,
             member_add_rust,
             member_rename_rust,
+            member_authority_rust,
             member_remove_rust,
             device_owner_rust,
             lan_status_rust,

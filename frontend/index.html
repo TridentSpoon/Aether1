@@ -1550,10 +1550,12 @@
             </section>
 
             <!-- SECTION: HOUSEHOLD -- who lives here.
-                 The list is the household's, not a permission screen: a name, and one line
-                 saying what that person may do. The authority is shown and not offered as a
-                 control, because there are exactly two values and the upper one is the
-                 machine; see src-tauri/src/members.rs. -->
+                 The list is the household's: a name, one line saying what that person may
+                 do, and one control that changes it. That control never makes an owner: a
+                 second owner is also a second person who can turn the sandbox off, which
+                 is the answer to a question nobody asked here. It does take one back down,
+                 because a row a request has raised must be one this pane can undo. See
+                 src-tauri/src/members.rs. -->
             <section class="settings-pane" data-settings-section="household">
                 <div class="settings-pane-head">
                     <h3 class="settings-pane-title">&#127968; Household</h3>
@@ -1581,10 +1583,16 @@
                     </div>
                     <p class="profile-card-hint">
                         Somebody added here can talk to it and keeps their own conversations
-                        and memories. They approve nothing: a proposal raised in their
-                        conversation waits for you. Removing somebody leaves what they wrote
-                        alone &mdash; it is their access that goes, not their words &mdash;
-                        and their devices drop to approving nothing with them.
+                        and memories. They approve nothing to begin with: a proposal raised
+                        in their conversation waits for somebody who may approve.
+                        <strong>Let them approve</strong> makes them a second pair of hands
+                        on the consent card &mdash; they can say yes to what the companion
+                        has just asked about, from their own device. It does not let them
+                        change settings, turn the sandbox off, decide which hosts it may
+                        reach, or tick &ldquo;don&rsquo;t ask again&rdquo; on a tool: those
+                        stay yours. Removing somebody leaves what they wrote alone &mdash;
+                        it is their access that goes, not their words &mdash; and their
+                        devices drop to approving nothing with them.
                     </p>
                 </div>
 

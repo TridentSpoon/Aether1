@@ -1341,13 +1341,14 @@ async fn approve_action(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     // The consent card is the one thing standing between a conversation and a tool that
-    // changes the machine. A member can raise a proposal by asking for something; the
-    // owner is who approves it. Default authority for a new member is to approve nothing,
-    // so this refuses by default rather than by configuration.
+    // changes the machine. A member can raise a proposal by asking for something; whoever
+    // the owner has let approve things is who answers it. Default authority for a new
+    // member is to approve nothing, so this refuses by default rather than by
+    // configuration.
     if !caller.may_approve() {
         return Err((
             StatusCode::FORBIDDEN,
-            members::refusal(&caller, "Approving this"),
+            members::refusal_to_approve(&caller, "Approving this"),
         ));
     }
     let engine = state.engine.clone();
@@ -1427,10 +1428,15 @@ async fn set_always_allowed(
     CallerOf(caller): CallerOf,
     Json(req): Json<AlwaysAllowRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // A standing exception is approval given once for every time afterwards, so it belongs
-    // to whoever may approve at all. This is the call that decides a lamp does not need a
-    // card every evening, and it must stay the call that can never cover the lock.
-    if !caller.may_approve() {
+    // A standing exception is approval given once for every time afterwards. It used to be
+    // gated on `may_approve`, which was the same set of people as the owner; now that an
+    // approver exists the two questions come apart, and this one is the owner's. What it
+    // changes is what the machine will do *without asking anybody*, and the point of a
+    // second approver is somebody who can be asked. So an approver may answer this card
+    // and may not remove the card. See `Authority::may_allow_without_asking`.
+    //
+    // This takes nothing from anybody: every caller who could grant one before is an owner.
+    if !caller.may_allow_without_asking() {
         return Err((
             StatusCode::FORBIDDEN,
             members::refusal(&caller, "Allowing a tool without asking"),
@@ -2470,12 +2476,15 @@ async fn rename_member(
 ///
 /// `MemoryDb::set_member_authority` refuses the *owner's own row*, so no call can leave the
 /// house without somebody who can approve things. It does **not** refuse raising another
-/// member to `Authority::Owner`, and an earlier version of this comment said it did. The
-/// difference matters: the second reading would make this route incapable of granting
-/// approval, and the code has always been capable of it. Nothing in the interface offers
-/// it -- the Household pane shows a member's authority and has no control that changes it --
-/// so the capability is reachable by a request and by nothing a person can tap. Said out
-/// loud here rather than left to be rediscovered.
+/// member to `Authority::Owner`, and an earlier version of this comment said it did.
+///
+/// The Household pane now has a control on this route, and it offers two of the three
+/// values: a member can be raised to `Approver` and lowered back. A second `Owner` is
+/// reachable by a request and by nothing a person can tap -- deliberately, and it is the
+/// answer to a different question than the one that got asked. What was wanted was a second
+/// person who can say yes to a card; a second owner is also a second person who can turn
+/// the sandbox off, and if that is ever wanted it should be chosen on purpose rather than
+/// arrived at by pressing the only button there was.
 async fn set_member_authority(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
