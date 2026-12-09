@@ -169,6 +169,49 @@ fn project_root() -> PathBuf {
     paths::share_dir().unwrap_or(baked_in)
 }
 
+/// The settings database: the one file nearly every control in AETHER CODE is a row in.
+///
+/// Factored out of `open_llm_engine` because the sandbox has to know it too. At the
+/// Developer level the workspace root is bind-mounted writable, and a build run out of the
+/// checkout keeps this file *inside* the checkout (see `project_root` above) -- so a
+/// workspace pointed at the checkout, which is the first thing anyone working on AETHER1
+/// does, would put the four levels, the approved policy, the permission switches, the API
+/// keys and the pairing token inside that writable mount. `code_sandbox::bwrap_args` masks
+/// it; this is the one place that says where it is, so the mask and the database cannot
+/// drift apart.
+pub fn settings_db_path() -> PathBuf {
+    // The evaluation override comes first for the same reason it does in `open_llm_engine`:
+    // when it is set, that file *is* the settings database, and it is the one to protect.
+    if let Some(path) = std::env::var_os("AETHER1_CODE_EVAL_DB") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute(),
+            "AETHER1_CODE_EVAL_DB must be an absolute path"
+        );
+        return path;
+    }
+    project_root().join("backend").join("aether1_memory.db")
+}
+
+/// The files SQLite may have open alongside a database, each of which can change what the
+/// database says.
+///
+/// Masking the database alone would not be enough. A write-ahead log is replayed into the
+/// database on the next open, so a box that could write `-wal` could still choose what the
+/// settings say; `-shm` is the index into that log, and `-journal` is the rollback journal
+/// used when the database is not in WAL mode. The suffixes are SQLite's own, not a guess.
+pub fn settings_db_sidecars(db: &std::path::Path) -> Vec<PathBuf> {
+    let name = db
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| db.with_file_name(format!("{name}{suffix}")))
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct GhCommit {
     sha: String,
@@ -3670,16 +3713,9 @@ fn open_llm_engine() -> LlmEngine {
     // Evaluation runs use a separate database. A bad override must fail rather than
     // silently falling back to the operator's real conversations and settings.
     let eval_db = std::env::var_os("AETHER1_CODE_EVAL_DB");
-    let db_path = if let Some(path) = eval_db.as_ref() {
-        let path = PathBuf::from(path);
-        assert!(
-            path.is_absolute(),
-            "AETHER1_CODE_EVAL_DB must be an absolute path"
-        );
-        path
-    } else {
-        project_root().join("backend").join("aether1_memory.db")
-    };
+    // One place decides where this is, because the sandbox masks the same path. See
+    // `settings_db_path`.
+    let db_path = settings_db_path();
     // The native path creates backend/ as a side effect of setting up the audio cache in
     // setup(), but a headless run (--serve, or a CLI subcommand) reaches this first. Without
     // this, sqlite can't create the file in a directory that doesn't exist yet, and every

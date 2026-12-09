@@ -791,6 +791,61 @@ pub fn bwrap_args(
         }
     }
 
+    // The settings database, masked to an empty file, after the workspace for the same
+    // reason the policy directory is: nothing above may hide it.
+    //
+    // The policy bind above protects the file; this protects the thing that is actually
+    // obeyed. Nearly every control in AETHER CODE -- the four levels, the approved policy,
+    // the permission switches, the always-allow list, the API keys, the pairing token -- is
+    // a row in this one database. A build run out of the checkout keeps it *inside* the
+    // checkout (`crate::settings_db_path`), and `code_workspace::refuse_unbounded_root`
+    // refuses `/` and the home directory but not the folder AETHER1 is running from, so
+    // `code workspace <the checkout>` is accepted without a word. At the Developer level the
+    // workspace is bound writable, and that one mount was the whole of it: a sandboxed
+    // command could write `code_run_unconfined=true` straight into the database and the next
+    // `run` was unconfined, with nothing asked.
+    //
+    // Three decisions worth keeping:
+    //
+    // 1. **`/dev/null`, not read-only.** The same idiom as `MASKED_IN_CACHES` above. A
+    //    read-only bind would still let the box *read* the API keys and the pairing token,
+    //    which the `--ro-bind / /` host has always allowed and which there is no reason to
+    //    keep allowing here.
+    // 2. **At every level, not just the writable ones.** A read-only workspace says nothing
+    //    about a database that sits outside it, and a mount over a path the box could not
+    //    reach anyway costs nothing. One fewer condition to get right later.
+    // 3. **The sidecars too.** A write-ahead log is replayed into the database on the next
+    //    open, so a box that could write `-wal` could still choose what the settings say.
+    //    See `crate::settings_db_sidecars`.
+    //
+    // Two mounts, because masking the file alone is not enough and cannot be done alone:
+    //
+    //   * The directory it sits in, read-only. This is what stops the box *creating* the
+    //     database, or a write-ahead log beside it -- a `-wal` is replayed into the database
+    //     on the next open, so a box that could write one could still choose what the
+    //     settings say. It is AETHER1's own data directory and nothing else (`backend/` is
+    //     not tracked in this repository), so read-only costs a project nothing.
+    //   * The file itself, masked to `/dev/null` rather than merely made read-only, so the
+    //     box cannot *read* the API keys and the pairing token either. The same idiom as
+    //     `MASKED_IN_CACHES` above.
+    //
+    // Only paths that exist are named. A destination `bwrap` would have to create inside the
+    // read-only host mount fails the whole box -- which is not a theoretical worry: it broke
+    // `code_workspace`'s sandbox tests, where the database has never been opened. Nothing is
+    // lost by it, because by the time any box can run, `open_llm_engine` has created the
+    // directory and the file.
+    let settings_db = crate::settings_db_path();
+    if let Some(dir) = settings_db.parent().filter(|d| d.is_dir()) {
+        let dir_s = dir.to_string_lossy().to_string();
+        push(&["--ro-bind", &dir_s, &dir_s]);
+    }
+    let mut masked = vec![settings_db.clone()];
+    masked.extend(crate::settings_db_sidecars(&settings_db));
+    for path in masked.iter().filter(|p| p.exists()) {
+        let path = path.to_string_lossy().to_string();
+        push(&["--ro-bind", "/dev/null", &path]);
+    }
+
     let cwd_s = cwd.to_string_lossy().to_string();
     push(&["--chdir", &cwd_s]);
 
@@ -951,6 +1006,108 @@ mod tests {
             bridges,
             &Access::project_only(),
         )
+    }
+
+    /// The database that confines the box is not reachable from inside it, at any level.
+    ///
+    /// Read off the argument list, which is where this property lives: the mask has to come
+    /// *after* the workspace bind, because the mounts are applied in order and a workspace
+    /// that contains the database would otherwise bind it back writable. That ordering is
+    /// the whole fix, so it is what the test checks rather than merely that the flag appears
+    /// somewhere.
+    #[test]
+    fn the_settings_database_is_masked_after_the_workspace_at_every_level() {
+        // A database of this test's own, in a temp directory, so the assertions are about a
+        // file that really exists without touching the operator's -- and so the directory
+        // mount is a directory this test owns. `AETHER1_CODE_EVAL_DB` is the one supported
+        // way to move the database, and `settings_db_path` honours it first for exactly the
+        // reason it matters here: when it is set, that file *is* the settings database.
+        let _env = crate::tools::fs_guard::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("aether1_dbmask_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("aether1_memory.db");
+        std::fs::write(&db, "sqlite").unwrap();
+        // A write-ahead log, present the way it is while the database is being written.
+        std::fs::write(dir.join("aether1_memory.db-wal"), "wal").unwrap();
+        let previous = std::env::var("AETHER1_CODE_EVAL_DB").ok();
+        std::env::set_var("AETHER1_CODE_EVAL_DB", &db);
+
+        let db_s = db.to_string_lossy().to_string();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        for (what, access) in [
+            ("a read-only workspace", Access::project_only()),
+            (
+                "a writable workspace",
+                Access {
+                    write_workspace: true,
+                    ..Access::project_only()
+                },
+            ),
+        ] {
+            let args = bwrap_args(
+                "python3",
+                &["-c".to_string(), "print(1)".to_string()],
+                Path::new("/w/sub"),
+                Path::new("/w"),
+                &Bridges::net_only(Net::None),
+                &access,
+            );
+            let joined = args.join(" ");
+            assert!(
+                joined.contains(&format!("--ro-bind {dir_s} {dir_s}")),
+                "{what}: the data directory is read-only, so nothing new can be written \
+                 beside the database -- {joined}"
+            );
+            assert!(
+                joined.contains(&format!("--ro-bind /dev/null {db_s}")),
+                "{what}: the database itself is masked, not merely read-only -- {joined}"
+            );
+            assert!(
+                joined.contains(&format!("--ro-bind /dev/null {db_s}-wal")),
+                "{what}: the write-ahead log is masked too, or it decides what the settings \
+                 say on the next open -- {joined}"
+            );
+
+            // The ordering, which is the part that matters: the workspace is bound first and
+            // the mask goes over it, not under.
+            let workspace = args
+                .iter()
+                .position(|a| a == "/w")
+                .expect("the workspace is bound");
+            let mask = args
+                .iter()
+                .position(|a| *a == db_s)
+                .expect("the database is masked");
+            assert!(
+                mask > workspace,
+                "{what}: the mask must come after the workspace bind, or a workspace holding \
+                 the database binds it back writable -- {joined}"
+            );
+        }
+
+        // A database that has never been opened names nothing, because a mount point
+        // `bwrap` would have to create inside the read-only host fails the whole box.
+        std::fs::remove_file(&db).unwrap();
+        std::fs::remove_file(dir.join("aether1_memory.db-wal")).unwrap();
+        let joined = args_for(false).join(" ");
+        assert!(
+            !joined.contains(&format!("/dev/null {db_s}")),
+            "a database that does not exist is not masked -- {joined}"
+        );
+        assert!(
+            joined.contains(&format!("--ro-bind {dir_s} {dir_s}")),
+            "but its directory still is, so the box cannot create one -- {joined}"
+        );
+
+        match previous {
+            Some(p) => std::env::set_var("AETHER1_CODE_EVAL_DB", p),
+            None => std::env::remove_var("AETHER1_CODE_EVAL_DB"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The four properties the whole module exists for, read straight off the argument

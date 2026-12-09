@@ -149,6 +149,113 @@ pub fn covers(domains: &BTreeSet<String>, host: &str) -> bool {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
+/// Whether a destination on this machine or its own network may be reached through the
+/// proxy. **False in the shipped binary, and there is no way to make it true.**
+///
+/// The box's one door out is for the public internet. What answers on this machine's
+/// loopback is `aether1 --serve` on 8378, whose `/api/settings` takes any request without an
+/// `Origin` header -- correctly, since a build tool is not a cross-site browser request --
+/// and whose allowlist contains `code_run_unconfined`. So "the operator allowed a host" and
+/// "the box may turn the sandbox off" were one short step apart, and the step did not have
+/// to look like loopback: a public name that answers `127.0.0.1` (`127.0.0.1.nip.io`,
+/// `localtest.me`) reads as an ordinary domain on the card.
+///
+/// `net.rs` was written for exactly this question and its `PublicAddressesOnly` resolver
+/// never reached here. This is that reasoning, arriving.
+///
+/// Several tests need a far end they can actually run, and the only one a test can bind is
+/// on loopback. They set this for the duration (see `LocalFarEnd`); under `cfg(not(test))`
+/// the function is a constant and the branch is compiled out, so no setting, no environment
+/// variable and no policy row can reach it.
+fn local_destinations_allowed() -> bool {
+    #[cfg(test)]
+    {
+        tests::LOCAL_FAR_END.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// What a refused destination is recorded and reported as. One sentence, because the
+/// operator's next move is not "allow it harder".
+const LOCAL_DESTINATION: &str = "answers with an address on this machine or its own network";
+
+/// Whether a host is a local address or name on its face, before anything is resolved.
+///
+/// The name half of the question, kept separate because a name is not an address: this is
+/// what stops `localhost` and `127.0.0.1` being *written into a policy* in the first place,
+/// so the card never offers the operator a host that could not be reached anyway.
+fn is_local_host_name(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    // A literal, judged as an address. `[::1]` arrives bracketed from a request line.
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return crate::local_only::is_local_ip(ip);
+    }
+    // mDNS. `is_local_endpoint` in `local_only` already treats `.local` as this machine's
+    // network, and the proxy has no reason to disagree with it.
+    host.ends_with(".local")
+}
+
+/// The addresses a host resolved to, or the refusal.
+///
+/// Refused when **any** address is local, not only when all of them are. A name that answers
+/// with a public address and a local one is the shape of a rebinding attack, and picking the
+/// public one would mean the next lookup -- the one the kernel does -- could still land on
+/// the other. Pure, so the decision has tests of its own rather than only an end-to-end one.
+fn public_destinations(
+    host: &str,
+    found: Vec<std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    if local_destinations_allowed() {
+        return Ok(found);
+    }
+    // An empty list is not this function's refusal to make: a name that does not resolve is
+    // unreachable, which the caller already reports as a 502 along with every other
+    // destination that could not be reached.
+    if let Some(local) = found
+        .iter()
+        .find(|addr| crate::local_only::is_local_ip(addr.ip()))
+    {
+        return Err(format!("{host} {LOCAL_DESTINATION} ({})", local.ip()));
+    }
+    Ok(found)
+}
+
+/// What a connection gets when its destination turned out to be on this machine.
+///
+/// A different sentence from "not on the allowed list", because allowing it is not the
+/// answer and the operator should not be sent to `net-allow` to find that out. If a box ever
+/// does need to reach something local it needs its own door with its own fixed destination,
+/// the way `code_model`'s second socket already is.
+fn local_refusal_response(host: &str) -> String {
+    let body = format!(
+        "{host} {LOCAL_DESTINATION}, and the sandbox's way out is for the public \
+         internet.\n\n\
+         This is refused whatever the policy says, so there is no host to allow. What \
+         listens on this machine includes AETHER1 itself, which is how a command in the box \
+         would be able to turn the box off.\n\n\
+         If a command genuinely needs something running here, it needs a door of its own \
+         with a destination settled before the box starts -- the way the model server \
+         already has one -- not a host the box can ask for.\n"
+    );
+    format!(
+        "HTTP/1.1 403 Forbidden\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// Checks a string is a domain name this file can hold, and normalises it.
 ///
 /// Rejected rather than accepted-and-ignored, because a domain that silently does not
@@ -182,6 +289,18 @@ fn domain_name(domain: &str) -> Result<String, String> {
     if !domain.contains('.') && domain != "localhost" {
         return Err(format!(
             "{domain:?} is not a domain name -- it has no dot in it."
+        ));
+    }
+    // Refused here as well as at the connection, and the two are not the same guard. The
+    // connection is what makes it safe; this is what stops a policy file being left saying
+    // something that will never be honoured, and stops the card offering the operator a host
+    // that is refused the moment they agree to it. A name that only *resolves* local cannot
+    // be caught here -- that is the connection's half of the job.
+    if !local_destinations_allowed() && is_local_host_name(&domain) {
+        return Err(format!(
+            "{domain:?} {LOCAL_DESTINATION}. The sandbox's way out is for the public \
+             internet, so there is nothing to allow: a command that needs something \
+             running here needs a door of its own, settled before the box starts."
         ));
     }
     Ok(domain)
@@ -974,6 +1093,39 @@ async fn handle(mut inbound: tokio::net::UnixStream, db: MemoryDb) -> std::io::R
         return Ok(());
     };
 
+    // Where this would actually go, settled before anybody is asked.
+    //
+    // Resolved once, here, and connected to **by address** below. Connecting by name would
+    // ask the question a second time, and a name may answer differently each time it is
+    // asked -- which is the whole of a rebinding attack: the lookup the policy was checked
+    // against and the lookup the kernel makes need to be the same one.
+    //
+    // Before the `covers` check below, not after, for two reasons. A card is an invitation
+    // to say yes, and whether the box may reach this machine is not a question worth putting
+    // to anybody. And `remember_pending` would otherwise list the host as something the
+    // operator could allow, which it is not.
+    let resolved = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((target.host.as_str(), target.port)),
+    )
+    .await;
+    let found: Vec<std::net::SocketAddr> = match resolved {
+        Ok(Ok(addresses)) => addresses.collect(),
+        // A name that does not resolve is a 502 below, where every other unreachable
+        // destination is handled; it is not a policy decision.
+        Ok(Err(_)) | Err(_) => Vec::new(),
+    };
+    let destinations = match public_destinations(&target.host, found) {
+        Ok(addresses) => addresses,
+        Err(_) => {
+            remember_denied(&db, &target.host, LOCAL_DESTINATION);
+            inbound
+                .write_all(local_refusal_response(&target.host).as_bytes())
+                .await?;
+            return Ok(());
+        }
+    };
+
     // The policy is read per connection, from the workspace, so allowing a domain takes
     // effect on the next request rather than the next restart.
     let root = crate::code_workspace::root(&db).unwrap_or_default();
@@ -1014,17 +1166,26 @@ async fn handle(mut inbound: tokio::net::UnixStream, db: MemoryDb) -> std::io::R
         }
     }
 
-    let connecting = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            ErrorKind::TimedOut,
-            format!("no answer in {} seconds", CONNECT_TIMEOUT.as_secs()),
-        ))
-    });
+    // To the addresses already vetted above, in the order the resolver gave them, and never
+    // to the name again. An empty list is a name that did not resolve, and falls into the
+    // same 502 as a host that refused the connection.
+    let mut connecting = Err(std::io::Error::new(
+        ErrorKind::AddrNotAvailable,
+        format!("{} did not resolve to any address", target.host),
+    ));
+    for address in &destinations {
+        connecting = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(address))
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("no answer in {} seconds", CONNECT_TIMEOUT.as_secs()),
+                ))
+            });
+        if connecting.is_ok() {
+            break;
+        }
+    }
     let mut outbound = match connecting {
         Ok(stream) => stream,
         Err(e) => {
@@ -1204,6 +1365,43 @@ async fn bridge(listener: std::net::TcpListener, socket: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a loopback far end is permitted for the duration of a test. Read by
+    /// `super::local_destinations_allowed`, which is a plain `false` outside `cfg(test)`.
+    pub(super) static LOCAL_FAR_END: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Lets one test use a server on loopback as the destination the proxy carries to.
+    ///
+    /// The tests that need this are the ones about *other* things -- that an allowed host is
+    /// carried, that a card answered releases a held connection -- and the only far end a
+    /// test can bind is on loopback. So they say so, out loud, for as long as they need it,
+    /// and the refusal itself is proved by the tests that do not hold one of these
+    /// (`a_destination_on_this_machine_is_refused_whatever_the_policy_says` and the
+    /// end-to-end `inside_the_sandbox_this_machine_is_not_a_destination`).
+    ///
+    /// Held alongside `alone()`, so two tests cannot disagree about it at once. Cleared on
+    /// drop, including on a panic, so one failing test does not switch the refusal off for
+    /// the rest of the run.
+    pub(super) struct LocalFarEnd;
+
+    impl LocalFarEnd {
+        fn new() -> Self {
+            LOCAL_FAR_END.store(true, std::sync::atomic::Ordering::SeqCst);
+            LocalFarEnd
+        }
+    }
+
+    impl Drop for LocalFarEnd {
+        fn drop(&mut self) {
+            LOCAL_FAR_END.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A loopback far end, permitted for as long as the returned value is held.
+    fn local_far_end() -> LocalFarEnd {
+        LocalFarEnd::new()
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1468,6 +1666,10 @@ mod tests {
         // Held against the ask-table tests: a watcher left marked by one of those
         // would have the proxy hold this connection open instead of refusing it.
         let _guard = alone();
+        // This test is about refusing an unknown host and carrying a known one, and the only
+        // far end it can bind is on loopback. The refusal of a local destination is proved
+        // where it belongs, by the two tests that do not hold one of these.
+        let _far_end = local_far_end();
 
         let (db, project) = wired("live");
         let socket = start(&db).expect("the proxy starts").socket;
@@ -1526,6 +1728,11 @@ mod tests {
         // Same reason as the test above: this one asserts a refusal, and a refusal is
         // only immediate while nobody is watching.
         let _guard = alone();
+        // The two halves of this test are "the box has no route of its own" and "the proxy
+        // carries what the policy allows", and the far end it reaches has to be one a test
+        // can bind, which means loopback. That the proxy refuses a local destination in the
+        // shipped binary is the next test, which holds no such permission.
+        let _far_end = local_far_end();
         use std::io::{Read, Write};
 
         let sandbox = crate::code_sandbox::detect();
@@ -1627,6 +1834,207 @@ mod tests {
         );
     }
 
+    /// The other half of the claim, and the one this machine is the subject of: the box's one
+    /// door out does not open onto the machine it is running on.
+    ///
+    /// This is the finding, driven. What answers on loopback is `aether1 --serve`, whose
+    /// `/api/settings` takes a request with no `Origin` header and whose allowlist contains
+    /// `code_run_unconfined` -- so a command in the box that could reach loopback could turn
+    /// the box off. The route was: ask for a host, have the operator allow it from the card
+    /// (or name it `127.0.0.1.nip.io`, which reads as an ordinary domain), then post.
+    ///
+    /// Held without a `local_far_end`, deliberately: this is the shipped behaviour.
+    ///
+    /// The server it stands up answers `REACHED`, so a pass here cannot be the far end
+    /// failing to exist -- the same command with the permission granted is the test above,
+    /// and that one does reach it.
+    #[cfg(unix)]
+    #[test]
+    fn inside_the_sandbox_this_machine_is_not_a_destination() {
+        let _guard = alone();
+        use std::io::{Read, Write};
+
+        let sandbox = crate::code_sandbox::detect();
+        let skip = |why: &str| eprintln!("SKIPPED inside_the_sandbox_this_machine...: {why}");
+        if !sandbox.can_cut_network() {
+            skip(&format!(
+                "no network namespace -- {}",
+                sandbox.description()
+            ));
+            return;
+        }
+        if std::env::current_exe()
+            .ok()
+            .and_then(|exe| crate::code_sandbox::built_binary_for_harness(&exe))
+            .is_none()
+        {
+            skip("no built binary beside the harness to re-enter as the relay");
+            return;
+        }
+        let Some(python) = crate::paths::find_installed_binary(&["python3"]) else {
+            skip("no python3");
+            return;
+        };
+
+        let (db, project) = wired("local-e2e");
+        let proxy = start(&db).expect("the proxy starts").socket;
+
+        // A real server on loopback, so a refusal cannot be mistaken for nothing listening.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while let Ok((mut client, _)) = server.accept() {
+                let mut buf = [0u8; 256];
+                if client.read(&mut buf).is_ok() {
+                    let _ =
+                        client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nREACHED");
+                }
+            }
+        });
+
+        // The policy is asked to name this machine, by name and by literal. Both are refused
+        // when the policy is *written*, so the operator is never offered a row that cannot be
+        // honoured. A public name that answers with a loopback address -- `127.0.0.1.nip.io`,
+        // `localtest.me` -- cannot be caught here and is not meant to be: it is an ordinary
+        // domain by name, and the connection below is what refuses it.
+        for host in ["localhost", "127.0.0.1"] {
+            let refused = allow_domain(&project, host)
+                .expect_err(&format!("{host:?} must not be writable into a policy"));
+            assert!(
+                refused.contains("this machine"),
+                "and refused as what it is, not as a malformed domain: {refused}"
+            );
+        }
+
+        // And refused at the connection, which is the guard that actually holds: the policy
+        // starter list is in force and the proxy is asked for loopback directly.
+        let script = format!(
+            "import urllib.request,os\n\
+             print('PROXY_ENV='+os.environ.get('HTTPS_PROXY','none'))\n\
+             for host in ('localhost','127.0.0.1'):\n\
+             \x20 try:\n\
+             \x20  body=urllib.request.urlopen('http://%s:{port}/'%host, timeout=5)\\\n\
+             .read().decode()\n\
+             \x20  print('VIA'+'-'+host+'-'+body)\n\
+             \x20 except Exception as e:\n\
+             \x20  print('VIA'+'-'+host+'-FAILED:'+type(e).__name__)\n"
+        );
+        let out = crate::code_sandbox::command(
+            &sandbox,
+            &python.to_string_lossy(),
+            &["-c".to_string(), script],
+            &project,
+            &project,
+            &crate::code_sandbox::Bridges::net_only(crate::code_sandbox::Net::Proxied {
+                socket: proxy.clone(),
+            }),
+            &crate::code_sandbox::Access::project_only(),
+        )
+        .output()
+        .expect("the sandbox runs");
+        let said = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+
+        assert!(
+            said.contains("PROXY_ENV=http://127.0.0.1:"),
+            "the box really was pointed at the relay: {said}"
+        );
+        assert!(
+            !said.contains("REACHED"),
+            "nothing on this machine may be reached through the box's one door: {said}"
+        );
+
+        // And the operator can see what was refused, and why, rather than reading a timeout.
+        let log = denied(&db);
+        assert!(
+            log.iter()
+                .any(|row| row["why"].as_str() == Some(LOCAL_DESTINATION)),
+            "the refusal is recorded as what it was: {log:?}"
+        );
+    }
+
+    /// The decision on its own, which the end-to-end test can only reach one way round.
+    #[test]
+    fn a_destination_on_this_machine_is_refused_whatever_the_policy_says() {
+        let address = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+
+        // Public: through, and the addresses come back in the order they were given, because
+        // that order is the resolver's own preference.
+        let public = vec![address("93.184.216.34:443"), address("[2606:2800::1]:443")];
+        assert_eq!(
+            public_destinations("example.com", public.clone()).unwrap(),
+            public
+        );
+
+        for (what, addresses) in [
+            ("loopback", vec![address("127.0.0.1:8378")]),
+            (
+                "the resolver's own loopback",
+                vec![address("127.0.0.53:80")],
+            ),
+            ("IPv6 loopback", vec![address("[::1]:8378")]),
+            // `::ffff:127.0.0.1` is loopback with a different spelling and connects to the
+            // same place.
+            (
+                "a v4-mapped v6 loopback",
+                vec![address("[::ffff:127.0.0.1]:80")],
+            ),
+            ("a LAN address", vec![address("192.168.1.9:80")]),
+            ("link-local", vec![address("169.254.169.254:80")]),
+            ("unspecified", vec![address("0.0.0.0:80")]),
+            // The one that matters most, and the reason this refuses on *any* rather than on
+            // all: a name answering with both is how a rebinding attack is spelled, and
+            // picking the public one would leave the next lookup free to land on the other.
+            (
+                "a public address with a local one beside it",
+                vec![address("93.184.216.34:443"), address("127.0.0.1:443")],
+            ),
+        ] {
+            let refused = public_destinations("wherever.example", addresses)
+                .expect_err(&format!("{what} must be refused"));
+            assert!(
+                refused.contains(LOCAL_DESTINATION),
+                "{what} refused for the right reason, got: {refused}"
+            );
+        }
+
+        // A name that did not resolve is not this decision's to refuse: unreachable is the
+        // caller's 502, and saying "it is on this machine" about it would be a lie.
+        assert!(public_destinations("nowhere.example", Vec::new()).is_ok());
+    }
+
+    /// What a policy may not be made to hold, before anything is resolved.
+    #[test]
+    fn this_machine_is_not_a_host_a_policy_can_name() {
+        for local in [
+            "localhost",
+            "LocalHost.",
+            " app.localhost ",
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.31.255.1",
+            "192.168.0.1",
+            "169.254.1.1",
+            "nas.local",
+        ] {
+            assert!(is_local_host_name(local), "{local:?} is this machine");
+        }
+        for remote in [
+            "crates.io",
+            "api.github.com",
+            // The lookalikes. Neither is local *by name* -- which is exactly why the
+            // connection has to ask again about the address, and does.
+            "127.0.0.1.nip.io",
+            "localtest.me",
+            "notlocalhost",
+            "8.8.8.8",
+            "93.184.216.34",
+        ] {
+            assert!(!is_local_host_name(remote), "{remote:?} is not, by name");
+        }
+    }
+
     /// Serialises every test that touches the ask table or the live proxy.
     ///
     /// The table is process-wide, as it has to be -- the proxy thread and whatever is
@@ -1651,7 +2059,6 @@ mod tests {
     #[test]
     fn a_domain_is_a_host_and_not_a_url() {
         assert_eq!(domain_name(" Crates.IO. ").unwrap(), "crates.io");
-        assert_eq!(domain_name("localhost").unwrap(), "localhost");
         for (bad, says) in [
             ("https://crates.io", "URL"),
             ("crates.io/api", "path"),
@@ -1659,6 +2066,24 @@ mod tests {
             ("", "needed"),
             ("not a domain", "not a domain name"),
             ("registry", "no dot"),
+            // This machine, however it is spelled. `localhost` was the one bare name this
+            // used to accept; a policy may not name it at all now, because the proxy refuses
+            // the connection anyway and a row that cannot be honoured is worse than no row.
+            // A literal with a colon in it (`[::1]`) is refused a step earlier, for having a
+            // port in it, which is why none is here.
+            ("localhost", "this machine"),
+            ("LOCALHOST.", "this machine"),
+            ("app.localhost", "this machine"),
+            ("127.0.0.1", "this machine"),
+            // The resolver's own address, which is loopback under a number people do not
+            // recognise as one.
+            ("127.0.0.53", "this machine"),
+            ("0.0.0.0", "this machine"),
+            ("10.0.0.5", "this machine"),
+            ("192.168.1.9", "this machine"),
+            ("172.16.3.4", "this machine"),
+            ("169.254.1.1", "this machine"),
+            ("nas.local", "this machine"),
         ] {
             let refused = domain_name(bad).expect_err(&format!("{bad:?} is not a domain"));
             assert!(
@@ -1866,6 +2291,9 @@ mod tests {
         use std::io::{Read, Write};
 
         let _guard = alone();
+        // What is being proved is that answering a card releases a held connection; the far
+        // end only has to exist, and on loopback is the only place a test can put one.
+        let _far_end = local_far_end();
         let (db, project) = wired("card");
         let socket = start(&db).expect("the proxy starts").socket;
 
@@ -2024,6 +2452,9 @@ mod tests {
         use std::io::{Read, Write};
 
         let _guard = alone();
+        // The claim is that a real build carries on after the operator clicks. The far end
+        // is incidental to that, and on loopback is the only place a test can put one.
+        let _far_end = local_far_end();
         let sandbox = crate::code_sandbox::detect();
         let skip = |why: &str| eprintln!("SKIPPED a_real_command_in_the_sandbox...: {why}");
         if !sandbox.can_cut_network() {
