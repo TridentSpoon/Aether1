@@ -102,7 +102,7 @@ fn port_is_answering() -> bool {
 
 /// The devices list in the shape the pane draws, shared with profile.rs's half of the same
 /// list so the two panes can never disagree about who is paired.
-fn devices_payload() -> Value {
+fn devices_payload(db: &crate::llm::MemoryDb) -> Value {
     let devices: Vec<Value> = serve_auth::paired_devices()
         .into_iter()
         .map(|device| {
@@ -110,6 +110,7 @@ fn devices_payload() -> Value {
                 "id": device.id,
                 "label": device.label,
                 "paired_at": device.paired_at,
+                "whose": crate::members::describe_device_owner(&device.owner, db),
             })
         })
         .collect();
@@ -134,7 +135,7 @@ pub fn status(engine: &LlmEngine, managed: &ManagedServer) -> Value {
         "autostart": engine.db().get_setting_bool(AUTOSTART_SETTING, false),
         "hostname": sysinfo::System::host_name().unwrap_or_else(|| "this machine".to_string()),
         "addresses": lan_addresses(),
-        "devices": devices_payload(),
+        "devices": devices_payload(engine.db()),
         // When the live pairing code stops working, so the sequence can count down without
         // holding the code itself anywhere. Null when there is none, or it has run out.
         "code_expires_at": serve_auth::pairing_code_expiry(),

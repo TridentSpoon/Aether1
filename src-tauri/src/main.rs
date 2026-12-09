@@ -57,6 +57,7 @@ mod launchers;
 mod llm;
 mod local_only;
 mod local_server;
+mod members;
 mod model_scanner;
 mod net;
 mod paths;
@@ -2138,7 +2139,9 @@ fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
 ) -> Result<serde_json::Value, String> {
-    commands::approve_action(&engine, id)
+    // The window runs on the machine itself, so whoever is at it is the owner -- the same
+    // reasoning as the loopback path in `server::CallerOf`.
+    commands::approve_action(&engine, id, &engine.db().owner().name)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can

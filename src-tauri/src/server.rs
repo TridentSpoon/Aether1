@@ -31,6 +31,7 @@ use tower_http::services::ServeDir;
 use crate::commands;
 use crate::discovery;
 use crate::llm::{self, LlmEngine};
+use crate::members;
 use crate::model_scanner;
 use crate::project_root;
 use crate::serve_auth::{self, AttemptLimiter, ServeAuth, Setup, TicketStore, TICKET_TTL};
@@ -51,6 +52,51 @@ struct AppState {
     lan: bool,
 }
 
+/// Who made this request, for a handler that needs to know before it acts.
+///
+/// Two paths lead here and both are deliberate.
+///
+/// On `--lan`, `require_lan_token` has already identified the device the token belongs to
+/// and left a `members::Caller` in the request's extensions; this reads it back.
+///
+/// On loopback there is no middleware at all, because there is no credential: the operating
+/// system refuses every connection that is not from this machine, which is the whole reason
+/// `--serve` on its own needs none. A request that arrives there is somebody sitting at the
+/// machine, so it resolves to the owner. That is what keeps a single-operator install
+/// behaving exactly as it did before members existed -- the desktop sees no change at all,
+/// which was a requirement of this change rather than a happy accident.
+///
+/// Note the direction of the failure, because it is the one thing here worth being uneasy
+/// about: a missing extension is read as *loopback*, and loopback answers the owner. That is
+/// safe only for as long as the extension is missing exactly when there was no network to
+/// come in from -- which is to say, for as long as every `--lan` API route goes through
+/// `require_lan_token`. Today they do: the layer is applied with `route_layer` to the whole
+/// `/api` router in one place (see `run`), so a new route is behind it by construction and
+/// a route could only escape by being added to a different router. One router deliberately
+/// is outside it -- `/api/pair`, which is how a device with no token gets one -- and neither
+/// of its two handlers asks for a caller, which is the property to keep.
+///
+/// There is deliberately no test asserting that, because there is no honest one to write:
+/// axum does not let a built `Router` be enumerated, so a test could only re-list the routes
+/// by hand and would then pass by agreeing with itself. The protection is the single
+/// `route_layer` and this note; if a second `/api` router is ever introduced, resolve the
+/// caller there too or this extractor starts calling strangers the owner.
+struct CallerOf(members::Caller);
+
+impl axum::extract::FromRequestParts<AppState> for CallerOf {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(caller) = parts.extensions.get::<members::Caller>() {
+            return Ok(CallerOf(caller.clone()));
+        }
+        Ok(CallerOf(members::Caller::Member(state.engine.db().owner())))
+    }
+}
+
 /// What the two `--lan` gates share: the token to check against, and the record of who has
 /// been getting it wrong. Bundled because `/api/pair` and the middleware both need both --
 /// a failed phrase and a failed token are the same attack seen at two doors, and counting
@@ -67,6 +113,11 @@ struct LanState {
     /// proof is made with. Carried on the state because `/api/pair` has to recompute the
     /// proof it expects on each attempt, and the certificate is loaded once at startup.
     fingerprint: Arc<String>,
+    /// The engine, for its database alone: the middleware resolves a device to the member
+    /// it belongs to, and the member list is a table. Held as the engine rather than a
+    /// `MemoryDb` because that is what the caller already has to hand and a second handle
+    /// to the same file would be two things to keep in step for no gain.
+    engine: Arc<LlmEngine>,
 }
 
 /// The port both modes listen on. Named here because it is the one thing start.sh,
@@ -302,7 +353,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
     }
 
     let state = AppState {
-        engine,
+        engine: engine.clone(),
         telemetry_tx,
         telemetry_pulse: pulse,
         lan,
@@ -391,6 +442,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/members", get(list_members).post(add_member))
+        .route("/api/members/rename", post(rename_member))
+        .route("/api/members/authority", post(set_member_authority))
+        .route("/api/members/remove", post(remove_member))
+        .route("/api/devices/owner", post(set_device_owner))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/new", post(new_session))
         .route("/api/sessions/rename", post(rename_session))
@@ -462,6 +518,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             limiter: Arc::new(AttemptLimiter::new()),
             tickets: Arc::new(TicketStore::new()),
             fingerprint: Arc::new(certificate.fingerprint.clone()),
+            engine: engine.clone(),
         };
         // `/api/ws-ticket` is merged *before* the token layer and `/api/pair` after it, which
         // is the whole difference between them: asking for a ticket requires a device token,
@@ -749,14 +806,21 @@ async fn require_lan_token(
     }
 
     match bearer_token(&request) {
-        Some(token) if lan.auth.accepts(&token) => {
+        Some(token) => {
+            let Some(device) = lan.auth.identify(&token) else {
+                // A token that is wrong is a guess, and guesses are what the budget is for.
+                lan.limiter.record_failure(ip);
+                return unauthorized();
+            };
             lan.limiter.record_success(ip);
+            // Whose request this is, worked out once here rather than in each handler that
+            // cares: the device list and the member list are both files that can change
+            // under a running server, and resolving twice in one request could answer
+            // twice differently.
+            let caller = members::resolve(&device.owner, &device.label, lan.engine.db());
+            let mut request = request;
+            request.extensions_mut().insert(caller);
             next.run(request).await
-        }
-        // A token that is wrong is a guess, and guesses are what the budget is for.
-        Some(_) => {
-            lan.limiter.record_failure(ip);
-            unauthorized()
         }
         // A request carrying no credential at all is *not* counted, which is a change from
         // how this started out. The original reasoning was that a bare request looks like
@@ -799,6 +863,11 @@ struct PairRequest {
     /// it paired even if both are called the same thing.
     #[serde(default)]
     device: Option<String>,
+    /// Whether this device is shared by several people -- a screen on a wall, a tablet in
+    /// the kitchen -- rather than one person's. Asks for *less* than the default, which is
+    /// why a device is allowed to say it about itself; see where this is read, in `pair`.
+    #[serde(default)]
+    shared: bool,
 }
 
 /// The name a device gets when it did not choose one. A User-Agent is long and full of
@@ -954,7 +1023,17 @@ async fn pair(
         .device
         .filter(|chosen| !chosen.trim().is_empty())
         .unwrap_or_else(|| label_from_user_agent(&headers, peer));
-    match lan.auth.add_device(&label) {
+    // A device may declare itself *shared* as it pairs, and may not declare itself
+    // anybody's. The asymmetry is the point: asking to be trusted less is safe from any
+    // source, while a credential that could name its own holder would let a screen on a
+    // wall claim to be a person. Raising a device to a member is `set_device_owner`, which
+    // is the owner's call and cannot be reached by presenting anything.
+    let belongs = if req.shared {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        serve_auth::DeviceOwner::Owner
+    };
+    match lan.auth.add_device(&label, belongs) {
         Ok(device_token) => Json(serde_json::json!({ "token": device_token })).into_response(),
         Err(e) => internal_error(e).into_response(),
     }
@@ -1175,8 +1254,13 @@ struct RevokeRequest {
 /// Revoking from a browser can cut off the browser doing the revoking -- that is the point
 /// of `revoke all`, and the frontend says so before it asks.
 async fn revoke_device(
+    CallerOf(caller): CallerOf,
     Json(req): Json<RevokeRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // `id: "all"` revokes every device including the owner's, so without this a member
+    // could lock the owner out of their own machine until they paired again. Taking access
+    // away is the same authority as giving it.
+    owner_only(&caller, "Revoking a device")?;
     crate::profile::revoke(&req.id)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1252,11 +1336,23 @@ async fn get_pending_actions(State(state): State<AppState>) -> Json<Vec<llm::Act
 
 async fn approve_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The consent card is the one thing standing between a conversation and a tool that
+    // changes the machine. A member can raise a proposal by asking for something; the
+    // owner is who approves it. Default authority for a new member is to approve nothing,
+    // so this refuses by default rather than by configuration.
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Approving this"),
+        ));
+    }
     let engine = state.engine.clone();
+    let approver = caller.describe();
     // Blocking: approving runs the tool, and a tool can take as long as the work takes.
-    tokio::task::spawn_blocking(move || commands::approve_action(&engine, id))
+    tokio::task::spawn_blocking(move || commands::approve_action(&engine, id, &approver))
         .await
         .map_err(internal_error)?
         .map(Json)
@@ -1327,8 +1423,18 @@ struct AlwaysAllowRequest {
 
 async fn set_always_allowed(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<AlwaysAllowRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // A standing exception is approval given once for every time afterwards, so it belongs
+    // to whoever may approve at all. This is the call that decides a lamp does not need a
+    // card every evening, and it must stay the call that can never cover the lock.
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Allowing a tool without asking"),
+        ));
+    }
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1894,8 +2000,15 @@ async fn run_agents(
 /// Browser-transport twin of code_set_level_rust.
 async fn code_level(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The level *is* the boundary: `Level::Unrestricted` applies
+    // `code_sandbox::UNCONFINED_SETTING` through `Level::apply`, so this route reaches the
+    // same switch `/api/settings` refuses. Gating one door and not the other would have
+    // made that refusal decorative -- found by review on the first version of this change,
+    // which did exactly that.
+    owner_only(&caller, "Changing the autonomy level")?;
     let level = body
         .get("level")
         .and_then(Value::as_str)
@@ -1927,8 +2040,11 @@ async fn code_effective(
 /// policy file proposes.
 async fn code_policy_pending(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // Accepting a project's proposed policy is an approval, and approvals are the owner's.
+    owner_only(&caller, "Accepting a project's policy")?;
     let accept = body.get("accept").and_then(Value::as_bool).ok_or((
         StatusCode::BAD_REQUEST,
         "say whether to accept: {\"accept\": true} or {\"accept\": false}".to_string(),
@@ -1958,8 +2074,10 @@ fn domain_of(body: &Value) -> String {
 
 async fn code_net_allow(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Letting the sandbox reach a host")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_allow(&state.engine, &domain))
@@ -1971,8 +2089,10 @@ async fn code_net_allow(
 
 async fn code_net_forget(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Changing which hosts the sandbox may reach")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_forget(&state.engine, &domain))
@@ -1985,8 +2105,14 @@ async fn code_net_forget(
 /// Browser-transport twin of code_net_decide_rust: the HUD card's answer.
 async fn code_net_decide(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The card that decides whether a sandboxed command reaches a host it asked for. Its
+    // `project` answer writes that host into the policy, and even `once` lets the workspace
+    // out to somewhere a web page may have chosen -- so it is an approval, and a member who
+    // approves nothing does not approve this either.
+    owner_only(&caller, "Deciding whether the sandbox may reach a host")?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -2008,7 +2134,9 @@ async fn code_net_decide(
 
 async fn code_net_clear(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Clearing the sandbox's refused hosts")?;
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_clear_denied(&state.engine))
             .await
@@ -2255,6 +2383,188 @@ struct SessionBody {
     title: Option<String>,
 }
 
+/// Who lives here.
+///
+/// Readable by anybody who got through the door, including a shared screen: a household
+/// list is not a secret from the household, and the kitchen screen has to be able to show
+/// whose turn it is to do something. Nothing here is a credential -- see `members::new_id`.
+async fn list_members(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<members::Member>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.db().members())
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct MemberName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MemberId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct MemberRename {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MemberAuthority {
+    id: String,
+    authority: members::Authority,
+}
+
+/// Adds somebody to the household. The owner's call, and the new member can approve
+/// nothing until the owner says otherwise -- `MemoryDb::add_member` does not take an
+/// authority for exactly that reason.
+async fn add_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberName>,
+) -> Result<Json<members::Member>, (StatusCode, String)> {
+    owner_only(&caller, "Adding somebody to the household")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.db().add_member(&req.name))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn rename_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberRename>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    owner_only(&caller, "Renaming somebody")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.db().rename_member(&req.id, &req.name))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Changes what a member may do. Raising somebody to the owner is not reachable here and
+/// not reachable anywhere: `MemoryDb::set_member_authority` refuses the owner's own row, so
+/// there is always exactly one owner and no call can leave the house without one.
+async fn set_member_authority(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberAuthority>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    owner_only(&caller, "Changing what somebody may do")?;
+    let engine = state.engine.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        engine.db().set_member_authority(&req.id, req.authority)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if changed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "no such member, or that is the owner's own row".to_string(),
+        ))
+    }
+}
+
+/// Takes somebody out of the household. Their conversations and memories stay -- see
+/// `MemoryDb::remove_member` for why that is deliberate rather than unfinished.
+async fn remove_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberId>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    owner_only(&caller, "Removing somebody from the household")?;
+    let engine = state.engine.clone();
+    let removed = tokio::task::spawn_blocking(move || engine.db().remove_member(&req.id))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "no such member, or that is the owner".to_string(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceOwnerRequest {
+    /// The device's short id, as `aether1 devices` lists it.
+    device: String,
+    /// Whose it is now. Absent means the owner's own.
+    #[serde(default)]
+    member: Option<String>,
+    /// Whether it is a shared screen rather than one person's. Wins over `member`, because
+    /// a request that says both is a request whose intent cannot be read, and the reading
+    /// that grants less is the one to take.
+    #[serde(default)]
+    shared: bool,
+}
+
+/// Records whose a paired device is.
+///
+/// The only way a device can be raised from shared to somebody's, and it is the owner's
+/// call made about the device rather than by it. A device cannot say whose it is: see
+/// `pair`, where declaring yourself *shared* is allowed precisely because it asks for less.
+async fn set_device_owner(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<DeviceOwnerRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    owner_only(&caller, "Saying whose a device is")?;
+    let owner = if req.shared {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        match req.member {
+            Some(id) => {
+                // A device pointed at a member who does not exist would resolve to a
+                // shared device anyway, which is safe but silently not what was asked.
+                let known = state
+                    .engine
+                    .db()
+                    .member(&id)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if known.is_none() {
+                    return Err((StatusCode::BAD_REQUEST, "no such member".to_string()));
+                }
+                serve_auth::DeviceOwner::Member(id)
+            }
+            None => serve_auth::DeviceOwner::Owner,
+        }
+    };
+    let auth = serve_auth::open_devices().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if auth
+        .set_device_owner(&req.device, owner)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::BAD_REQUEST, "no such device".to_string()))
+    }
+}
+
+/// Refuses anybody but the owner, in the words `members::refusal` chooses.
+fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_write_settings() {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
+}
+
 async fn list_sessions(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
@@ -2478,8 +2788,20 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
 
 async fn save_settings(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The owner's alone, and not because settings are precious. `/api/settings` reaches
+    // every security switch the Settings pane can save, `code_run_unconfined` among them,
+    // so a member who can write a setting can take the sandbox away from the coding agent.
+    // The allowlist from #304 decided *which* keys a request may write; this decides *who*
+    // may write one, and they are different questions -- neither closes the other.
+    if !caller.may_write_settings() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Changing settings"),
+        ));
+    }
     let settings = body.get("settings").cloned().unwrap_or(body);
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::save_settings(&engine, settings))
