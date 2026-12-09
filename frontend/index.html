@@ -1363,6 +1363,10 @@
                         <span class="settings-nav-icon">💻</span>
                         <span class="settings-nav-text">Code Analysis</span>
                     </button>
+                    <button type="button" id="settings-nav-connectors" class="settings-nav-item" data-settings-section="connectors" data-keywords="connector connectors mcp model context protocol server tools third party integration plugin add tool outside sandbox confined approve allow" data-hint="other people's tools, run inside the sandbox" title="other people&apos;s tools, run inside the sandbox">
+                        <span class="settings-nav-icon">🔌</span>
+                        <span class="settings-nav-text">Connectors</span>
+                    </button>
                     <!-- Everything from "What it may do" down is Advanced: set once at
                          install time, or gone looking for only when something is wrong.
                          Collapsed by default so the rail opens on the sections people
@@ -2903,6 +2907,66 @@
             </section>
 
             <!-- ======================= CODE ANALYSIS ======================= -->
+            <section class="settings-pane" data-settings-section="connectors">
+                <details id="settings-group-connectors" class="settings-group">
+                <summary class="settings-group-summary">
+                    <span class="settings-group-title">🔌 Connectors</span>
+                    <span class="settings-group-hint">other people&apos;s tools, run inside the sandbox</span>
+                </summary>
+                <div class="settings-group-body">
+                    <p class="text-[10px] font-mono text-slate-400 leading-snug mb-3">
+                        A connector is a Model Context Protocol server &mdash; somebody else&apos;s program,
+                        offering tools AURORA1 can call. Here it is started <span class="text-cyan-300">inside
+                        the sandbox</span>, with a folder of its own, no home directory and no way out to the
+                        network, and it is started only for the call and stopped afterwards. Nothing a
+                        connector offers is in the prompt until the AI looks for it, so the tenth connector
+                        costs what the first does.
+                    </p>
+
+                    <label class="text-xs font-mono text-cyan-300 block mb-1">CONNECTORS</label>
+                    <div id="connectors-list" class="space-y-2 mb-3">
+                        <div class="text-[10px] font-mono text-slate-400">Reading the list&hellip;</div>
+                    </div>
+
+                    <details id="connector-add" class="border border-cyan-500/40 rounded p-2 bg-slate-900">
+                        <summary class="text-xs font-mono text-cyan-300 cursor-pointer">+ Add a connector</summary>
+                        <div class="mt-2 space-y-2">
+                            <div>
+                                <label for="connector-name" class="text-[10px] font-mono text-cyan-300 block mb-1">NAME</label>
+                                <input id="connector-name" type="text" placeholder="weather" autocomplete="off"
+                                       class="w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200">
+                            </div>
+                            <div>
+                                <label for="connector-command" class="text-[10px] font-mono text-cyan-300 block mb-1">COMMAND</label>
+                                <input id="connector-command" type="text" placeholder="npx" autocomplete="off"
+                                       class="w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200">
+                            </div>
+                            <div>
+                                <label for="connector-args" class="text-[10px] font-mono text-cyan-300 block mb-1">ARGUMENTS</label>
+                                <input id="connector-args" type="text" placeholder="-y @modelcontextprotocol/server-everything" autocomplete="off"
+                                       class="w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200">
+                                <p class="text-[10px] font-mono text-slate-500 leading-snug mt-1">
+                                    One per space. The program is run directly, never through a shell, so
+                                    quotes and pipes are not read as syntax.
+                                </p>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <button id="btn-connector-add" type="button" class="text-xs font-mono text-cyan-300 hover:text-cyan-100 border border-cyan-500/40 rounded px-2 py-1 bg-cyan-950/40 cursor-pointer">Add</button>
+                                <span id="connector-add-error" class="text-[10px] font-mono text-red-400"></span>
+                            </div>
+                        </div>
+                    </details>
+
+                    <p class="text-[10px] font-mono text-slate-400 leading-snug mt-3">
+                        <span class="text-cyan-300">Check</span> starts the connector once and asks what it
+                        offers. Until you tick a tool, every call is put to you first &mdash; and ticking one
+                        allows that one tool of that one connector, never the others and never the ones you
+                        connect later.
+                    </p>
+                </div>
+                </details>
+            </section>
+
             <section class="settings-pane" data-settings-section="codeanalysis">
                 <details id="settings-group-codeanalysis" class="settings-group">
                 <summary class="settings-group-summary">

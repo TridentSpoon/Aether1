@@ -454,6 +454,12 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/sessions/delete", post(delete_session))
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
+        .route(
+            "/api/connectors",
+            get(connectors_list).post(connectors_save),
+        )
+        .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/allow", post(connectors_allow))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
@@ -2661,6 +2667,73 @@ async fn open_vault_folder(
 /// outside the vault folder than the companion's own tools can -- vault::reader checks
 /// every name it is handed, both for its shape and, after canonicalising, for where it
 /// actually lands.
+async fn connectors_list(State(state): State<AppState>) -> Json<Vec<crate::connectors::Server>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::connectors(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+async fn connectors_save(
+    State(state): State<AppState>,
+    Json(servers): Json<Vec<crate::connectors::Server>>,
+) -> Result<Json<Vec<crate::connectors::Server>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || commands::save_connectors(&engine, servers))
+        .await
+        .map_err(internal_error)?
+        // A name that is not a name, a missing command, two connectors sharing a name: all
+        // of them are the caller's mistake rather than the server's.
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct ConnectorName {
+    name: String,
+}
+
+/// Starts one connector and asks it what it offers.
+///
+/// Deliberately a request of its own rather than something saving a connector does for
+/// you: starting somebody else's program is an act, and it happens when the operator
+/// presses the button that says so.
+async fn connectors_check(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorName>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server =
+        tokio::task::spawn_blocking(move || commands::probe_connector(&engine, &body.name))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorAllow {
+    name: String,
+    tool: String,
+    allowed: bool,
+}
+
+async fn connectors_allow(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorAllow>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::allow_connector_tool(&engine, &body.name, &body.tool, body.allowed)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
 async fn vault_notes(State(state): State<AppState>) -> Json<Vec<vault::reader::NoteSummary>> {
     let engine = state.engine.clone();
     Json(
