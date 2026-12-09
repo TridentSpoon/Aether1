@@ -2371,6 +2371,19 @@ pub fn code_local_models() -> Vec<LocalModelChoice> {
     choices
 }
 
+/// Every job a model can be earmarked for, and what each runs on. One read for one pane.
+pub fn task_seats(engine: &LlmEngine) -> Vec<crate::llm::seats::Seat> {
+    crate::llm::seats::listing(engine.db())
+}
+
+/// Earmarks a model for a job, or clears it. Refuses a job whose pick is made elsewhere --
+/// see `llm::seats` for why that is a refusal rather than a second place to store it.
+pub fn set_task_model(engine: &LlmEngine, kind: &str, model: Option<&str>) -> Result<(), String> {
+    let kind =
+        crate::llm::seats::Kind::from_key(kind).ok_or_else(|| format!("no job called {kind:?}"))?;
+    crate::llm::seats::set(engine.db(), kind, model)
+}
+
 /// Selects a coding model only from models the local server currently reports as installed.
 pub fn code_set_model_preference(engine: &LlmEngine, model: &str) -> Result<(), String> {
     let model = model.trim();
