@@ -156,6 +156,38 @@ pub fn notes(db: &MemoryDb) -> Vec<NoteSummary> {
     out
 }
 
+/// Where a note's text really lives, when that is not where its name says.
+///
+/// Two shapes, and the first version of this caught one. A note that is itself a symlink is
+/// plain from `symlink_metadata` on its own path. A note sitting inside a **symlinked
+/// folder** is not: `symlink_metadata` follows the parent directories and reports an
+/// ordinary file, so an operator editing `research/rag.md` through a folder link was told
+/// nothing at all, while the save went to a file outside their vault. Found by review on
+/// #328, and it matters more than a missing label: the notice is the only thing standing
+/// between following the operator's own links and surprising them with where the write
+/// landed.
+///
+/// Asking the filesystem where the path actually lands answers both shapes. The note's own
+/// link is still reported in the operator's own spelling, because that is what they wrote;
+/// a folder link is reported as the resolved file, because there is no spelling of it to
+/// quote.
+fn linked_destination(root: &Path, path: &Path) -> Option<String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return std::fs::read_link(path)
+                .ok()
+                .map(|target| target.to_string_lossy().to_string());
+        }
+    }
+
+    let real = path.canonicalize().ok()?;
+    let inside = root.canonicalize().ok()?;
+    if real.starts_with(&inside) {
+        return None;
+    }
+    Some(real.to_string_lossy().to_string())
+}
+
 /// Opens one note.
 pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     let root = super::vault_path(db);
@@ -172,11 +204,7 @@ pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
 
     // Where it is a link, say so: a note whose text lives somewhere else is worth knowing
     // about before you edit it, and it is the only visible sign that the folder has one.
-    let linked = std::fs::symlink_metadata(&path)
-        .ok()
-        .filter(|meta| meta.file_type().is_symlink())
-        .and_then(|_| std::fs::read_link(&path).ok())
-        .map(|target| target.to_string_lossy().to_string());
+    let linked = linked_destination(&root, &path);
 
     let bytes = std::fs::read(&path).map_err(|e| format!("could not read {name}: {e}"))?;
     let truncated = bytes.len() > MAX_NOTE_BYTES;
@@ -478,8 +506,23 @@ mod tests {
         );
         let view = read(&db, "research/rag.md").expect("and now it opens");
         assert!(view.text.contains("# RAG"));
-        // The link is on the folder, not the note, so the note itself is not one.
-        assert_eq!(view.linked, None);
+        // The link is on the folder and not on the note, which is exactly why this used to
+        // report nothing: `symlink_metadata` follows the parent directories and sees an
+        // ordinary file. Review on #328 pointed out what that cost -- the operator editing
+        // a note in a linked folder was writing outside their vault with no sign of it. The
+        // notice now names where the text really is, however the link was placed.
+        assert_eq!(
+            view.linked.as_deref(),
+            Some(
+                shared
+                    .canonicalize()
+                    .unwrap()
+                    .join("rag.md")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "a note reached through a folder link says where it really lives"
+        );
         assert!(
             view.links.iter().any(|l| l.target == "profile"),
             "its [[links]] resolve like any other note's"
