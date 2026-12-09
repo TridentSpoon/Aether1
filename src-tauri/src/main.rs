@@ -57,6 +57,7 @@ mod launchers;
 mod llm;
 mod local_only;
 mod local_server;
+mod members;
 mod model_scanner;
 mod net;
 mod paths;
@@ -579,6 +580,97 @@ fn profile_report_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
 #[tauri::command(async)]
 fn revoke_device_rust(id: String) -> Result<serde_json::Value, String> {
     profile::revoke(&id)
+}
+
+/* The household, from the desktop window.
+ *
+ * `members.rs` arrived with HTTP routes and no commands, so the native window -- the one
+ * surface the owner is certainly sitting at -- was the only place in the program that could
+ * not see who lives here. The window is loopback and resolves to the owner by the same rule
+ * `CallerOf` applies, so these need no caller: there is no path by which a member's phone
+ * reaches a Tauri command. That is why the owner check lives in `server.rs` and not in
+ * `members.rs` -- it is a property of the door, not of the household. */
+
+/// Who the window is, which on the desktop is always the owner. Sent anyway, so the pages
+/// have one shape to read whether they were loaded by the window or over the network.
+#[tauri::command(async)]
+fn whoami_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    members::whoami(&members::Caller::Member(engine.db().owner()))
+}
+
+#[tauri::command(async)]
+fn members_list_rust(engine: tauri::State<LlmEngine>) -> Result<serde_json::Value, String> {
+    engine
+        .db()
+        .members()
+        .map(|members| serde_json::json!(members))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn member_add_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    engine
+        .db()
+        .add_member(&name)
+        .map(|member| serde_json::json!(member))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn member_rename_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    engine
+        .db()
+        .rename_member(&id, &name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn member_remove_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
+    match engine.db().remove_member(&id).map_err(|e| e.to_string())? {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner".to_string()),
+    }
+}
+
+/// Records whose a paired device is. `member` names one, `shared` marks it nobody's, and
+/// neither makes it the owner's own -- the same three cases the route takes, in the same
+/// order of precedence, because a pane sends one request shape to both.
+#[tauri::command(async)]
+fn device_owner_rust(
+    engine: tauri::State<LlmEngine>,
+    device: String,
+    member: Option<String>,
+    shared: Option<bool>,
+) -> Result<(), String> {
+    let owner = if shared.unwrap_or(false) {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        match member.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if engine
+                    .db()
+                    .member(&id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    return Err("no such member".to_string());
+                }
+                serve_auth::DeviceOwner::Member(id)
+            }
+            None => serve_auth::DeviceOwner::Owner,
+        }
+    };
+    match serve_auth::open_devices()?.set_device_owner(&device, owner)? {
+        true => Ok(()),
+        false => Err("no such device".to_string()),
+    }
 }
 
 /// The Remote & LAN pane, read in one go: whether anything is serving, whether it is
@@ -2138,7 +2230,9 @@ fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
 ) -> Result<serde_json::Value, String> {
-    commands::approve_action(&engine, id)
+    // The window runs on the machine itself, so whoever is at it is the owner -- the same
+    // reasoning as the loopback path in `server::CallerOf`.
+    commands::approve_action(&engine, id, &engine.db().owner().name)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2365,6 +2459,25 @@ fn vault_note_rust(
     name: String,
 ) -> Result<vault::reader::NoteView, String> {
     commands::vault_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/note.
+#[tauri::command(async)]
+fn vault_save_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    content: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_save_note(&engine, &name, &content)
+}
+
+/// Rust-native equivalent of POST /api/vault/note/undo.
+#[tauri::command(async)]
+fn vault_restore_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_restore_note(&engine, &name)
 }
 
 /// Rust-native equivalent of GET /api/vault/graph.
@@ -3913,6 +4026,8 @@ fn main() {
             open_vault_folder_rust,
             vault_notes_rust,
             vault_note_rust,
+            vault_save_note_rust,
+            vault_restore_note_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,
@@ -3972,6 +4087,12 @@ fn main() {
             apply_update_rust,
             profile_report_rust,
             revoke_device_rust,
+            whoami_rust,
+            members_list_rust,
+            member_add_rust,
+            member_rename_rust,
+            member_remove_rust,
+            device_owner_rust,
             lan_status_rust,
             lan_start_rust,
             lan_stop_rust,

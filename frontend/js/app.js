@@ -3059,6 +3059,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // the operator answers. The card carries what will happen, in the tool's own words,
     // plus the option to stop being asked about that tool at all.
 
+    /* The sentence a card shows instead of an Approve button. `members::refusal` writes
+       the backend's, and this says the same thing about the same tool, so the notice shown
+       before trying and the 403 collected by trying anyway do not read as two different
+       rules. Deliberately not sent from Rust per tool: that would be a round trip per
+       card to say something the page already knows. */
+    function members_refusalFor(caller, tool) {
+        const what = `Approving ${tool}`;
+        return caller.kind === 'shared'
+            ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
+            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+    }
+
     async function toolsApi(path, options) {
         if (IS_TAURI) return null; // callers branch; this is the browser arm only
         const resp = await apiFetch(path, options);
@@ -3177,7 +3189,38 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
+        /* Who may answer this card.
+         *
+         * Approving is the owner's (`members::Authority::may_approve`), and until now the
+         * card offered Approve to everybody and let the backend turn them down -- a
+         * member's conversation drew the one control in the app that most looks like
+         * permission, and it was refused on the way back. Declining is *not* gated and
+         * must not be: anybody can say no to something raised in their own conversation,
+         * and a card nobody present can dismiss sits there forever.
+         *
+         * Repainted when the caller read lands, rather than guessed at while it is in
+         * flight: not known means not offered, and this is drawn from a model turn, which
+         * is long after startup in every case but a card that was already on screen. */
+        const paintWhoMayAnswer = () => {
+            if (!card.isConnected) return;
+            const allowed = mayApprove();
+            approveBtn.classList.toggle('hidden', !allowed);
+            // The promise is about a tool and only the approver can make it.
+            always.classList.toggle('hidden', !allowed);
+            notAllowed.classList.toggle('hidden', allowed);
+            notAllowed.textContent = allowed
+                ? ''
+                : (callerState && callerState.refusal)
+                    ? members_refusalFor(callerState, action.tool)
+                    : 'Working out what this screen may do…';
+        };
+        const notAllowed = document.createElement('p');
+        notAllowed.className = 'text-[10px] font-mono text-slate-400 mt-2 leading-snug';
+        paintWhoMayAnswer();
+        whenCallerKnown().then(paintWhoMayAnswer);
+
         card.appendChild(buttons);
+        card.appendChild(notAllowed);
         card.appendChild(always);
         card.appendChild(status);
         chatContainer.appendChild(card);
@@ -4776,6 +4819,66 @@ document.addEventListener('DOMContentLoaded', () => {
        the same reason a switched-off panel gets `aether1:panels-changed`. */
     let onTerminalTabShown = null;
 
+    /* What the strip over the conversation says, and where its words come from.
+     *
+     * Nothing here decides anything. The model, the tools and the autonomy level are
+     * settled elsewhere -- by the picker, by the tool catalogue, by the effective-
+     * permissions report -- and this reads those, so the strip and the thing it reports
+     * cannot drift apart. js/modes.js turns the facts into the four phrases; this gathers
+     * them and hands them over.
+     *
+     * Cached, and painted from the cache straight away: switching mode has to feel like
+     * switching mode, not like waiting for three requests. A stale value is replaced a
+     * moment later by refreshModeFacts, and the only values on it that change without the
+     * operator doing something are ones a repaint is already hooked to. */
+    const modeFacts = {
+        settings: null,
+        brains: null,
+        tools: null,
+        codeAdvice: null,
+        codeEffective: null,
+        companionModel: '',
+    };
+
+    function paintModeStrip() {
+        if (!window.A1Modes) return;
+        /* The picker's own trigger rather than the stored setting: it already says "Auto"
+           where Auto is deciding, which is the answer to "what is about to answer" and the
+           stored model is not. Same reason currentModelLabel reads it for the other
+           window. */
+        modeFacts.companionModel = currentModelLabel();
+        /* Already in hand, so it is read rather than fetched: the picker's payload is
+           where local-only mode is visible without a setting to read, since the
+           environment can force it on. */
+        modeFacts.brains = brainState.data || null;
+        window.A1Modes.paint(modeFacts);
+    }
+
+    /* Reads what the mode in force needs, and nothing else: asking the coding model which
+       model it is while the operator is in Chat is a request nobody asked for. */
+    async function refreshModeFacts() {
+        if (!window.A1Modes) return;
+        const mode = window.A1Modes.active();
+        try {
+            if (mode === 'conversation') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.tools = IS_TAURI
+                    ? await tauriInvoke('get_tools_rust')
+                    : await toolsApi('/api/tools');
+            } else if (mode === 'code') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.codeAdvice = await fetchCodeAdvice();
+                modeFacts.codeEffective = await refreshCodeEffective();
+            }
+        } catch (e) {
+            /* The strip keeps whatever it last knew rather than blanking. A line that
+               empties itself when a request fails reads as "no tools, no permissions",
+               which is the opposite of what an unanswered question means. */
+            console.warn('[AETHER1] could not refresh what this mode brings:', e);
+        }
+        paintModeStrip();
+    }
+
     function switchChatTab(which) {
         /* A view the operator has switched off is not somewhere anything may send
            them -- not the sidebar, not the menu, not sendToTerminal, not a remembered
@@ -4792,14 +4895,34 @@ document.addEventListener('DOMContentLoaded', () => {
             view.classList.toggle('hidden', !mine);
             view.classList.toggle('flex', mine);
         });
+        /* Which mode is in force, which is not the same question as which view is on
+           screen. Opening a shelf -- Notes, Activity, whatever the work left behind --
+           does not take you out of Code, so the mode it leaves behind stays lit and the
+           strip goes on saying what is about to answer. Only a mode changes the mode. */
+        const before = window.A1Modes ? window.A1Modes.active() : null;
+        if (window.A1Modes && window.A1Modes.isMode(which)) window.A1Modes.setActive(which);
+        const live = window.A1Modes ? window.A1Modes.active() : null;
+
         document.querySelectorAll('.chat-tab').forEach(tab => {
-            const mine = tab.getAttribute('data-chat-tab') === which;
+            const id = tab.getAttribute('data-chat-tab');
+            const mine = id === which;
             tab.setAttribute('aria-selected', mine ? 'true' : 'false');
             tab.classList.toggle('text-cyan-300', mine);
             tab.classList.toggle('border-cyan-400', mine);
             tab.classList.toggle('text-slate-400', !mine);
             tab.classList.toggle('border-transparent', !mine);
+            // Lit, but not the view you are looking at: the mode you will be back in.
+            tab.classList.toggle('mode-live', !mine && id === live);
         });
+        /* Paint from what is already known so the switch is instant, then go and check.
+           Only a change of mode is worth three requests; opening a shelf is not. */
+        paintModeStrip();
+        if (live && live !== before) refreshModeFacts();
+        /* The sidebar draws the same eight views, so it is painted from here rather than
+           left to each caller: the two that switch the view without touching it -- the
+           terminal hand-off and the code panel's own "open this in Code" -- used to leave
+           the sidebar pointing at the view you had left. */
+        paintStudioNav(which);
         if (which === 'terminal') {
             if (typeof onTerminalTabShown === 'function') onTerminalTabShown();
         }
@@ -6569,7 +6692,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!listEl) return;
         listEl.replaceChildren();
         const devices = payload.devices || [];
-        revokeAllBtn?.classList.toggle('hidden', devices.length === 0);
+        /* Whether this screen may change any of it. Read once for the whole list: the
+           answer is about the caller, not about a device, and asking per row invites the
+           two halves of a row to disagree. */
+        const mayAssign = mayWriteSettings();
+        revokeAllBtn?.classList.toggle('hidden', devices.length === 0 || !mayAssign);
 
         if (!devices.length) {
             const empty = document.createElement('p');
@@ -6598,10 +6725,37 @@ document.addEventListener('DOMContentLoaded', () => {
             const paired = new Date(device.paired_at * 1000);
             meta.textContent = `${device.id} · paired ${paired.toLocaleString()}`;
             text.append(name, meta);
+
+            /* Whose this device is. The sentence is the backend's
+               (members::describe_device_owner), which says "shared" and "nobody (that
+               member was removed)" differently on purpose: a screen marked shared is
+               working as intended, and a device whose member has been removed is a loose
+               end somebody has to tidy. The payload carried this field from the day
+               members shipped and nothing drew it. */
+            /* Said in words only where the menu beside it does not already say it. For
+               somebody who may change it, "Whose: Operator" next to a menu reading "the
+               owner (you)" is the same fact twice. The one case the menu cannot say is a
+               device whose member has been removed: that has no entry to select, so the
+               sentence is the only thing that explains the empty menu. */
+            if (device.whose && (!mayAssign || device.whose_kind === 'gone')) {
+                const whose = document.createElement('div');
+                whose.className = 'profile-device-whose';
+                whose.dataset.whoseKind = device.whose_kind || '';
+                whose.textContent = device.whose_kind === 'shared'
+                    ? 'Shared — belongs to nobody in particular, and approves nothing'
+                    : `Whose: ${device.whose}`;
+                text.appendChild(whose);
+            }
             const revoke = document.createElement('button');
             revoke.type = 'button';
             revoke.className = 'cyber-btn text-[10px] py-1 px-2 border-red-400 text-red-400 hover:bg-red-900/40';
             revoke.textContent = 'Revoke';
+            // `/api/profile/revoke` is owner-only and always has been -- `id: "all"` locks
+            // the owner out of their own machine. The button was drawn for everybody, so a
+            // member's phone offered to cut devices off and collected a 403 for it.
+            // `hidden` alone does not do it: `.cyber-btn` sets a display, which wins over
+            // the attribute. The class is what the rest of this file hides things with.
+            revoke.classList.toggle('hidden', !mayAssign);
             revoke.addEventListener('click', async () => {
                 voiceEngine.playSFX('click');
                 if (!confirm(`Take "${device.label}" off this machine? It will have to pair again.`)) return;
@@ -6614,7 +6768,64 @@ document.addEventListener('DOMContentLoaded', () => {
                     alert(`Could not revoke that device: ${e.message || e}`);
                 }
             });
-            row.append(text, revoke);
+            row.appendChild(text);
+
+            /* And the control that changes it. The owner's call made *about* a device
+               rather than *by* it: a device cannot say whose it is, which is why pairing
+               may declare itself shared (it asks for less) and nothing else. Only drawn
+               for somebody who may write settings -- a member reading this list sees whose
+               each device is and no menu. */
+            if (mayAssign) {
+                const assign = document.createElement('div');
+                assign.className = 'profile-device-assign';
+                const label = document.createElement('label');
+                label.className = 'profile-device-assign-label';
+                label.textContent = 'Belongs to';
+                const select = document.createElement('select');
+                select.className = 'profile-device-assign-select';
+                const option = (value, text) => {
+                    const o = document.createElement('option');
+                    o.value = value;
+                    o.textContent = text;
+                    select.appendChild(o);
+                };
+                option('owner', 'the owner (you)');
+                (householdMembers || []).forEach(member => {
+                    if (member.id !== 'owner') option(`member:${member.id}`, member.name);
+                });
+                option('shared', 'nobody — a shared screen');
+                select.value = device.whose_kind === 'shared'
+                    ? 'shared'
+                    : (device.whose_id ? `member:${device.whose_id}` : 'owner');
+                // A device left behind by a removed member has no value in this menu, and
+                // picking one for it silently would be deciding on the owner's behalf. It
+                // shows as unset, which is what it is.
+                if (device.whose_kind === 'gone') select.value = '';
+                select.addEventListener('change', async () => {
+                    const choice = select.value;
+                    const body = choice === 'shared'
+                        ? { device: device.id, shared: true }
+                        : choice.startsWith('member:')
+                            ? { device: device.id, member: choice.slice('member:'.length) }
+                            : { device: device.id };
+                    select.disabled = true;
+                    try {
+                        await householdPost('/api/devices/owner', 'device_owner_rust', body);
+                        await refresh();
+                    } catch (e) {
+                        select.disabled = false;
+                        alert(`Could not say whose that device is: ${e.message || e}`);
+                    }
+                });
+                label.appendChild(select);
+                assign.appendChild(label);
+                row.appendChild(assign);
+            }
+
+            // The menu goes in the row, between the device and the Revoke button. It was a
+            // line of its own underneath at first, which drew a device and then a control
+            // that looked like it belonged to the device below it.
+            row.appendChild(revoke);
             listEl.appendChild(row);
         });
     }
@@ -6638,6 +6849,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRevokeAllDevices?.addEventListener('click', () => revokeEveryDevice(refreshProfile));
 
     async function refreshProfile() {
+        // The device rows draw a menu of the household's names, so the list has to be
+        // there before they are drawn -- and what this screen may change has to be known
+        // before a control for changing it is drawn at all.
+        await whenCallerKnown();
+        await loadHouseholdMembers();
         if (!profileStatsEl) return;
         let report;
         try {
@@ -6703,6 +6919,335 @@ document.addEventListener('DOMContentLoaded', () => {
     // Settings was first opened is worse than one that takes a moment to fill.
     document.addEventListener('aether-settings-section', event => {
         if (event.detail === 'profile') refreshProfile();
+    });
+
+    /* ====================== HOUSEHOLD ====================================
+     * Who lives here, and who this screen is.
+     *
+     * #327 built the spine -- members, authority, a caller resolved from the paired device
+     * token -- and gave it HTTP routes and nothing on screen. So a household existed in
+     * the database and nowhere a person could see it, and a member's phone drew an
+     * interface written for the one operator the app used to have: Save buttons that
+     * cannot save, consent cards that cannot be answered.
+     *
+     * Two reads, kept apart on purpose. `fetchMembers` is the household, which anybody in
+     * it may see -- a list of a household is not a secret from the household. `fetchWhoami`
+     * is *this screen*, which is the only one of the two that decides what is offered.
+     * Neither is a credential: see members::new_id.
+     */
+
+    // What the machine says this page is. Null until the first read answers; every reader
+    // treats null as "assume nothing" rather than as the owner, because guessing upward on
+    // an unknown caller is how a boundary turns into a suggestion.
+    let callerState = null;
+
+    /* Settled when the first `/api/whoami` has answered, however it answered. Anything
+       that decides what to offer waits for it: before it lands the answer is "not known",
+       and not known has to mean *not offered*. The alternative -- defaulting to the owner
+       while the read is in flight -- draws exactly the dead buttons this change exists to
+       stop, for however long the round trip takes. Codex caught it on the first review. */
+    let callerKnown = null;
+    const whenCallerKnown = () => callerKnown || Promise.resolve();
+
+    /* The two permission bits, read in one place so "not known yet" and "not allowed"
+       cannot be spelled differently in two of them. Both fail closed. */
+    const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
+    const mayApprove = () => !!(callerState && callerState.may_approve);
+
+    /* The household, cached, because the device list draws a menu of names for every row
+       and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
+       either pane that draws devices renders, and by every write in the Household pane. */
+    let householdMembers = [];
+
+    async function loadHouseholdMembers() {
+        try {
+            householdMembers = await fetchMembers();
+        } catch (e) {
+            // A failed read leaves the last good list rather than emptying the menus: a
+            // device whose owner cannot be named is worse than one named from a list a
+            // moment old.
+            console.debug('could not read the household:', e);
+        }
+        return householdMembers;
+    }
+
+    async function fetchWhoami() {
+        if (IS_TAURI) return tauriInvoke('whoami_rust');
+        const resp = await apiFetch('/api/whoami');
+        if (!resp.ok) throw new Error(`could not read who is asking: ${resp.status}`);
+        return resp.json();
+    }
+
+    async function fetchMembers() {
+        if (IS_TAURI) return tauriInvoke('members_list_rust');
+        const resp = await apiFetch('/api/members');
+        if (!resp.ok) throw new Error(await resp.text() || `household request failed: ${resp.status}`);
+        return resp.json();
+    }
+
+    /* Every write in this pane goes through here, which is what makes one refusal good
+       enough for all of them: the owner-only gate answers 403 with a sentence written for
+       the person who hit it (members::refusal), and this is the single place that sentence
+       can be read instead of thrown away as a status code. */
+    async function householdPost(path, tauriCommand, body) {
+        if (IS_TAURI) return tauriInvoke(tauriCommand, body || {});
+        const resp = await apiFetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {}),
+        });
+        if (!resp.ok) throw new Error(await resp.text() || `that was not done: ${resp.status}`);
+        return resp.status === 204 ? null : resp.json();
+    }
+
+    const householdListEl = document.getElementById('household-members');
+    const householdErrorEl = document.getElementById('household-error');
+    const householdWhoamiEl = document.getElementById('household-whoami');
+    const householdAddName = document.getElementById('household-add-name');
+    const btnHouseholdAdd = document.getElementById('btn-household-add');
+
+    function householdSays(text) {
+        if (!householdErrorEl) return;
+        householdErrorEl.textContent = text || '';
+        householdErrorEl.classList.toggle('hidden', !text);
+    }
+
+    /* What a member may do, in words rather than the word in the database. "member" and
+       "owner" are the two values `Authority` has, and neither is a sentence somebody
+       reading a list of their own family wants to decipher. */
+    function authorityWords(authority, isOwner) {
+        if (isOwner) return 'sets this machine up, and approves what it does';
+        // Reachable by a request and by nothing a person can tap, and the list still has
+        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
+        if (authority === 'owner') return 'can approve things and change settings';
+        return 'talks to it, and keeps their own conversations and memories';
+    }
+
+    function renderHousehold(members) {
+        if (!householdListEl) return;
+        householdListEl.replaceChildren();
+        const mayEdit = mayWriteSettings();
+
+        (members || []).forEach(member => {
+            const isOwner = member.id === 'owner';
+            const row = document.createElement('div');
+            row.className = 'household-member';
+            if (isOwner) row.classList.add('is-owner');
+
+            const text = document.createElement('div');
+            const name = document.createElement('div');
+            name.className = 'household-member-name';
+            name.textContent = member.name;
+            if (callerState && callerState.id === member.id) {
+                const you = document.createElement('span');
+                you.className = 'household-you';
+                you.textContent = 'you';
+                name.appendChild(you);
+            }
+            const meta = document.createElement('div');
+            meta.className = 'household-member-meta';
+            meta.textContent = authorityWords(member.authority, isOwner);
+            text.append(name, meta);
+            row.appendChild(text);
+
+            // The owner's row has no buttons at all. Renaming the owner is the Profile
+            // pane's "What should it call you?", which is the same name by another route,
+            // and removing the owner is refused by the database -- offering a button for
+            // either would be offering something that cannot happen.
+            if (!isOwner && mayEdit) {
+                const buttons = document.createElement('div');
+                buttons.className = 'household-member-actions';
+
+                const rename = document.createElement('button');
+                rename.type = 'button';
+                rename.className = 'cyber-btn text-[10px] py-1 px-2';
+                rename.textContent = 'Rename';
+                rename.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    const next = prompt(`What should ${member.name} be called?`, member.name);
+                    if (next === null) return;
+                    if (!next.trim()) { householdSays('A name cannot be empty.'); return; }
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/rename', 'member_rename_rust',
+                            { id: member.id, name: next });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'cyber-btn text-[10px] py-1 px-2 border-red-400 text-red-400 hover:bg-red-900/40';
+                remove.textContent = 'Remove';
+                remove.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(`Take ${member.name} out of the household? What they have written stays; their devices stop being theirs.`)) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/remove', 'member_remove_rust', { id: member.id });
+                        await refreshHousehold();
+                        // A removed member's devices now resolve to nobody, and both panes
+                        // draw that from the same payload, so both are re-read.
+                        refreshProfile();
+                        if (typeof refreshLan === 'function' && IS_TAURI) refreshLan();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+
+                buttons.append(rename, remove);
+                row.appendChild(buttons);
+            }
+            householdListEl.appendChild(row);
+        });
+
+        if (!(members || []).length) {
+            const empty = document.createElement('p');
+            empty.className = 'profile-empty';
+            empty.textContent = 'Nobody is listed yet, which cannot happen — the owner is always here. Something went wrong reading the household.';
+            householdListEl.appendChild(empty);
+        }
+
+        // Somebody who cannot write settings cannot add or remove a member either, and the
+        // honest thing is to say so where the buttons would have been rather than let them
+        // press one and collect a 403. The sentence is the backend's own.
+        const canAdd = mayEdit;
+        if (householdAddName) householdAddName.disabled = !canAdd;
+        if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
+        if (canAdd) return;
+        // Two reasons the controls are gone, and they are not the same thing to read. One
+        // is a refusal, in the backend's own words. The other is that the read saying who
+        // this screen is did not come back -- which fails closed, so the pane has to say
+        // that rather than leave an owner looking at a list with no buttons and no reason.
+        householdSays(callerState
+            ? (callerState.refusal || '')
+            : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
+    }
+
+    /* What this screen is, said by what it may do rather than by which of the three kinds
+       of caller it is. Those are not the same question: a member raised to `owner`
+       authority is still `kind: "member"`, and describing them by their kind told somebody
+       who can change the machine that their changes wait for the owner. Codex caught it;
+       the capability exists by request and nothing here offers it, but the sentence has to
+       be true of whoever is reading it. */
+    function renderWhoami() {
+        if (!householdWhoamiEl) return;
+        if (!callerState) { householdWhoamiEl.textContent = ''; return; }
+        const name = callerState.name || 'somebody';
+        const whose = callerState.kind === 'owner'
+            ? `This screen is yours, ${name}.`
+            : callerState.kind === 'member'
+                ? `This screen is ${name}'s.`
+                : `This screen is ${name}, which belongs to nobody in particular.`;
+        const may = callerState.may_write_settings
+            ? 'You approve what the machine does.'
+            : callerState.kind === 'shared'
+                ? 'It can talk and it approves nothing — that is deliberate.'
+                : 'It can talk, and anything that changes the machine waits for the owner.';
+        householdWhoamiEl.textContent = `${whose} ${may}`;
+    }
+
+    async function refreshHousehold() {
+        try {
+            householdSays('');
+            await whenCallerKnown();
+            renderHousehold(await loadHouseholdMembers());
+        } catch (e) {
+            householdSays(`Could not read the household: ${e.message || e}`);
+        }
+    }
+
+    btnHouseholdAdd?.addEventListener('click', async () => {
+        voiceEngine.playSFX('click');
+        const name = (householdAddName?.value || '').trim();
+        if (!name) { householdSays('Type a name first.'); return; }
+        try {
+            householdSays('');
+            await householdPost('/api/members', 'member_add_rust', { name });
+            if (householdAddName) householdAddName.value = '';
+            await refreshHousehold();
+            paintWhoHere();
+        } catch (e) {
+            householdSays(e.message || String(e));
+        }
+    });
+
+    householdAddName?.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); btnHouseholdAdd?.click(); }
+    });
+
+    /* ---- The bar on a shared screen -------------------------------------------------
+     * Tapping your name here is a label and never a credential. It is kept in this
+     * browser's own storage and never sent, so there is no request in which "who tapped
+     * the screen" could be mistaken for "who is allowed": the authority of a shared device
+     * is decided by the device record, which says nobody, and nothing on this bar can
+     * reach that decision. The alternative -- trusting whoever last tapped a name -- puts
+     * the weakest link in the house on the wall where the children can reach it.
+     */
+    const WHO_HERE_KEY = 'aether_who_here';
+    const whoHereEl = document.getElementById('who-here');
+    const whoHereNamesEl = document.getElementById('who-here-names');
+
+    function whoIsHere() {
+        try { return localStorage.getItem(WHO_HERE_KEY) || ''; } catch (e) { return ''; }
+    }
+
+    function setWhoIsHere(name) {
+        try {
+            if (name) localStorage.setItem(WHO_HERE_KEY, name);
+            else localStorage.removeItem(WHO_HERE_KEY);
+        } catch (e) { /* a browser with storage switched off still gets the bar */ }
+        paintWhoHere();
+    }
+
+    async function paintWhoHere() {
+        if (!whoHereEl || !whoHereNamesEl) return;
+        const shared = !!callerState && callerState.kind === 'shared';
+        whoHereEl.classList.toggle('hidden', !shared);
+        if (!shared) return;
+        const members = await loadHouseholdMembers();
+        const here = whoIsHere();
+        whoHereNamesEl.replaceChildren();
+        members.forEach(member => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'who-here-name';
+            button.textContent = member.name;
+            if (member.name === here) button.classList.add('is-here');
+            button.addEventListener('click', () => {
+                voiceEngine.playSFX('click');
+                // Pressing the name already lit clears it, so a screen can be handed back
+                // to nobody without a second control for it.
+                setWhoIsHere(member.name === here ? '' : member.name);
+            });
+            whoHereNamesEl.appendChild(button);
+        });
+    }
+
+    /* Read once at startup, because what the interface offers depends on it and an
+       interface that offers the wrong thing for a second has already misled somebody. The
+       answer is stamped on <html> so CSS can act on it with no second source of truth. */
+    function refreshCaller() {
+        callerKnown = (async () => {
+            try {
+                callerState = await fetchWhoami();
+            } catch (e) {
+                callerState = null;
+                console.debug('could not read who is asking:', e);
+            }
+            document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
+            renderWhoami();
+            paintWhoHere();
+        })();
+        return callerKnown;
+    }
+
+    document.addEventListener('aether-settings-section', event => {
+        if (event.detail !== 'household') return;
+        renderWhoami();
+        refreshHousehold();
     });
 
     /* ====================== NETWORK & REMOTE =============================
@@ -6810,6 +7355,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function refreshLan() {
+        await whenCallerKnown();
+        await loadHouseholdMembers();
         if (!IS_TAURI || !lanStateEl) return;
         // The phrase is shown by the press that made it and by nothing else. Leaving it on
         // screen until Settings closes would put a working credential in front of whoever
@@ -10725,20 +11272,23 @@ document.addEventListener('DOMContentLoaded', () => {
     function brainTriggerLabel() {
         const name = document.getElementById('studio-model-name');
         if (!name) return;
+        name.textContent = brainTriggerWords();
+        // The strip reads this trigger, so it is repainted from here rather than from
+        // every place that could change which model is answering.
+        paintModeStrip();
+    }
+
+    function brainTriggerWords() {
         const data = brainState.data;
-        if (!data) {
-            name.textContent = 'Model — could not ask';
-            return;
-        }
+        if (!data) return 'Model — could not ask';
         if (brainAutoOn()) {
             // What is answering is a decision, not a model, and saying the model it last
             // fell back to would be the trigger quietly disagreeing with the row that is
             // lit inside the popover.
-            name.textContent = 'Auto';
-            return;
+            return 'Auto';
         }
         const current = data.current || {};
-        name.textContent = current.model || current.provider || 'Select model';
+        return current.model || current.provider || 'Select model';
     }
 
     function renderBrainPopover() {
@@ -10989,6 +11539,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!response.ok) throw new Error((await response.text()) || 'Could not save that.');
         }
         if (studio.settings) studio.settings[key] = value;
+        /* Several of these are on the mode strip -- the tool switch, the web switch, the
+           two coding grants, the project folder. A strip that still says "22 tools" after
+           the tools were turned off is worse than no strip. */
+        refreshModeFacts();
     }
 
     /* ---- the chips under the box ---------------------------------------------- */
@@ -11166,8 +11720,13 @@ document.addEventListener('DOMContentLoaded', () => {
     /* ---- the sidebar ---------------------------------------------------------- */
 
     function paintStudioNav(which) {
+        const live = window.A1Modes ? window.A1Modes.active() : null;
         document.querySelectorAll('[data-studio-nav]').forEach((btn) => {
-            btn.setAttribute('aria-current', btn.getAttribute('data-studio-nav') === which ? 'true' : 'false');
+            const id = btn.getAttribute('data-studio-nav');
+            btn.setAttribute('aria-current', id === which ? 'true' : 'false');
+            // Same rule as the tab strip: the mode you are in stays lit while you glance
+            // at a shelf, because you have not left it.
+            btn.classList.toggle('mode-live', id !== which && id === live);
         });
     }
 
@@ -13671,7 +14230,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
             avatarIntroducedAt = Date.now();
             const mic = await microphonePresent();
-            const addressed = operatorDisplayName ? `, ${operatorDisplayName}` : '';
+            /* On a shared screen the operator's name is the wrong name: the person in
+               front of it is whoever tapped their name on the bar above the conversation,
+               and nobody if none has. That tap is a label and nothing more -- it reaches
+               this line and the greeting and goes no further, least of all into a
+               request. See the bar's own note. */
+            const here = whoIsHere();
+            const addressing = (callerState && callerState.kind === 'shared')
+                ? here
+                : operatorDisplayName;
+            const addressed = addressing ? `, ${addressing}` : '';
             const spoken = mic
                 ? `${introduction} How can I help${addressed}?`
                 : introduction;
@@ -14652,7 +15220,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                if (!resp.ok) throw new Error(`settings save failed: ${resp.status}`);
+                /* The body, not the status. `/api/settings` is owner-only, and the
+                   refusal it answers with is a sentence written for whoever hit it --
+                   "Changing settings is the owner's to do; Millie can ask, and the owner
+                   approves it". Reporting that as "settings save failed: 403" told a
+                   member their machine was broken. */
+                if (!resp.ok) throw new Error(await resp.text() || `settings save failed: ${resp.status}`);
             }
             // After the settings, never before: the folder list attaches to the speciality
             // that was just saved, so sending it first would file it under the old one.
@@ -14673,6 +15246,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // operator sees that there is still no folder: naming one here has to make
             // that line go away without reopening the panel.
             refreshCodeWorkspaceNote();
+            // And the strip over the conversation. This panel writes its fields straight
+            // through rather than through writeStoredSetting, so the repaint hung off
+            // that one never fires here -- and the tool switch, the two coding grants,
+            // the project folder and local-only mode are all on that line.
+            refreshModeFacts();
             // And the two brain pickers. A provider chosen here, a key pasted here or an
             // endpoint corrected here all change what they should be offering, and the
             // one in the chat row is in view the moment this panel closes.
@@ -14841,6 +15419,23 @@ document.addEventListener('DOMContentLoaded', () => {
     let noteTrail = [];
     let notesCache = [];
 
+    const noteEditor = document.getElementById('note-editor');
+    const noteSaveStatus = document.getElementById('note-save-status');
+    const noteLinked = document.getElementById('note-linked');
+    const btnNoteEdit = document.getElementById('btn-note-edit');
+    const btnNoteSave = document.getElementById('btn-note-save');
+    const btnNoteCancel = document.getElementById('btn-note-cancel');
+    const btnNoteUndo = document.getElementById('btn-note-undo');
+
+    /* The note on screen and the text it had when it was opened. The second is what
+       Cancel goes back to, and what tells Save there is nothing to do. */
+    let openNoteName = '';
+    let openNoteText = '';
+    let editingNote = false;
+    /* The note whose last save can still be taken back, or '' for none. One note at a
+       time, because the stash on the other side is one note at a time. */
+    let undoableNote = '';
+
     async function fetchNotes() {
         if (IS_TAURI) return tauriInvoke('vault_notes_rust');
         const res = await apiFetch('/api/vault/notes');
@@ -14852,6 +15447,28 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('vault_note_rust', { name });
         const res = await apiFetch(`/api/vault/note?name=${encodeURIComponent(name)}`);
         if (!res.ok) throw new Error(res.status === 404 ? 'no such note' : `status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveNote(name, content) {
+        if (IS_TAURI) return tauriInvoke('vault_save_note_rust', { name, content });
+        const res = await apiFetch('/api/vault/note', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, content }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function undoNoteSave(name) {
+        if (IS_TAURI) return tauriInvoke('vault_restore_note_rust', { name });
+        const res = await apiFetch('/api/vault/note/undo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
     }
 
@@ -15034,10 +15651,58 @@ document.addEventListener('DOMContentLoaded', () => {
         notesBacklinks.classList.add('hidden');
     }
 
+    /* Which of the two faces the note is showing, and which buttons go with it. Kept in
+       one place because every way out of the editor -- Save, Cancel, following a link,
+       leaving the tab -- has to put all five back the same way, and five toggles spread
+       across five handlers is how one of them ends up stuck on. */
+    function setNoteEditing(on) {
+        editingNote = on;
+        notesBody.classList.toggle('hidden', on);
+        noteEditor.classList.toggle('hidden', !on);
+        btnNoteEdit.classList.toggle('hidden', on || !openNoteName);
+        btnNoteSave.classList.toggle('hidden', !on);
+        btnNoteCancel.classList.toggle('hidden', !on);
+        /* Undo belongs to a note, not to the pane: it shows only on the note whose save
+           it would take back, and never while that note is being edited again. */
+        btnNoteUndo.classList.toggle('hidden', on || !openNoteName || undoableNote !== openNoteName);
+        if (on) noteEditor.focus();
+    }
+
+    function showNoteStatus(message, tone) {
+        noteSaveStatus.textContent = message || '';
+        noteSaveStatus.className = message
+            ? `text-[10px] font-mono ${tone === 'bad' ? 'text-red-300' : 'text-emerald-300'}`
+            : 'hidden text-[10px] font-mono';
+    }
+
     async function openNote(name) {
         notesTitle.textContent = name;
         try {
             const view = await fetchNote(name);
+            openNoteName = name;
+            openNoteText = view.text;
+            /* The vault knows whether a save on this note can still be taken back, and it
+               knows across a restart; what this page happens to have done does not. */
+            undoableNote = view.undoable ? name : '';
+            /* A note too big to show in full is a note we must not let anyone save from
+               here: the textarea would hold the part we were given and Save would write
+               it over the whole file. */
+            /* A symlink the operator placed is followed like any other note, and saying
+               where it goes is the only warning they get that Save writes outside the
+               folder they are looking at. */
+            if (view.linked) {
+                noteLinked.textContent = `This note is a link to ${view.linked} — editing it writes there.`;
+                noteLinked.classList.remove('hidden');
+            } else {
+                noteLinked.textContent = '';
+                noteLinked.classList.add('hidden');
+            }
+            btnNoteEdit.disabled = !!view.truncated;
+            btnNoteEdit.title = view.truncated
+                ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
+                : '';
+            setNoteEditing(false);
+            showNoteStatus('');
             renderMarkdown(notesBody, view.text, (target) => {
                 /* A link the note names but nobody has written yet resolves to nothing.
                    Say so rather than opening an empty page or failing silently. */
@@ -15096,6 +15761,66 @@ document.addEventListener('DOMContentLoaded', () => {
         btnNotesBack.classList.toggle('hidden', noteTrail.length === 0);
     });
 
+    btnNoteEdit.addEventListener('click', () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        noteEditor.value = openNoteText;
+        showNoteStatus('');
+        setNoteEditing(true);
+    });
+
+    btnNoteCancel.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        setNoteEditing(false);
+        showNoteStatus('');
+    });
+
+    btnNoteSave.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        const content = noteEditor.value;
+        /* Nothing typed is not a save. Writing the same bytes back would spend the undo
+           stash on a no-op, which is how an Undo button ends up unable to undo the edit
+           anyone actually wanted back. */
+        if (content === openNoteText) {
+            setNoteEditing(false);
+            showNoteStatus('Nothing changed.');
+            return;
+        }
+        btnNoteSave.disabled = true;
+        try {
+            await saveNote(openNoteName, content);
+            /* Re-read rather than re-render what was typed: the links and backlinks the
+               reader draws come from the note as the vault now parses it, and showing
+               the text we sent would show them as they were a moment ago. */
+            await openNote(openNoteName);
+            showNoteStatus(
+                undoableNote ? 'Saved. Undo puts back what was there.' : 'Saved.',
+            );
+            /* The list carries each note's size and age, and both just changed. */
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not save: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteSave.disabled = false;
+        }
+    });
+
+    btnNoteUndo.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        btnNoteUndo.disabled = true;
+        try {
+            await undoNoteSave(openNoteName);
+            await openNote(openNoteName);
+            showNoteStatus('Put back.');
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not undo: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteUndo.disabled = false;
+        }
+    });
+
     /* Typing runs the same search the companion uses on the vault, so what you find here
        is what it would have found. Debounced: every keystroke scanning the folder would
        make a big vault feel broken. */
@@ -15117,6 +15842,12 @@ document.addEventListener('DOMContentLoaded', () => {
         showReaderView();
         notesSearch.value = '';
         noteTrail = [];
+        /* No note is open yet, so neither is the editor and neither are its buttons. */
+        openNoteName = '';
+        openNoteText = '';
+        setNoteEditing(false);
+        showNoteStatus('');
+        noteLinked.classList.add('hidden');
         btnNotesBack.classList.add('hidden');
         try {
             renderNoteList(await fetchNotes());
@@ -15141,8 +15872,9 @@ document.addEventListener('DOMContentLoaded', () => {
     /* vault", and answering the first by scrolling a list looking for a    */
     /* marker is how you end up not asking it.                              */
     /*                                                                      */
-    /* Read-only, like the reader: a note is changed through the tools,     */
-    /* behind the consent path, with a way back.                            */
+    /* Clicking one opens it in that reader, where it can now also be      */
+    /* edited -- these four are the notes where a stray line changes every  */
+    /* answer, so they are the ones worth being able to correct yourself.   */
     /* -------------------------------------------------------------------- */
 
     const memoriesList = document.getElementById('memories-list');
@@ -16827,6 +17559,14 @@ document.addEventListener('DOMContentLoaded', () => {
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    // The window opens in Chat, so the strip has to say what Chat brings before anybody
+    // presses anything. Not awaited: a line over the conversation is not worth holding
+    // the rest of the start-up for.
+    refreshModeFacts();
+    /* Who this screen is, read before anything acts on it. Not awaited for the same
+       reason: a page that waits for it shows nothing, and every reader of `callerState`
+       treats "not known yet" as "assume nothing". */
+    refreshCaller();
     initFlowMode();
     initSpriteListenBridge();
     runVoiceStartupSelfTest();

@@ -25,6 +25,7 @@
          read any later and the panel grid paints before the studio replaces it. -->
     <script src="js/shell.js?v=4"></script>
     <script src="js/modules.js?v=1"></script>
+    <script src="js/modes.js?v=1"></script>
     <!-- The answer renderer, shared with the Answer window (frontend/answer.html) so the
          two cannot drift. In the head with the rest of the pure-computation scripts. -->
     <script src="js/markdown.js?v=1"></script>
@@ -292,15 +293,21 @@
         </button>
 
         <nav class="studio-nav-list" aria-label="Views">
-            <button type="button" class="studio-nav" data-studio-nav="conversation"><span class="studio-nav-icon" aria-hidden="true">&#128172;</span><span class="studio-nav-label">Conversation</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="code"><span class="studio-nav-icon" aria-hidden="true">&#60;&#47;&#62;</span><span class="studio-nav-label">Aether Code</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="terminal" id="studio-nav-terminal"><span class="studio-nav-icon" aria-hidden="true">&#9646;</span><span class="studio-nav-label">Terminal</span></button>
-            <div class="studio-nav-rule" aria-hidden="true"></div>
-            <button type="button" class="studio-nav" data-studio-nav="memories"><span class="studio-nav-icon" aria-hidden="true">&#9673;</span><span class="studio-nav-label">Memories</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="history"><span class="studio-nav-icon" aria-hidden="true">&#8634;</span><span class="studio-nav-label">History</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="notes"><span class="studio-nav-icon" aria-hidden="true">&#9998;</span><span class="studio-nav-label">Notes</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="activity"><span class="studio-nav-icon" aria-hidden="true">&#9889;</span><span class="studio-nav-label">Activity</span></button>
-            <button type="button" class="studio-nav" data-studio-nav="performance"><span class="studio-nav-icon" aria-hidden="true">&#128202;</span><span class="studio-nav-label">Performance</span></button>
+            <!-- The seam the rule used to draw on its own, now with the names on it. Above
+                 it are the modes: a tool belt each, one of them in force at a time, and
+                 the strip over the conversation says what the one in force brings. Below
+                 are the shelves -- what the work left behind, which you can glance at
+                 without leaving the mode you are in. -->
+            <p class="studio-nav-head">Modes</p>
+            <button type="button" class="studio-nav" data-studio-nav="conversation" data-studio-kind="mode"><span class="studio-nav-icon" aria-hidden="true">&#128172;</span><span class="studio-nav-label">Conversation</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="code" data-studio-kind="mode"><span class="studio-nav-icon" aria-hidden="true">&#60;&#47;&#62;</span><span class="studio-nav-label">Aether Code</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="terminal" data-studio-kind="mode" id="studio-nav-terminal"><span class="studio-nav-icon" aria-hidden="true">&#9646;</span><span class="studio-nav-label">Terminal</span></button>
+            <p class="studio-nav-head">Shelves</p>
+            <button type="button" class="studio-nav" data-studio-nav="memories" data-studio-kind="shelf"><span class="studio-nav-icon" aria-hidden="true">&#9673;</span><span class="studio-nav-label">Memories</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="history" data-studio-kind="shelf"><span class="studio-nav-icon" aria-hidden="true">&#8634;</span><span class="studio-nav-label">History</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="notes" data-studio-kind="shelf"><span class="studio-nav-icon" aria-hidden="true">&#9998;</span><span class="studio-nav-label">Notes</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="activity" data-studio-kind="shelf"><span class="studio-nav-icon" aria-hidden="true">&#9889;</span><span class="studio-nav-label">Activity</span></button>
+            <button type="button" class="studio-nav" data-studio-nav="performance" data-studio-kind="shelf"><span class="studio-nav-icon" aria-hidden="true">&#128202;</span><span class="studio-nav-label">Performance</span></button>
             <div class="studio-nav-rule" aria-hidden="true"></div>
             <!-- Not views: these open what already exists elsewhere, so the sidebar is a
                  way to everything rather than a way to eight things and a dead end. -->
@@ -497,10 +504,10 @@
                  is downloaded, with the house rules already in front of it. See
                  src-tauri/src/code_chat.rs for why they are kept apart rather than merged. -->
             <div class="chat-tabs flex items-center border-b border-cyan-500/20 bg-slate-950/40 text-[10px] font-mono">
-                <button type="button" id="tab-chat-conversation" data-chat-tab="conversation"
+                <button type="button" id="tab-chat-conversation" data-chat-tab="conversation" data-chat-kind="mode"
                         class="chat-tab px-3 py-1.5 text-cyan-300 border-b-2 border-cyan-400"
                         aria-selected="true">CONVERSATION</button>
-                <button type="button" id="tab-chat-code" data-chat-tab="code"
+                <button type="button" id="tab-chat-code" data-chat-tab="code" data-chat-kind="mode"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">AETHER CODE</button>
                 <!-- The third is not a conversation at all, and is here for where the
@@ -508,7 +515,7 @@
                      into this shell, and before this it was typed into a panel on the other
                      side of the window. Native app only -- app.js removes this tab and its
                      view in a browser, where there is no route behind a shell. -->
-                <button type="button" id="tab-chat-terminal" data-chat-tab="terminal"
+                <button type="button" id="tab-chat-terminal" data-chat-tab="terminal" data-chat-kind="mode"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">TERMINAL</button>
 
@@ -519,16 +526,16 @@
                      the whole HUD, which is a heavy way to glance at a list, and they are
                      all the same window as the chat they belong to. -->
                 <span class="chat-tab-rule" aria-hidden="true"></span>
-                <button type="button" id="tab-chat-memories" data-chat-tab="memories"
+                <button type="button" id="tab-chat-memories" data-chat-tab="memories" data-chat-kind="shelf"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">MEMORIES</button>
-                <button type="button" id="tab-chat-history" data-chat-tab="history"
+                <button type="button" id="tab-chat-history" data-chat-tab="history" data-chat-kind="shelf"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">HISTORY</button>
-                <button type="button" id="tab-chat-notes" data-chat-tab="notes"
+                <button type="button" id="tab-chat-notes" data-chat-tab="notes" data-chat-kind="shelf"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">NOTES</button>
-                <button type="button" id="tab-chat-activity" data-chat-tab="activity"
+                <button type="button" id="tab-chat-activity" data-chat-tab="activity" data-chat-kind="shelf"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">ACTIVITY</button>
                 <!-- Last, and about the machinery rather than the conversation: how fast
@@ -536,9 +543,48 @@
                      the whole left column of the HUD, which is a lot of window for a reading
                      glanced at now and then, and it is the same subject as the tab it sits
                      beside -- the model doing the answering. -->
-                <button type="button" id="tab-chat-performance" data-chat-tab="performance"
+                <button type="button" id="tab-chat-performance" data-chat-tab="performance" data-chat-kind="shelf"
                         class="chat-tab px-3 py-1.5 text-slate-400 border-b-2 border-transparent"
                         aria-selected="false">MODEL PERFORMANCE</button>
+            </div>
+
+            <!-- What the mode in force brings with it, said before the first word rather
+                 than discovered on the first refusal.
+
+                 Three of the tabs above are modes -- you type into them and something
+                 answers -- and five are shelves of what the work left behind. The panel
+                 used to name the companion's model at the top and the coding model two
+                 lines below it, both correct, neither explained. This line is the one
+                 place that says which of them is about to answer, what it may use, and
+                 how far it may go. Every value on it is read from the settings, the
+                 coding advice and the effective-permissions report that already decide
+                 those things: see js/modes.js, which has no say in any of them.
+
+                 Drawn in both shells. The studio hides the tab strip above it, because
+                 the sidebar says the same thing; it does not hide this, because nothing
+                 else in the studio says it at all. -->
+            <div id="mode-strip" class="mode-strip" aria-live="polite">
+                <span id="mode-strip-mode" class="mode-strip-name">Chat</span>
+                <span class="mode-strip-field">model <b id="mode-strip-model">&mdash;</b></span>
+                <span class="mode-strip-field">tools <b id="mode-strip-tools">&mdash;</b></span>
+                <span class="mode-strip-field">acting <b id="mode-strip-acting">&mdash;</b></span>
+                <span id="mode-strip-where" class="mode-strip-where hidden"></span>
+            </div>
+
+            <!-- The bar on a screen that belongs to nobody.
+                 A phone is one person's and carries their authority; a screen on a kitchen
+                 wall is nobody's in particular, so it is marked shared when it pairs and it
+                 approves nothing whoever is standing in front of it. This is how the person
+                 who IS standing in front of it says so -- and it is a label, not a login:
+                 it changes what the companion calls you and nothing else. The one thing it
+                 must never become is a way to tap your way to an approval, which is why it
+                 is written here, in the page, and never sent. See src-tauri/src/members.rs.
+                 Hidden unless /api/whoami says this device is a shared one. -->
+            <div id="who-here" class="who-here hidden">
+                <span class="who-here-lede">Who is here?</span>
+                <div id="who-here-names" class="who-here-names"></div>
+                <span class="who-here-note">Names the person it is talking to. Approving
+                    anything is still done from a device that belongs to one person.</span>
             </div>
 
             <div id="chat-view-conversation" class="flex-1 min-h-0 flex flex-col" data-chat-view="conversation">
@@ -797,20 +843,26 @@
                 </div>
             </div>
 
-            <!-- THE NOTES READER -- the vault, read inside Aether1.
-                 Read-only on purpose, and that is a boundary rather than a missing feature:
-                 notes are changed through the tools, behind the consent path, with a way
-                 back. A reader that could also write would be a second door into the same
-                 folder that nothing had approved. The folder is still just markdown on disk,
-                 so Obsidian or any editor opens the same notes; this is for when you do not
-                 want to leave.
+            <!-- THE NOTES READER -- the vault, read and edited inside Aether1.
+                 This was read-only, and the reasoning was that notes are changed through
+                 the tools, behind the consent path, with a way back, so a second door that
+                 skipped all three would be a hole. The first half of that still holds and
+                 the conclusion did not: consent is what stops the *companion* recording
+                 something without the operator, and an operator typing into their own vault
+                 and pressing Save is that approval rather than a way around it. The guards
+                 that were really doing the work are kept -- the name is resolved against the
+                 vault, the size is capped, and the previous text is stashed so Save has the
+                 same one step back a tool call has. The folder is still just markdown on
+                 disk, so Obsidian or any editor opens the same notes; this is for when you
+                 do not want to leave, and for `goals.md`, which is read before every answer
+                 and which nobody could fill in from in here.
 
                  The list is above the note rather than beside it. This is a column of the
                  HUD, not a modal across the whole window, and two columns inside a column
                  leaves neither wide enough to read. -->
             <div id="chat-view-notes" class="flex-1 min-h-0 flex-col hidden" data-chat-view="notes">
                 <div class="px-4 py-1.5 bg-slate-950/40 border-b border-cyan-500/10 flex items-center justify-between gap-2 text-[10px] font-mono">
-                    <span class="text-slate-400 truncate">Your vault, read-only</span>
+                    <span class="text-slate-400 truncate">Your vault, yours to edit</span>
                     <div class="flex items-center gap-3 shrink-0">
                         <button type="button" id="btn-notes-graph" class="text-cyan-300 hover:text-cyan-100">&#128376; Graph</button>
                         <button type="button" id="btn-notes-open-folder" class="text-cyan-300 hover:text-cyan-100">&#128194; Folder</button>
@@ -827,10 +879,33 @@
                     <div class="flex items-center gap-2 min-h-[1.5rem]">
                         <button id="btn-notes-back" class="hidden text-[11px] font-mono text-cyan-300 hover:text-cyan-100 cursor-pointer">&larr; Back</button>
                         <span id="notes-title" class="font-mono text-xs text-cyan-300 truncate"></span>
+                        <!-- The write controls. Only ever one of these pairs is showing:
+                             Edit while reading, Save and Cancel while editing. Undo appears
+                             after a save and goes away once it is spent, because a button
+                             that is always there and does nothing most of the time teaches
+                             people not to trust it. -->
+                        <div class="ml-auto flex items-center gap-3 shrink-0 text-[11px] font-mono">
+                            <button type="button" id="btn-note-edit" class="hidden text-cyan-300 hover:text-cyan-100 cursor-pointer">&#9998; Edit</button>
+                            <button type="button" id="btn-note-undo" class="hidden text-amber-300 hover:text-amber-100 cursor-pointer">&#8630; Undo</button>
+                            <button type="button" id="btn-note-save" class="hidden text-emerald-300 hover:text-emerald-100 cursor-pointer">&#10003; Save</button>
+                            <button type="button" id="btn-note-cancel" class="hidden text-slate-400 hover:text-slate-200 cursor-pointer">Cancel</button>
+                        </div>
                     </div>
+                    <div id="note-save-status" class="hidden text-[10px] font-mono text-amber-300"></div>
+                    <!-- Where a note really lives, when it is a symlink the operator put in
+                         their vault. Shown because editing one writes through to wherever it
+                         points, and this line is the only visible sign the folder has a link
+                         in it at all -- everything else about such a note looks ordinary. -->
+                    <div id="note-linked" class="hidden text-[10px] font-mono text-slate-400"></div>
                     <div id="notes-body" class="flex-1 min-h-0 overflow-y-auto bg-slate-900/60 border border-cyan-500/20 rounded p-4 text-sm text-slate-200 leading-relaxed note-render">
                         <p class="text-xs font-mono text-slate-500">Pick a note above.</p>
                     </div>
+                    <!-- The same note as plain markdown. A textarea and not a rich editor
+                         on purpose: what is on disk is markdown, and anything that rendered
+                         while you typed would be deciding on your behalf what your own note
+                         means. -->
+                    <textarea id="note-editor" spellcheck="true"
+                              class="hidden flex-1 min-h-0 w-full resize-none bg-slate-950/70 border border-emerald-500/40 rounded p-4 font-mono text-[12px] text-slate-100 leading-relaxed"></textarea>
                     <div id="notes-backlinks" class="hidden text-[11px] font-mono text-slate-400 border-t border-cyan-500/20 pt-2 space-y-1"></div>
                 </div>
                 <!-- The same notes, drawn. Every dot is a note and every line a [[link]];
@@ -1259,6 +1334,10 @@
                         <span class="settings-nav-icon">👤</span>
                         <span class="settings-nav-text">Profile</span>
                     </button>
+                    <button type="button" id="settings-nav-household" class="settings-nav-item" data-settings-section="household" data-keywords="household members member people family who person add remove rename authority approve owner shared screen kitchen child children device whose" data-hint="who lives here, and what each of them may do" title="who lives here, and what each of them may do">
+                        <span class="settings-nav-icon">&#127968;</span>
+                        <span class="settings-nav-text">Household</span>
+                    </button>
                     <button type="button" id="settings-nav-appearance" class="settings-nav-item" data-settings-section="appearance" data-keywords="avatar avatars theme colour colors persona speciality hologram identity name agent genesis forge" data-hint="avatar, colours, identity and which persona answers" title="avatar, colours, identity and which persona answers">
                         <span class="settings-nav-icon">🎨</span>
                         <span class="settings-nav-text">Appearance &amp; Avatars</span>
@@ -1470,6 +1549,59 @@
                         pair again.
                     </p>
                     <div id="profile-devices" class="profile-devices"></div>
+                </div>
+            </section>
+
+            <!-- SECTION: HOUSEHOLD -- who lives here.
+                 The list is the household's, not a permission screen: a name, and one line
+                 saying what that person may do. The authority is shown and not offered as a
+                 control, because there are exactly two values and the upper one is the
+                 machine; see src-tauri/src/members.rs. -->
+            <section class="settings-pane" data-settings-section="household">
+                <div class="settings-pane-head">
+                    <h3 class="settings-pane-title">&#127968; Household</h3>
+                    <p class="settings-pane-hint">who lives here, and what each of them may do</p>
+                </div>
+
+                <p id="household-whoami" class="household-whoami"></p>
+
+                <div class="profile-card">
+                    <div class="profile-card-head">
+                        <h4 class="profile-card-title">Who lives here</h4>
+                        <p class="profile-card-hint">
+                            One AETHER1 on this machine, which each of you talks to as
+                            yourself. Conversations and memories are each person&rsquo;s own.
+                            The sandbox, what may leave this machine and the four autonomy
+                            levels are the machine&rsquo;s and are not per person &mdash; a
+                            boundary you can have four of is not a boundary.
+                        </p>
+                    </div>
+                    <div id="household-members" class="household-members"></div>
+                    <p id="household-error" class="household-error hidden"></p>
+                    <div class="household-add">
+                        <input id="household-add-name" type="text" maxlength="40" placeholder="Their name" autocomplete="off" class="w-full bg-slate-900 border border-cyan-500/40 rounded p-2 text-sm text-cyan-100 font-mono">
+                        <button type="button" id="btn-household-add" class="cyber-btn text-[10px] py-1 px-3">Add</button>
+                    </div>
+                    <p class="profile-card-hint">
+                        Somebody added here can talk to it and keeps their own conversations
+                        and memories. They approve nothing: a proposal raised in their
+                        conversation waits for you. Removing somebody leaves what they wrote
+                        alone &mdash; it is their access that goes, not their words &mdash;
+                        and their devices drop to approving nothing with them.
+                    </p>
+                </div>
+
+                <div class="profile-card">
+                    <div class="profile-card-head">
+                        <h4 class="profile-card-title">Devices and who they belong to</h4>
+                        <p class="profile-card-hint">
+                            Whose a device is lives in <strong>Network &amp; Remote</strong>,
+                            beside the device list itself. A phone is one person&rsquo;s and
+                            carries their authority; a screen on a wall is nobody&rsquo;s in
+                            particular, so it is marked shared and approves nothing whoever is
+                            standing in front of it.
+                        </p>
+                    </div>
                 </div>
             </section>
 

@@ -83,6 +83,15 @@ fn native_tools_for(config: &Config) -> bool {
     if config.provider != Provider::Ollama {
         return true;
     }
+    /* A refusal outranks the capability list. `/api/show` is the better source when the
+    two agree, but it describes the model and the refusal describes the server, and it is
+    the server that has to carry the field: an `/api/chat`-shaped server whose `/api/show`
+    overstates its model used to be re-sent a tool list every round of the turn, refused
+    every time, and retried without it every time -- the heaviest part of the body, paid
+    for twice, to learn something already known. */
+    if providers::refused_tools(&config.endpoint, &config.model_name) {
+        return false;
+    }
     providers::ollama_facts(&config.endpoint, &config.model_name)
         .tools
         .unwrap_or(true)
@@ -559,6 +568,68 @@ fn without_trailing_user_turn(mut history: Vec<Message>) -> Vec<Message> {
     history
 }
 
+/// The most stored messages a turn will ever read back, whatever the window can hold.
+///
+/// A ceiling rather than the budget itself: the budget decides how many of these are sent,
+/// and this only keeps the query, and the estimating loop over it, from growing with a
+/// conversation that has thousands of rows in it. Twenty exchanges is far past what any
+/// window this app serves can carry alongside a system prompt and twenty-two tool
+/// definitions, so the ceiling never binds before the budget does.
+const HISTORY_ROWS_CEILING: u32 = 40;
+
+/// The rows a turn falls back to when nothing is known about the window.
+///
+/// This was the only rule until the budget existed, and it still applies on the first turn
+/// of a session against a local server (the capability probe runs *after* a turn) and
+/// against any provider that does not tell this app how big its window is.
+const HISTORY_ROWS_BLIND: u32 = 8;
+
+/// Conversation is never cut to nothing, however tight the window.
+///
+/// A model given the question alone answers as though the conversation had not happened,
+/// which reads as amnesia rather than as a full window. One exchange is the floor: if it
+/// does not fit, the window is too small for this persona and that is the fault to fix.
+const HISTORY_ROWS_FLOOR: usize = 2;
+
+/// The share of the window held back for the reply, so a full history cannot leave the
+/// model with no room to answer in. A quarter is what the field settled on.
+const REPLY_RESERVE: u64 = 4;
+
+/// What is left of the window for conversation, once this turn's fixed parts are paid for.
+///
+/// `schemas` is the serialised tool definitions, and it must be empty on the text protocol:
+/// there the catalogue is written into the system prompt itself, so `system_prompt` has
+/// already paid for it and charging it again would reserve about 3,500 tokens of a
+/// 16,384-token window for bytes that are not separately sent -- halving the conversation
+/// on exactly the path a model that refuses a tool list lands on.
+fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
+    let fixed = estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas);
+    window
+        .saturating_sub(window / REPLY_RESERVE)
+        .saturating_sub(fixed)
+}
+
+/// How many of these messages fit in `budget` tokens, counting back from the newest.
+///
+/// Returns them in the order they were said, with the number left off the front. Counting
+/// backwards is the point: the newest turns are the ones the question is about, and a
+/// forward walk would spend the budget on what the conversation has moved past.
+fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, usize) {
+    let total = history.len();
+    let mut spent = 0u64;
+    let mut kept = 0usize;
+    for message in history.iter().rev() {
+        let cost = estimate_tokens(&message.text);
+        if kept >= HISTORY_ROWS_FLOOR && spent + cost > budget {
+            break;
+        }
+        spent += cost;
+        kept += 1;
+    }
+    let kept = kept.min(total);
+    (history[total - kept..].to_vec(), total - kept)
+}
+
 impl Config {
     /// Whether answering this turn would send the prompt off the local host or the local
     /// network. The provider alone does not settle it: Ollama and LM Studio are addressed
@@ -707,6 +778,10 @@ pub struct LlmEngine {
     /// Conversations that have already been told Auto is sending them off this machine, so
     /// the fuller notice is the first online turn's and not every one's.
     told_going_online: Mutex<std::collections::HashSet<String>>,
+    /// Conversations that have already been told the window is cutting their oldest turns,
+    /// for the same reason: it is true of every turn from then on, and saying it every
+    /// turn would train the operator to stop reading the line.
+    told_history_cut: Mutex<std::collections::HashSet<String>>,
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -724,6 +799,7 @@ impl LlmEngine {
             reported_missing: Mutex::new(std::collections::HashSet::new()),
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
+            told_history_cut: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -882,6 +958,22 @@ impl LlmEngine {
         if let Some(found) = providers::ollama_capability(&config.endpoint, &config.model_name) {
             *self.capability.lock().unwrap() = Some((key, found));
         }
+    }
+
+    /// How many tokens this turn's model will actually be given, where that is known.
+    ///
+    /// The same figure the Performance panel shows as the first half of "16k of 256k": the
+    /// window this app asks the server for, not the one the model was built with. `None`
+    /// for a provider that does not say (every cloud one), and on the first turn against a
+    /// local server, because `refresh_capability` runs after a turn rather than before it.
+    fn window_tokens(&self, config: &Config) -> Option<u64> {
+        let key = format!("{}|{}", config.endpoint, config.model_name);
+        self.capability
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(known, _)| *known == key)
+            .and_then(|(_, found)| found.window_tokens)
     }
 
     fn load_config(&self) -> Config {
@@ -1745,7 +1837,7 @@ impl LlmEngine {
         differ in three places and nowhere else: what goes into the request, where the
         calls are read from, and how the round is carried into the next one -- a native
         round becomes an Exchange, a text round becomes two more history messages. */
-        let native = native_tools_for(config);
+        let mut native = native_tools_for(config);
         let mut malformed_retries = 0usize;
         let schemas = registry.schemas();
         let none: Vec<crate::tools::ToolSchema> = Vec::new();
@@ -1754,6 +1846,17 @@ impl LlmEngine {
         let mut repeats = 0usize;
 
         for _round in 0..MAX_TOOL_ROUNDS {
+            /* Asked again every round, not once a turn. `probe_tool_field` settles this
+            before the prompt is written, so by here the answer is normally already known;
+            this is for the server that changes its mind mid-turn, or whose probe went
+            unanswered. A value read once at the top meant every later round of the same
+            turn re-sent a list already refused, paid a request to be told so again, and
+            only then retried without it -- twelve requests where six would do on a turn of
+            six rounds, and the wasted one is the big one, because the tool definitions are
+            the heaviest thing in the body. Re-reading it here costs a lock, and it only
+            ever turns native off: a turn that started on the text protocol keeps the prompt
+            that goes with it. */
+            native = native && native_tools_for(config);
             // Where this round's text starts, so a round that turns out to have forged a
             // tool result can be taken back off the end rather than left on screen. The
             // frontend re-renders from the returned text, so dropping it here drops it
@@ -2213,8 +2316,15 @@ impl LlmEngine {
         question twice in a row, and a model shown a question twice answers as though two
         were asked: "A double question!", then a haiku and a request to clarify which
         haiku was wanted. */
-        let history =
-            without_trailing_user_turn(self.db.get_messages(session_id, 8).unwrap_or_default());
+        /* Read a ceiling of rows here and decide how many of them are sent further down,
+        once the system prompt is finished and the window is known. A fixed count read
+        here was the whole rule until then, and it cut a conversation at four exchanges
+        on a 16,384-token window that was under half full -- see `history_within_budget`. */
+        let history = without_trailing_user_turn(
+            self.db
+                .get_messages(session_id, HISTORY_ROWS_CEILING)
+                .unwrap_or_default(),
+        );
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
         /* Everything that differs from one turn to the next, held back and appended after
@@ -2308,23 +2418,69 @@ impl LlmEngine {
             // the `tools` field. An operator on LM Studio could not see this line at all,
             // which is the state the 0.4.247 log was in -- three withheld forgeries, and
             // nothing anywhere saying the model was never able to call anything.
-            let server_said_no = match config.provider {
-                Provider::Ollama => {
-                    providers::ollama_facts(&config.endpoint, &config.model_name).tools
-                        == Some(false)
-                }
-                Provider::LmStudio => {
-                    providers::refused_tools(&config.endpoint, &config.model_name)
-                }
-                _ => false,
-            };
-            if !native_tools_for(&config) && server_said_no {
-                cannot_call_tools = Some(crate::tools::protocol::trace_of(&format!(
-                    "{} cannot call tools -- it has no tool template, so nothing can be \
-                     looked up with it. The Brain suggests one that can.",
-                    config.model_name
-                )));
+            /* Three states, not two, and the notice used to read them all as the first:
+            the model has no tool template, the *server* would not carry a tool list, or
+            nothing is wrong. They want different words because they want different
+            actions. "No tool template" is a model fact and changing the model is the fix.
+            A refused `tools` field is a fact about the server, and the model behind it may
+            call tools perfectly well over the fenced text protocol -- it has been watched
+            doing exactly that one round after the refusal. Telling that operator their
+            model cannot call tools and to pick another one is wrong, and is the mistake
+            worth not making twice: a shape problem charged to the model is how "the local
+            model just will not tool-call" survived three rounds of harness fixes. */
+            enum ToolShape {
+                /// The server named the model and said it has no tool template.
+                ModelHasNone,
+                /// The server rejected the request for carrying a `tools` field at all.
+                ServerRefusedTheField,
+                Fine,
             }
+            let refused_field = providers::refused_tools(&config.endpoint, &config.model_name);
+            let shape = match config.provider {
+                Provider::Ollama
+                    if providers::ollama_facts(&config.endpoint, &config.model_name).tools
+                        == Some(false) =>
+                {
+                    ToolShape::ModelHasNone
+                }
+                // Both local shapes can now reach this: the Ollama path makes the same
+                // retry-without-tools bargain the OpenAI-shaped one always did.
+                Provider::Ollama | Provider::LmStudio if refused_field => {
+                    ToolShape::ServerRefusedTheField
+                }
+                _ => ToolShape::Fine,
+            };
+            if !native_tools_for(&config) {
+                cannot_call_tools = match shape {
+                    ToolShape::ModelHasNone => Some(crate::tools::protocol::trace_of(&format!(
+                        "{} cannot call tools -- it has no tool template, so nothing can be \
+                         looked up with it. The Brain suggests one that can.",
+                        config.model_name
+                    ))),
+                    ToolShape::ServerRefusedTheField => {
+                        Some(crate::tools::protocol::trace_of(&format!(
+                            "the server at {} will not carry a tool list, so {} is being \
+                             asked for tool calls as text instead. Nothing is wrong with the \
+                             model -- this is the server's shape.",
+                            config.endpoint, config.model_name
+                        )))
+                    }
+                    ToolShape::Fine => None,
+                };
+            }
+            /* Asked here, and not left to the send path to find out, because the branch
+            just below writes the prompt and **the prompt is half of the protocol**. A
+            refusal discovered during a round leaves the retry with no tools on the request
+            and a prompt that never mentioned fenced calls -- the model answers in prose
+            and the turn looks like a model that will not call a tool. One tiny request, at
+            most once per endpoint and model, settles it before a word of the prompt is
+            written. An unanswered probe records nothing and changes nothing. */
+            providers::probe_tool_field(
+                config.provider,
+                &config.endpoint,
+                &config.api_key,
+                &config.model_name,
+            );
             let field = config.persona.domain().field();
             // The same question the tool loop asks, and it has to get the same answer: a
             // prompt that says "the tools are attached to this request" to a model that is
@@ -2363,6 +2519,46 @@ impl LlmEngine {
         everything from here down is the only part the server has to read again. */
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
+
+        /* Now that the prompt is whole, the conversation can be measured against what is
+        actually left of the window rather than against a count. */
+        let (history, dropped) = match self.window_tokens(&config) {
+            Some(window) => {
+                let schemas = if tools_on && native_tools_for(&config) {
+                    registry.schemas_json()
+                } else {
+                    String::new()
+                };
+                history_within_budget(
+                    history,
+                    conversation_budget(window, &system_prompt, prompt, &schemas),
+                )
+            }
+            /* Nothing to budget against, so the rule that applied before a budget existed
+            still does: the newest few rows and no claim about why. */
+            None => {
+                let blind = HISTORY_ROWS_BLIND as usize;
+                let over = history.len().saturating_sub(blind);
+                (history[over..].to_vec(), 0)
+            }
+        };
+        /* Said once a conversation, like the going-online line above it and for the same
+        reason: from the turn the window starts cutting, it is true of every turn after. */
+        let cut_trace = if dropped > 0
+            && self
+                .told_history_cut
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string())
+        {
+            crate::tools::protocol::trace_of(&format!(
+                "{dropped} older messages did not fit this model's window and were \
+                 not sent with this one"
+            ))
+        } else {
+            String::new()
+        };
+        let auto_trace = format!("{auto_trace}{cut_trace}");
 
         /* Thinking on paper, before anything is said. Guarded by the same two conditions
         as the branches below that actually reach a model: there is nothing to deliberate
@@ -3005,6 +3201,38 @@ mod tests {
         adopt_ollama_behind_openai_label(db);
 
         assert_eq!(db.get_setting_string("llm_provider", ""), "lmstudio");
+    }
+
+    /// A refusal outranks the capability list, on Ollama as on LM Studio.
+    ///
+    /// `/api/show` describes the model; the refusal describes the *server*, and it is the
+    /// server that has to carry the field. While this answered from the capability list
+    /// alone, every round of a turn behind a server that would not take `tools` re-sent
+    /// the heaviest part of the body to be told so again.
+    #[test]
+    fn a_server_that_refused_the_tool_field_is_not_asked_again() {
+        // Nothing is listening, so `/api/show` cannot answer and the unknown default
+        // applies -- which is the case worth pinning: unknown means yes until a refusal
+        // is on record, and then it means no.
+        let endpoint = "http://127.0.0.1:65534";
+        for provider in [Provider::Ollama, Provider::LmStudio] {
+            providers::forget_local_facts();
+            let config = config_for(provider, endpoint, "said-no");
+            assert!(
+                native_tools_for(&config),
+                "{provider}: a server that has not refused is asked"
+            );
+            providers::remember_tool_refusal_for_test(endpoint, "said-no");
+            assert!(
+                !native_tools_for(&config),
+                "{provider}: one refusal is enough"
+            );
+            providers::forget_local_facts();
+            assert!(
+                native_tools_for(&config),
+                "{provider}: changing the server clears the memo"
+            );
+        }
     }
 
     /// One companion turn put to a scripted model on Ollama's native tool path: what the
@@ -4088,6 +4316,117 @@ mod tests {
                 .any(|m| m.text == "Please write me a haiku about gaming"),
             "the question must not be in the history as well as the prompt"
         );
+    }
+
+    /// The fault this budget exists for: a fixed count of rows cut a conversation long
+    /// before the window was full. Driven at `6a01539` against a 16,384-token window, a
+    /// seventh question could no longer see the first answer, on a request of about 25 KB
+    /// -- under half the window -- and the operator was told nothing.
+    #[test]
+    fn a_window_with_room_to_spare_keeps_more_than_eight_rows() {
+        let rows: Vec<Message> = (0..20)
+            .map(|i| Message {
+                sender: if i % 2 == 0 { "user" } else { "a1" }.to_string(),
+                text: format!("turn {i}, which is a short line of about twenty tokens or so"),
+                timestamp: String::new(),
+            })
+            .collect();
+        // 16,384 less a quarter for the reply, less a generous 8,000 for prompt and tools.
+        let (kept, dropped) = history_within_budget(rows, 16_384 - 4_096 - 8_000);
+        assert_eq!(dropped, 0, "every row fits, so none is dropped");
+        assert_eq!(
+            kept.len(),
+            20,
+            "and all twenty are sent, not the first eight"
+        );
+    }
+
+    /// Counting back from the newest, because the question is about the end of the
+    /// conversation and a forward walk would spend the budget on what it has moved past.
+    #[test]
+    fn a_tight_budget_keeps_the_newest_turns_and_counts_what_it_dropped() {
+        let rows: Vec<Message> = (0..10)
+            .map(|i| Message {
+                sender: "user".to_string(),
+                text: "x".repeat(400), // 100 tokens at four characters each
+                timestamp: i.to_string(),
+            })
+            .collect();
+        let (kept, dropped) = history_within_budget(rows, 250);
+        assert_eq!(kept.len(), 2, "two of 100 tokens fit in 250");
+        assert_eq!(dropped, 8);
+        assert_eq!(
+            kept.iter()
+                .map(|m| m.timestamp.as_str())
+                .collect::<Vec<_>>(),
+            ["8", "9"],
+            "the newest two, in the order they were said"
+        );
+    }
+
+    /// A model handed the question alone answers as though the conversation never
+    /// happened, which reads as amnesia rather than as a full window. One exchange
+    /// survives any budget; a window that cannot hold it is the fault to fix instead.
+    #[test]
+    fn a_budget_of_nothing_still_sends_one_exchange() {
+        let rows: Vec<Message> = (0..6)
+            .map(|_| Message {
+                sender: "user".to_string(),
+                text: "x".repeat(4_000),
+                timestamp: String::new(),
+            })
+            .collect();
+        let (kept, dropped) = history_within_budget(rows, 0);
+        assert_eq!(kept.len(), HISTORY_ROWS_FLOOR);
+        assert_eq!(dropped, 4);
+    }
+
+    /// The text protocol writes the catalogue into the system prompt, so charging the
+    /// serialised schemas as well would pay for the same bytes twice -- about 3,500 tokens
+    /// of a 16,384-token window, which more than halves the conversation on exactly the
+    /// path a model that refuses a tool list lands on (#320).
+    #[test]
+    fn the_tool_catalogue_is_charged_once_whichever_protocol_carries_it() {
+        let catalogue = "t".repeat(14_000); // about what twenty-two definitions come to
+        let question = "a short question";
+
+        // Native: the catalogue travels in the body, so the prompt does not hold it.
+        let native = conversation_budget(16_384, "a short system prompt", question, &catalogue);
+        // Text: the same catalogue is inside the prompt, and `schemas` is empty.
+        let text = conversation_budget(
+            16_384,
+            &format!("a short system prompt{catalogue}"),
+            question,
+            "",
+        );
+        assert_eq!(
+            native, text,
+            "the same tools cost the same whichever way they are sent"
+        );
+        assert!(
+            text > 8_000,
+            "one catalogue leaves most of the window, not a third of it: {text}"
+        );
+
+        // And what the fault cost: charging the prompt's own catalogue a second time.
+        let twice = conversation_budget(
+            16_384,
+            &format!("a short system prompt{catalogue}"),
+            question,
+            &catalogue,
+        );
+        assert_eq!(
+            text - twice,
+            estimate_tokens(&catalogue),
+            "paying twice costs the conversation one whole catalogue: {text} against {twice}"
+        );
+    }
+
+    #[test]
+    fn an_empty_history_drops_nothing() {
+        let (kept, dropped) = history_within_budget(Vec::new(), 1_000);
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 0);
     }
 
     /// A turn whose generation failed leaves a user row with no reply after it. That is the

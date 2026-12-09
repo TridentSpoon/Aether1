@@ -1808,6 +1808,20 @@ pub fn vault_note(
     crate::vault::reader::read(engine.db(), name)
 }
 
+/// The operator's own edit to a note, from the Memories pane.
+pub fn vault_save_note(
+    engine: &LlmEngine,
+    name: &str,
+    content: &str,
+) -> Result<crate::vault::Saved, String> {
+    crate::vault::save_note(engine.db(), name, content)
+}
+
+/// Puts back what the last save from the pane replaced.
+pub fn vault_restore_note(engine: &LlmEngine, name: &str) -> Result<crate::vault::Saved, String> {
+    crate::vault::restore_note(engine.db(), name)
+}
+
 /// The vault as a graph, for drawing.
 pub fn vault_graph(engine: &LlmEngine) -> crate::vault::reader::Graph {
     crate::vault::reader::graph(engine.db())
@@ -1875,9 +1889,14 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// `session_id` comes back so the caller knows whether the conversation that asked for this
 /// can be resumed -- see `resume_after_action`, which is the half that makes an approved
 /// tool worth approving.
-pub fn approve_action(engine: &LlmEngine, id: i64) -> Result<Value, String> {
+/// `approver` is who tapped approve, by name -- `members::Caller::describe`. It used to be
+/// the literal string "operator", which was true when there was only ever one person who
+/// could tap it; in a house with several members, `action_log.approved_by` is the only
+/// record of which of them did, and a column that says "operator" for all of them answers
+/// the question it exists to answer with a shrug.
+pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
     let ctx = tools::ToolContext::new(engine.db());
-    let result = tools::consent::approve(tools::registry(), &ctx, id, "operator")?;
+    let result = tools::consent::approve(tools::registry(), &ctx, id, approver)?;
     let session_id = engine
         .db()
         .get_action(id)
