@@ -1432,7 +1432,7 @@ async fn set_always_allowed(
     // gated on `may_approve`, which was the same set of people as the owner; now that an
     // approver exists the two questions come apart, and this one is the owner's. What it
     // changes is what the machine will do *without asking anybody*, and the point of a
-    // second approver is somebody who can be asked. So an approver may answer this card
+    // second approver is somebody who can be asked. So an admin may answer this card
     // and may not remove the card. See `Authority::may_allow_without_asking`.
     //
     // This takes nothing from anybody: every caller who could grant one before is an owner.
@@ -2479,7 +2479,7 @@ async fn rename_member(
 /// member to `Authority::Owner`, and an earlier version of this comment said it did.
 ///
 /// The Household pane now has a control on this route, and it offers two of the three
-/// values: a member can be raised to `Approver` and lowered back. A second `Owner` is
+/// values: a member can be raised to `Admin` and lowered back. A second `Owner` is
 /// reachable by a request and by nothing a person can tap -- deliberately, and it is the
 /// answer to a different question than the one that got asked. What was wanted was a second
 /// person who can say yes to a card; a second owner is also a second person who can turn

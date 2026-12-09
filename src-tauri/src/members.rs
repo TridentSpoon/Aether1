@@ -82,7 +82,7 @@ pub const OWNER_DEFAULT_NAME: &str = "Operator";
 /// This enum carried two values until somebody had to be able to say yes while the owner
 /// was out of the house. The earlier version of this comment said a third value "would be a
 /// worse version of `tools::mutating`", and for a value about *which tools* that is still
-/// true. `Approver` is not that. It splits a question this type had already split: there
+/// true. `Admin` is not that. It splits a question this type had already split: there
 /// have always been **two** permission bits below -- `may_approve` and
 /// `may_write_settings` -- and with two values they were forced to agree, so the only way
 /// to let a second person answer a consent card was to hand them the switch that turns the
@@ -90,9 +90,9 @@ pub const OWNER_DEFAULT_NAME: &str = "Operator";
 /// the bits were written to make.
 ///
 /// The ladder is ordered and the order is load-bearing: each rung can do everything the one
-/// below it can and one thing more. Nothing reads the discriminant, but `Authority::rung`
-/// exists so that "at least as much as" is a comparison rather than a match somebody has to
-/// remember to extend.
+/// below it can and one thing more. `Ord` is derived so that "at least as much authority
+/// as" is a comparison rather than a `match` somebody has to remember to extend; a rung
+/// added in the middle has to be declared in its place in the ladder, not appended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Authority {
@@ -108,8 +108,8 @@ pub enum Authority {
     /// see `may_allow_without_asking`. What they can do is say yes to *this*, now, with
     /// the proposal in front of them, which is the thing that cannot wait for somebody to
     /// come home.
-    Approver,
-    /// Everything an approver can do, plus writing settings and granting standing
+    Admin,
+    /// Everything an admin can do, plus writing settings and granting standing
     /// exceptions. There is always exactly one owner, and it is whoever set the machine up.
     Owner,
 }
@@ -127,7 +127,7 @@ impl Authority {
     pub fn key(self) -> &'static str {
         match self {
             Authority::Member => "member",
-            Authority::Approver => "approver",
+            Authority::Admin => "admin",
             Authority::Owner => "owner",
         }
     }
@@ -139,7 +139,7 @@ impl Authority {
     pub fn from_key(key: &str) -> Authority {
         match key {
             "owner" => Authority::Owner,
-            "approver" => Authority::Approver,
+            "admin" => Authority::Admin,
             _ => Authority::Member,
         }
     }
@@ -147,11 +147,11 @@ impl Authority {
     /// Whether this authority may approve a proposal raised by the companion -- the
     /// consent card that stands between a conversation and a tool that changes something.
     ///
-    /// The one bit an `Approver` has and a `Member` does not, and the whole reason that
+    /// The one bit an `Admin` has and a `Member` does not, and the whole reason that
     /// rung exists: a card raised at seven in the evening should not have to wait for one
     /// particular person to walk in.
     pub fn may_approve(self) -> bool {
-        matches!(self, Authority::Owner | Authority::Approver)
+        matches!(self, Authority::Owner | Authority::Admin)
     }
 
     /// Whether this authority may write settings.
@@ -161,7 +161,7 @@ impl Authority {
     /// from the coding agent. The allowlist added in #304 decided *which* keys a request may
     /// write; this decides *who* may write one, and the two are different questions.
     ///
-    /// This is the bit `Approver` deliberately does not have. If the two were ever made to
+    /// This is the bit `Admin` deliberately does not have. If the two were ever made to
     /// agree with `may_approve` again, "let somebody answer a card" would silently become
     /// "let somebody turn the sandbox off", which is why `check_member_authority.sh` reads
     /// these two bodies and fails if they match.
@@ -172,12 +172,12 @@ impl Authority {
     /// Whether this authority may give a tool a standing exception -- the "don't ask again"
     /// beside a consent card, which `/api/tools/always-allow` writes.
     ///
-    /// Owner only, and this is the one judgement in the `Approver` rung that could have
+    /// Owner only, and this is the one judgement in the `Admin` rung that could have
     /// gone the other way. A standing exception is approval given once for every time
     /// afterwards: it is answered in the same place as a card, so it reads like approving,
     /// and it outlives the moment, so it behaves like a setting. It is treated as the
     /// latter, because what it changes is what the machine will do *without asking anybody*
-    /// -- and the point of a second approver is somebody who can be asked.
+    /// -- and the point of a second admin is somebody who can be asked.
     ///
     /// Nothing moved when this was split out: every caller who could grant one before is an
     /// `Owner`, who still can.
@@ -227,8 +227,8 @@ impl Caller {
     /// available, which is the whole rule in one line.
     ///
     /// `Authority::Member` is the bottom rung and must stay the answer here however many
-    /// rungs there are: a screen on a wall does not become an approver because the house
-    /// now has approvers in it. A test pins that, because this is one `match` arm away
+    /// rungs there are: a screen on a wall does not become an admin because the house
+    /// now has admins in it. A test pins that, because this is one `match` arm away
     /// from being the hole the whole shared-device rule was written to close.
     pub fn authority(&self) -> Authority {
         match self {
@@ -285,7 +285,7 @@ pub fn refusal(caller: &Caller, what: &str) -> String {
 /// Why approving was refused.
 ///
 /// A separate sentence from `refusal` because the two gates stopped having the same answer
-/// the moment `Authority::Approver` existed. `refusal` says "the owner's to do", which is
+/// the moment `Authority::Admin` existed. `refusal` says "the owner's to do", which is
 /// still exactly true of a settings write and is no longer true of a consent card: the
 /// owner may have let somebody else answer those, and telling a member to wait for one
 /// particular person sends them to the wrong room.
@@ -299,8 +299,7 @@ pub fn refusal_to_approve(caller: &Caller, what: &str) -> String {
              not one"
         ),
         Caller::Member(member) => format!(
-            "{what} is for somebody the owner has let approve things; {} can ask, and it \
-             waits for one of them",
+            "{what} is an admin's to do; {} can ask, and it waits for one of them",
             member.name
         ),
     }
@@ -439,7 +438,7 @@ pub fn whoami(caller: &Caller) -> Value {
         "may_approve": caller.may_approve(),
         "may_write_settings": caller.may_write_settings(),
         // Sent beside `may_approve` rather than folded into it, because the "don't ask
-        // again" tick sits on the consent card next to Approve and an approver may press
+        // again" tick sits on the consent card next to Approve and an admin may press
         // one and not the other. A page that derived this from `may_approve` would offer a
         // standing exception the gate refuses, which is the fault this whole payload
         // exists to stop.
@@ -458,7 +457,7 @@ pub fn whoami(caller: &Caller) -> Value {
             Value::String(refusal(caller, "Changing what this machine will do"))
         },
         // The approve gate's own sentence, null for whoever would not be refused by it.
-        // Two refusals rather than one because an approver is refused by one gate and not
+        // Two refusals rather than one because an admin is refused by one gate and not
         // the other, so a single field would have to be either wrong on one of them or
         // vague about both.
         "approval_refusal": if caller.may_approve() {
@@ -530,14 +529,14 @@ mod tests {
     }
 
     #[test]
-    fn an_approver_may_say_yes_and_may_not_change_the_machine() {
+    fn an_admin_may_say_yes_and_may_not_change_the_machine() {
         // The whole rung in one test. Two bits that used to agree, now deliberately
         // disagreeing: the second adult in the house can answer the card in front of them
         // and cannot reach the switch that turns the sandbox off.
         let caller = Caller::Member(Member {
             id: "m1".to_string(),
             name: "Steph".to_string(),
-            authority: Authority::Approver,
+            authority: Authority::Admin,
         });
         assert!(caller.may_approve());
         assert!(!caller.may_write_settings());
@@ -550,11 +549,11 @@ mod tests {
         // Ordered, and the order is what "at least as much authority as" is compared
         // against. If a rung is ever added in the middle, this is what notices that its
         // place in the ladder and its powers disagree.
-        assert!(Authority::Member < Authority::Approver);
-        assert!(Authority::Approver < Authority::Owner);
+        assert!(Authority::Member < Authority::Admin);
+        assert!(Authority::Admin < Authority::Owner);
         assert_eq!(Authority::LOWEST, Authority::Member);
 
-        let ladder = [Authority::Member, Authority::Approver, Authority::Owner];
+        let ladder = [Authority::Member, Authority::Admin, Authority::Owner];
         for pair in ladder.windows(2) {
             let (lower, higher) = (pair[0], pair[1]);
             assert!(higher > lower);
@@ -567,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_screen_is_the_bottom_rung_even_in_a_house_with_approvers() {
+    fn a_shared_screen_is_the_bottom_rung_even_in_a_house_with_admins() {
         // One `match` arm away from being the hole the shared-device rule exists to close:
         // a wall screen must not inherit the new middle rung from anywhere.
         let caller = Caller::Shared {
@@ -575,7 +574,7 @@ mod tests {
         };
         assert_eq!(caller.authority(), Authority::LOWEST);
         // Not merely equal to the bottom rung: lower than every other one there is.
-        for higher in [Authority::Approver, Authority::Owner] {
+        for higher in [Authority::Admin, Authority::Owner] {
             assert!(caller.authority() < higher);
         }
         assert!(!caller.may_approve());
@@ -584,7 +583,7 @@ mod tests {
     #[test]
     fn being_turned_down_for_approving_does_not_point_at_the_owner_alone() {
         // `refusal` says "the owner's to do", which is true of settings and stopped being
-        // true of a consent card the moment an approver could answer one. A member told to
+        // true of a consent card the moment an admin could answer one. A member told to
         // wait for the owner when somebody else in the house can say yes is being sent to
         // the wrong room.
         let member = Caller::Member(Member {
@@ -594,7 +593,7 @@ mod tests {
         });
         let said = refusal_to_approve(&member, "Approving this");
         assert!(said.contains("Millie"), "{said}");
-        assert!(said.contains("let approve things"), "{said}");
+        assert!(said.contains("an admin's to do"), "{said}");
         assert!(!said.contains("the owner approves it"), "{said}");
 
         // The shared-device arm is the same sentence whichever gate refused: what a kitchen
@@ -609,13 +608,13 @@ mod tests {
     }
 
     #[test]
-    fn whoami_tells_an_approver_what_each_gate_will_say() {
-        // Two refusals, because an approver is refused by one gate and not the other. One
+    fn whoami_tells_an_admin_what_each_gate_will_say() {
+        // Two refusals, because an admin is refused by one gate and not the other. One
         // field would have to be wrong about one of them.
         let approver = whoami(&Caller::Member(Member {
             id: "m1".to_string(),
             name: "Steph".to_string(),
-            authority: Authority::Approver,
+            authority: Authority::Admin,
         }));
         assert_eq!(approver["kind"], "member");
         assert_eq!(approver["may_approve"], true);
@@ -666,10 +665,10 @@ mod tests {
         // A row written by a later build must not read as more authority than this build
         // can reason about.
         assert_eq!(Authority::from_key("archmage"), Authority::Member);
-        assert_eq!(Authority::from_key("approver"), Authority::Approver);
+        assert_eq!(Authority::from_key("admin"), Authority::Admin);
         // Near misses read as the weakest, not as the thing they nearly spell.
-        assert_eq!(Authority::from_key("Approver"), Authority::Member);
-        assert_eq!(Authority::from_key("approve"), Authority::Member);
+        assert_eq!(Authority::from_key("Admin"), Authority::Member);
+        assert_eq!(Authority::from_key("admin "), Authority::Member);
         assert_eq!(Authority::from_key(""), Authority::Member);
         assert_eq!(Authority::from_key("owner"), Authority::Owner);
         assert_eq!(Authority::from_key("member"), Authority::Member);
@@ -677,7 +676,7 @@ mod tests {
 
     #[test]
     fn every_authority_round_trips_through_its_key() {
-        for authority in [Authority::Member, Authority::Approver, Authority::Owner] {
+        for authority in [Authority::Member, Authority::Admin, Authority::Owner] {
             assert_eq!(Authority::from_key(authority.key()), authority);
         }
     }

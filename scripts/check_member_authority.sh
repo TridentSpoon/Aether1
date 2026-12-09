@@ -119,7 +119,7 @@ fi
 #
 # `Authority` has three rungs because somebody had to be able to answer a consent card
 # without being able to turn the sandbox off. That distinction is one `matches!` away from
-# being undone: add `Authority::Approver` to `may_write_settings` and "let my partner say
+# being undone: add `Authority::Admin` to `may_write_settings` and "let my partner say
 # yes to things" quietly becomes "let my partner switch the sandbox off", with no route
 # changed and no test obviously failing. So the two bodies are read here and must not be
 # the same set.
@@ -150,16 +150,16 @@ if [ "$approve" = "$settings" ]; then
   echo "check_member_authority: may_approve and may_write_settings now allow the same authorities."
   echo "    That is the two-value world again: the only way to let a second person answer a"
   echo "    consent card becomes handing them the switch that turns the sandbox off."
-  echo "    See Authority::Approver in $MEMBERS."
+  echo "    See Authority::Admin in $MEMBERS."
   fail=1
 fi
 
 for bit in settings standing; do
   eval "line=\$$bit"
   case "$line" in
-    *Approver*)
-      echo "check_member_authority: an approver is allowed through the $bit bit."
-      echo "    An approver may answer a card. Writing settings and granting standing"
+    *Admin*)
+      echo "check_member_authority: an admin is allowed through the $bit bit."
+      echo "    An admin may answer a card. Writing settings and granting standing"
       echo "    exceptions are the owner's, which is what makes the rung worth having."
       fail=1
       ;;

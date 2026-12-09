@@ -1329,26 +1329,26 @@ mod tests {
     }
 
     #[test]
-    fn an_approver_survives_a_round_trip_through_the_database() {
+    fn an_admin_survives_a_round_trip_through_the_database() {
         // The `authority` column holds the word, not a number, so a third rung needs no
         // migration -- but it does need the word to come back as itself. A row that went in
-        // as `approver` and came back as `member` would silently take a yes away from
+        // as `admin` and came back as `member` would silently take a yes away from
         // somebody who had been given one.
         let db = temp_db("members_approver_round_trip");
         let steph = db.add_member("Steph").unwrap();
         assert!(db
-            .set_member_authority(&steph.id, Authority::Approver)
+            .set_member_authority(&steph.id, Authority::Admin)
             .unwrap());
 
         let read = db.member(&steph.id).unwrap().unwrap();
-        assert_eq!(read.authority, Authority::Approver);
+        assert_eq!(read.authority, Authority::Admin);
         assert!(read.authority.may_approve());
         assert!(!read.authority.may_write_settings());
 
         // And through the whole list, which is what the Household pane draws from.
         let listed = db.members().unwrap();
         let hers = listed.iter().find(|m| m.id == steph.id).unwrap();
-        assert_eq!(hers.authority, Authority::Approver);
+        assert_eq!(hers.authority, Authority::Admin);
 
         // Lowering again is the same call with the other word, and takes the yes back.
         assert!(db

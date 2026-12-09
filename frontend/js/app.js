@@ -3055,11 +3055,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const what = `Approving ${tool}`;
         return caller.kind === 'shared'
             ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `${what} is for somebody the owner has let approve things; ${caller.name} can ask, and it waits for one of them.`;
+            : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
     }
 
     /* Why the "don't ask again" tick is not there, which is a different refusal from the
-       one above and now reaches a different set of people: an approver may answer this
+       one above and now reaches a different set of people: an admin may answer this
        card and may not remove it. `members::refusal` writes the backend's sentence for the
        same call. */
     function members_standingRefusalFor(caller, tool) {
@@ -3203,7 +3203,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
             /* The standing exception is a narrower question than the card itself, and the
-               two came apart when `Authority::Approver` arrived: an approver answers this
+               two came apart when `Authority::Admin` arrived: an admin answers this
                proposal, and a promise about every one afterwards is the owner's. Read from
                its own bit rather than from `allowed`, or this offers what the gate
                refuses. */
@@ -6960,9 +6960,9 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
-    /* Read separately from `mayApprove`, because an approver has one and not the other: a
+    /* Read separately from `mayApprove`, because an admin has one and not the other: a
        standing exception is what the machine will do without asking anybody, and the point
-       of a second approver is somebody who can be asked. Deriving this from `mayApprove`
+       of a second admin is somebody who can be asked. Deriving this from `mayApprove`
        would draw a tick the gate refuses. */
     const mayAllowWithoutAsking = () => !!(callerState && callerState.may_allow_without_asking);
 
@@ -7032,7 +7032,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // A second owner is reachable by a request and by nothing a person can tap, and the
         // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
-        if (authority === 'approver') return 'can approve what the companion asks \u2014 not change settings';
+        if (authority === 'admin') return 'admin \u2014 can approve what the companion asks, not change settings';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
@@ -7129,12 +7129,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 const AUTHORITY_SWITCH = {
                     owner: { label: 'Make them a member again', to: 'member',
                         ask: name => `Take ${name} back down to a member? They will stop being able to approve things and to change this machine's settings.` },
-                    approver: { label: 'Stop them approving', to: 'member',
-                        ask: name => `Stop ${name} approving things? Anything raised in their conversation will wait for you again.` },
-                    member: { label: 'Let them approve', to: 'approver',
+                    admin: { label: 'Stop them being an admin', to: 'member',
+                        ask: name => `Stop ${name} being an admin? Anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Make them an admin', to: 'admin',
                         // Said as what it does and what it does not, both, because the
                         // thing people fear about this button is the thing it does not do.
-                        ask: name => `Let ${name} approve what the companion asks? They will be able to say yes to a proposal from their own device. They still cannot change settings, turn the sandbox off, or allow a tool without asking.` },
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks, from their own device. They still cannot change settings, turn the sandbox off, or allow a tool without asking.` },
                 };
                 const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
                 const authority = document.createElement('button');
@@ -7205,9 +7205,9 @@ document.addEventListener('DOMContentLoaded', () => {
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
                 : callerState.may_approve
-                    // An approver, who is told what they can do before what they cannot:
+                    // An admin, who is told what they can do before what they cannot:
                     // the first half is why they were given the rung.
-                    ? 'You can approve what the companion asks. Changing the machine itself stays with the owner.'
+                    ? 'You are an admin here: you can approve what the companion asks. Changing the machine itself stays with the owner.'
                     : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }
