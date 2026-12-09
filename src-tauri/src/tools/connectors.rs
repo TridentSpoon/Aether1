@@ -109,7 +109,17 @@ fn describe(matches: &[connectors::Match]) -> String {
             },
             schema
         );
-        if spent + entry.len() > MAX_REPLY_BYTES && shown > 0 {
+        if spent + entry.len() > MAX_REPLY_BYTES {
+            if shown == 0 {
+                // The first match still has to say something, or a search that found a tool
+                // reads to the model as a search that found nothing. Cut it to the budget
+                // rather than spending whatever one connector's schema happens to weigh: the
+                // name is enough to ask for the tool, and `use_connector` reports the
+                // arguments it actually wants when they are wrong.
+                out.push_str(&super::truncate(&entry, MAX_REPLY_BYTES));
+                out.push_str("\n  (cut to fit -- that tool's arguments are longer than this reply can carry)\n");
+                shown += 1;
+            }
             break;
         }
         spent += entry.len();
@@ -258,6 +268,33 @@ mod tests {
             }],
             ..Server::default()
         }
+    }
+
+    /// One connector's schema can be larger than the whole discovery budget, and the first
+    /// match is the one case where the budget used to be skipped entirely.
+    #[test]
+    fn an_oversized_first_match_is_cut_to_the_budget() {
+        let huge: String = "x".repeat(MAX_REPLY_BYTES * 3);
+        let matches = vec![connectors::Match {
+            server: "desk".to_string(),
+            tool: CachedTool {
+                name: "create_ticket".into(),
+                description: huge,
+                input_schema: json!({ "type": "object", "properties": {} }),
+            },
+            score: 1,
+        }];
+        let reply = describe(&matches);
+        assert!(
+            reply.len() < MAX_REPLY_BYTES * 2,
+            "one connector must not spend the whole prompt: {} bytes",
+            reply.len()
+        );
+        assert!(reply.contains("create_ticket"), "the tool is still named");
+        assert!(
+            reply.contains("cut to fit"),
+            "and the model is told it was cut"
+        );
     }
 
     #[test]

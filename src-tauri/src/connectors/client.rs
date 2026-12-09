@@ -21,7 +21,7 @@
 //! protocol; `connectors` decides what box the child runs in, and `tools::connectors` puts
 //! the call in front of the operator first.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -46,6 +46,19 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// large, it would silently evict the conversation that asked for it. Cut here rather than
 /// at the window, so what the model sees says it was cut.
 pub const MAX_RESULT_BYTES: usize = 24 * 1024;
+
+/// The most bytes one line of a server's output may carry.
+///
+/// A deliberately separate limit from `MAX_RESULT_BYTES`, and a lower-level one. That cap
+/// is about the context window and is applied to a parsed result; this one is about this
+/// process's memory and is applied while the bytes are still arriving. Without it a
+/// connector that never writes a newline grows the read buffer until the allocator gives
+/// up, and it does so long before the request deadline can kill it -- a `tools/list` reply
+/// is not truncated anywhere else, so the read is the only place the ceiling can live.
+///
+/// Generous against a real reply: a hundred tools with full JSON Schemas is a few hundred
+/// kilobytes, so a megabyte refuses only a server that is broken or hostile.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// What a server says one of its tools is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,11 +107,23 @@ impl Session {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
-                let mut line = String::new();
-                let message = match reader.read_line(&mut line) {
+                // Bounded on purpose, rather than `read_line`, which grows its buffer for
+                // as long as the child keeps writing. `take` caps one line's read at the
+                // ceiling plus the newline, so an oversized line is reported and the thread
+                // ends instead of this process running out of memory.
+                let mut buf = Vec::new();
+                let mut limited = reader.by_ref().take(MAX_LINE_BYTES as u64 + 1);
+                let message = match limited.read_until(b'\n', &mut buf) {
                     // The pipe closed: the child is gone, and so is this thread.
                     Ok(0) => break,
-                    Ok(_) => Ok(line),
+                    // The ceiling was reached with no newline in sight, so this is not a
+                    // line that was merely long, it is a line that does not end.
+                    Ok(_) if buf.len() > MAX_LINE_BYTES && !buf.ends_with(b"\n") => Err(
+                        format!("the connector sent more than {MAX_LINE_BYTES} bytes without ending the line"),
+                    ),
+                    // Lossy rather than strict: a byte that is not UTF-8 makes the line fail
+                    // to parse as JSON, which is already handled as noise from the program.
+                    Ok(_) => Ok(String::from_utf8_lossy(&buf).into_owned()),
                     Err(e) => Err(format!("the connector's output could not be read: {e}")),
                 };
                 let failed = message.is_err();
@@ -384,6 +409,25 @@ mod tests {
 
     fn with_result(result: &str) -> Session {
         stub(&format!("RESULT='{result}'\n{ECHO}"))
+    }
+
+    /// A server that writes without ever ending the line must not be able to grow this
+    /// process's memory until it dies. The deadline cannot save it: the bytes arrive fast
+    /// and the allocator gives up long before sixty seconds, and a `tools/list` reply is
+    /// truncated nowhere else, so the ceiling has to sit in the read itself.
+    #[test]
+    fn a_line_that_never_ends_is_refused_rather_than_buffered() {
+        let mut session = stub(&format!(
+            "head -c {} /dev/zero | tr '\\0' 'a'; sleep 5",
+            MAX_LINE_BYTES + 4096
+        ));
+        let failure = session
+            .list_tools()
+            .expect_err("a line past the ceiling is a broken connector");
+        assert!(
+            failure.contains("without ending the line"),
+            "the operator should be told what the connector did: {failure}"
+        );
     }
 
     #[test]
