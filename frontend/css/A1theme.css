@@ -3082,7 +3082,18 @@ select,
 .hub-row-glyph { font-size: 0.85rem; line-height: 1.2; opacity: 0.8; }
 .hub-row-body { min-width: 0; flex: 1 1 auto; }
 
+/* The name and its source badge on one line: the name takes what room there is and
+   truncates, the badge never does. */
+.hub-row-head {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+
+.hub-row-head .hub-source { flex: 0 0 auto; }
+
 .hub-row-name {
+    flex: 0 1 auto;
     font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
     font-size: 0.72rem;
     color: var(--text-main);
@@ -3211,6 +3222,35 @@ select,
 .hub-tag[data-tone="on"] { border-color: rgba(0, 255, 170, 0.5); color: var(--neon-green); }
 .hub-tag[data-tone="off"] { border-color: rgba(255, 51, 102, 0.4); color: rgba(255, 120, 150, 0.9); }
 .hub-tag[data-tone="pick"] { border-color: var(--border-neon-bright); color: var(--text-accent); }
+
+/* The source badge on a model row: where this entry came from.
+
+   Every colour here is a theme variable rather than a literal. A badge drawn in a fixed
+   grey is legible in the dark themes this app is developed in and close to invisible on
+   Solar and Daylight, which is the same fault the Memories list had. Only AETHER1's own
+   list gets the accent colour -- it is the one that carries a promise somebody here has
+   run the model -- and the rest sit dim, because a row already carries up to three meta
+   tags and four loud badges would be noise. */
+.hub-source {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 0.4rem;
+    padding: 0 0.3rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.25rem;
+    background: var(--bg-core);
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.55rem;
+    letter-spacing: 0.04em;
+    line-height: 1.5;
+    color: var(--text-dim);
+    vertical-align: middle;
+}
+
+.hub-source[data-source="aether1"] {
+    border-color: var(--border-neon-bright);
+    color: var(--text-accent);
+}
 
 /* The download row, which is the one thing on this panel that spends somebody's
    bandwidth -- so it is a bar of its own with the size in it, not a button in a

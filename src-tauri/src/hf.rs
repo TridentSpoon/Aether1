@@ -265,6 +265,13 @@ pub struct Repo {
     /// GGUF repositories put it in the title and nowhere machine-readable.
     pub params: Option<String>,
     pub gated: bool,
+    /// Where this row came from, for the badge beside its name.
+    ///
+    /// Constant, and on the wire anyway rather than assumed by the panel. The hub now draws
+    /// one list out of three sources, so a row that does not carry its own provenance is a
+    /// row the renderer has to guess about from which request it arrived on -- which is the
+    /// arrangement the tabs already were.
+    pub source: crate::setup::Source,
 }
 
 /// One downloadable file, and the name that pulls it.
@@ -430,6 +437,7 @@ pub fn parse_listing(body: &Value) -> Vec<Repo> {
             likes: repo.likes,
             updated: repo.last_modified,
             id: repo.id,
+            source: crate::setup::Source::HuggingFace,
         })
         .collect()
 }
