@@ -14828,6 +14828,22 @@ document.addEventListener('DOMContentLoaded', () => {
     let noteTrail = [];
     let notesCache = [];
 
+    const noteEditor = document.getElementById('note-editor');
+    const noteSaveStatus = document.getElementById('note-save-status');
+    const btnNoteEdit = document.getElementById('btn-note-edit');
+    const btnNoteSave = document.getElementById('btn-note-save');
+    const btnNoteCancel = document.getElementById('btn-note-cancel');
+    const btnNoteUndo = document.getElementById('btn-note-undo');
+
+    /* The note on screen and the text it had when it was opened. The second is what
+       Cancel goes back to, and what tells Save there is nothing to do. */
+    let openNoteName = '';
+    let openNoteText = '';
+    let editingNote = false;
+    /* The note whose last save can still be taken back, or '' for none. One note at a
+       time, because the stash on the other side is one note at a time. */
+    let undoableNote = '';
+
     async function fetchNotes() {
         if (IS_TAURI) return tauriInvoke('vault_notes_rust');
         const res = await apiFetch('/api/vault/notes');
@@ -14839,6 +14855,28 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('vault_note_rust', { name });
         const res = await apiFetch(`/api/vault/note?name=${encodeURIComponent(name)}`);
         if (!res.ok) throw new Error(res.status === 404 ? 'no such note' : `status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveNote(name, content) {
+        if (IS_TAURI) return tauriInvoke('vault_save_note_rust', { name, content });
+        const res = await apiFetch('/api/vault/note', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, content }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function undoNoteSave(name) {
+        if (IS_TAURI) return tauriInvoke('vault_restore_note_rust', { name });
+        const res = await apiFetch('/api/vault/note/undo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
     }
 
@@ -15021,10 +15059,48 @@ document.addEventListener('DOMContentLoaded', () => {
         notesBacklinks.classList.add('hidden');
     }
 
+    /* Which of the two faces the note is showing, and which buttons go with it. Kept in
+       one place because every way out of the editor -- Save, Cancel, following a link,
+       leaving the tab -- has to put all five back the same way, and five toggles spread
+       across five handlers is how one of them ends up stuck on. */
+    function setNoteEditing(on) {
+        editingNote = on;
+        notesBody.classList.toggle('hidden', on);
+        noteEditor.classList.toggle('hidden', !on);
+        btnNoteEdit.classList.toggle('hidden', on || !openNoteName);
+        btnNoteSave.classList.toggle('hidden', !on);
+        btnNoteCancel.classList.toggle('hidden', !on);
+        /* Undo belongs to a note, not to the pane: it shows only on the note whose save
+           it would take back, and never while that note is being edited again. */
+        btnNoteUndo.classList.toggle('hidden', on || !openNoteName || undoableNote !== openNoteName);
+        if (on) noteEditor.focus();
+    }
+
+    function showNoteStatus(message, tone) {
+        noteSaveStatus.textContent = message || '';
+        noteSaveStatus.className = message
+            ? `text-[10px] font-mono ${tone === 'bad' ? 'text-red-300' : 'text-emerald-300'}`
+            : 'hidden text-[10px] font-mono';
+    }
+
     async function openNote(name) {
         notesTitle.textContent = name;
         try {
             const view = await fetchNote(name);
+            openNoteName = name;
+            openNoteText = view.text;
+            /* The vault knows whether a save on this note can still be taken back, and it
+               knows across a restart; what this page happens to have done does not. */
+            undoableNote = view.undoable ? name : '';
+            /* A note too big to show in full is a note we must not let anyone save from
+               here: the textarea would hold the part we were given and Save would write
+               it over the whole file. */
+            btnNoteEdit.disabled = !!view.truncated;
+            btnNoteEdit.title = view.truncated
+                ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
+                : '';
+            setNoteEditing(false);
+            showNoteStatus('');
             renderMarkdown(notesBody, view.text, (target) => {
                 /* A link the note names but nobody has written yet resolves to nothing.
                    Say so rather than opening an empty page or failing silently. */
@@ -15083,6 +15159,66 @@ document.addEventListener('DOMContentLoaded', () => {
         btnNotesBack.classList.toggle('hidden', noteTrail.length === 0);
     });
 
+    btnNoteEdit.addEventListener('click', () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        noteEditor.value = openNoteText;
+        showNoteStatus('');
+        setNoteEditing(true);
+    });
+
+    btnNoteCancel.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        setNoteEditing(false);
+        showNoteStatus('');
+    });
+
+    btnNoteSave.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        const content = noteEditor.value;
+        /* Nothing typed is not a save. Writing the same bytes back would spend the undo
+           stash on a no-op, which is how an Undo button ends up unable to undo the edit
+           anyone actually wanted back. */
+        if (content === openNoteText) {
+            setNoteEditing(false);
+            showNoteStatus('Nothing changed.');
+            return;
+        }
+        btnNoteSave.disabled = true;
+        try {
+            await saveNote(openNoteName, content);
+            /* Re-read rather than re-render what was typed: the links and backlinks the
+               reader draws come from the note as the vault now parses it, and showing
+               the text we sent would show them as they were a moment ago. */
+            await openNote(openNoteName);
+            showNoteStatus(
+                undoableNote ? 'Saved. Undo puts back what was there.' : 'Saved.',
+            );
+            /* The list carries each note's size and age, and both just changed. */
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not save: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteSave.disabled = false;
+        }
+    });
+
+    btnNoteUndo.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        btnNoteUndo.disabled = true;
+        try {
+            await undoNoteSave(openNoteName);
+            await openNote(openNoteName);
+            showNoteStatus('Put back.');
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not undo: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteUndo.disabled = false;
+        }
+    });
+
     /* Typing runs the same search the companion uses on the vault, so what you find here
        is what it would have found. Debounced: every keystroke scanning the folder would
        make a big vault feel broken. */
@@ -15104,6 +15240,11 @@ document.addEventListener('DOMContentLoaded', () => {
         showReaderView();
         notesSearch.value = '';
         noteTrail = [];
+        /* No note is open yet, so neither is the editor and neither are its buttons. */
+        openNoteName = '';
+        openNoteText = '';
+        setNoteEditing(false);
+        showNoteStatus('');
         btnNotesBack.classList.add('hidden');
         try {
             renderNoteList(await fetchNotes());
@@ -15128,8 +15269,9 @@ document.addEventListener('DOMContentLoaded', () => {
     /* vault", and answering the first by scrolling a list looking for a    */
     /* marker is how you end up not asking it.                              */
     /*                                                                      */
-    /* Read-only, like the reader: a note is changed through the tools,     */
-    /* behind the consent path, with a way back.                            */
+    /* Clicking one opens it in that reader, where it can now also be      */
+    /* edited -- these four are the notes where a stray line changes every  */
+    /* answer, so they are the ones worth being able to correct yourself.   */
     /* -------------------------------------------------------------------- */
 
     const memoriesList = document.getElementById('memories-list');

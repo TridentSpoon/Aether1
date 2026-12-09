@@ -1808,6 +1808,20 @@ pub fn vault_note(
     crate::vault::reader::read(engine.db(), name)
 }
 
+/// The operator's own edit to a note, from the Memories pane.
+pub fn vault_save_note(
+    engine: &LlmEngine,
+    name: &str,
+    content: &str,
+) -> Result<crate::vault::Saved, String> {
+    crate::vault::save_note(engine.db(), name, content)
+}
+
+/// Puts back what the last save from the pane replaced.
+pub fn vault_restore_note(engine: &LlmEngine, name: &str) -> Result<crate::vault::Saved, String> {
+    crate::vault::restore_note(engine.db(), name)
+}
+
 /// The vault as a graph, for drawing.
 pub fn vault_graph(engine: &LlmEngine) -> crate::vault::reader::Graph {
     crate::vault::reader::graph(engine.db())
