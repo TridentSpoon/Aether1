@@ -1253,8 +1253,13 @@ struct RevokeRequest {
 /// Revoking from a browser can cut off the browser doing the revoking -- that is the point
 /// of `revoke all`, and the frontend says so before it asks.
 async fn revoke_device(
+    CallerOf(caller): CallerOf,
     Json(req): Json<RevokeRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // `id: "all"` revokes every device including the owner's, so without this a member
+    // could lock the owner out of their own machine until they paired again. Taking access
+    // away is the same authority as giving it.
+    owner_only(&caller, "Revoking a device")?;
     crate::profile::revoke(&req.id)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1994,8 +1999,15 @@ async fn run_agents(
 /// Browser-transport twin of code_set_level_rust.
 async fn code_level(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The level *is* the boundary: `Level::Unrestricted` applies
+    // `code_sandbox::UNCONFINED_SETTING` through `Level::apply`, so this route reaches the
+    // same switch `/api/settings` refuses. Gating one door and not the other would have
+    // made that refusal decorative -- found by review on the first version of this change,
+    // which did exactly that.
+    owner_only(&caller, "Changing the autonomy level")?;
     let level = body
         .get("level")
         .and_then(Value::as_str)
@@ -2027,8 +2039,11 @@ async fn code_effective(
 /// policy file proposes.
 async fn code_policy_pending(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // Accepting a project's proposed policy is an approval, and approvals are the owner's.
+    owner_only(&caller, "Accepting a project's policy")?;
     let accept = body.get("accept").and_then(Value::as_bool).ok_or((
         StatusCode::BAD_REQUEST,
         "say whether to accept: {\"accept\": true} or {\"accept\": false}".to_string(),
@@ -2058,8 +2073,10 @@ fn domain_of(body: &Value) -> String {
 
 async fn code_net_allow(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Letting the sandbox reach a host")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_allow(&state.engine, &domain))
@@ -2071,8 +2088,10 @@ async fn code_net_allow(
 
 async fn code_net_forget(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Changing which hosts the sandbox may reach")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_forget(&state.engine, &domain))
@@ -2085,8 +2104,14 @@ async fn code_net_forget(
 /// Browser-transport twin of code_net_decide_rust: the HUD card's answer.
 async fn code_net_decide(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The card that decides whether a sandboxed command reaches a host it asked for. Its
+    // `project` answer writes that host into the policy, and even `once` lets the workspace
+    // out to somewhere a web page may have chosen -- so it is an approval, and a member who
+    // approves nothing does not approve this either.
+    owner_only(&caller, "Deciding whether the sandbox may reach a host")?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -2108,7 +2133,9 @@ async fn code_net_decide(
 
 async fn code_net_clear(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Clearing the sandbox's refused hosts")?;
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_clear_denied(&state.engine))
             .await
