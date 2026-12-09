@@ -29,6 +29,9 @@
      accents unchanged. */
   --text-accent: #00f0ff;
   --text-highlight: #bc47ff;
+  /* Something wrong, in every theme. theme.js overwrites it per theme through the same
+     readability pass the accents go through; this is the value before any theme paints. */
+  --text-danger: #ff4d6d;
   --glow-cyan: 0 0 15px rgba(0, 240, 255, 0.5), 0 0 30px rgba(0, 240, 255, 0.2);
   --glow-purple: 0 0 15px rgba(176, 38, 255, 0.5), 0 0 30px rgba(176, 38, 255, 0.2);
   --glow-green: 0 0 15px rgba(0, 255, 170, 0.5), 0 0 30px rgba(0, 255, 170, 0.2);
@@ -2681,6 +2684,155 @@ select,
 }
 
 .profile-device-meta { font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; font-size: 0.58rem; color: var(--text-dim); }
+
+/* Whose a device is, under its name. Not a chip: four of these in a column read as a
+   list of facts about devices, which is what they are, and a row of coloured chips in a
+   settings pane reads as a status dashboard. A shared screen is said in the accent so the
+   one device in the list that approves nothing is the one the eye lands on; a device left
+   behind by a removed member is said in the warning colour, because it is a loose end. */
+.profile-device-whose {
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.58rem;
+    color: var(--text-dim);
+    margin-top: 0.15rem;
+}
+.profile-device-whose[data-whose-kind="shared"] { color: var(--text-accent); }
+.profile-device-whose[data-whose-kind="gone"] { color: var(--text-danger); }
+
+.profile-device { /* the text half takes the slack so the menu and Revoke stay right */ }
+.profile-device > div:first-child { flex: 1 1 auto; min-width: 0; }
+.profile-device-assign { display: flex; align-items: center; flex-shrink: 0; }
+.profile-device-assign-label {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.55rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+}
+.profile-device-assign-select {
+    font-family: inherit;
+    font-size: 0.6rem;
+    color: var(--text-main);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-neon);
+    border-radius: var(--radius-control, 0.25rem);
+    padding: 0.15rem 0.3rem;
+}
+
+/* ---- Household -------------------------------------------------------------------
+   A list of people, which is a different thing from a list of permissions and is drawn
+   like one: the name first and at the size of a name, and what they may do underneath in
+   the same dim line the device rows use for their metadata. */
+.household-whoami {
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.65rem;
+    line-height: 1.5;
+    color: var(--text-accent);
+    margin-bottom: 0.6rem;
+}
+
+.household-members { display: flex; flex-direction: column; gap: 0.4rem; }
+
+.household-member {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 0.6rem;
+    border: 1px solid var(--border-neon);
+    border-radius: var(--radius-panel, 0.375rem);
+    background: var(--bg-panel-hover);
+}
+/* The owner's row does not move when somebody is added (MemoryDb::members pins it), so
+   it is worth marking: the person reading this list is looking for themselves. */
+.household-member.is-owner { border-color: var(--text-accent); }
+
+.household-member-name {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.75rem;
+    color: var(--text-main);
+    overflow-wrap: anywhere;
+}
+.household-you {
+    font-size: 0.5rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 0.05rem 0.25rem;
+    border-radius: var(--radius-control, 0.25rem);
+    background: var(--text-accent);
+    color: var(--text-on-accent, var(--bg-panel));
+}
+.household-member-meta {
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.58rem;
+    color: var(--text-dim);
+    margin-top: 0.15rem;
+}
+.household-member-actions { display: flex; gap: 0.3rem; flex-shrink: 0; }
+
+.household-add { display: flex; gap: 0.4rem; align-items: center; margin: 0.6rem 0 0.4rem; }
+.household-add input:disabled { opacity: 0.5; }
+
+.household-error {
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.6rem;
+    line-height: 1.5;
+    color: var(--text-danger);
+    margin-top: 0.4rem;
+}
+
+/* ---- Who is at a shared screen ---------------------------------------------------
+   Drawn where the mode strip is drawn, above the conversation, in both shells. Touch
+   sizes rather than settings sizes: the one screen this appears on is a screen somebody
+   is standing in front of, and a 10px name on a kitchen wall is not a button. */
+.who-here {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.9rem;
+    border-bottom: 1px solid var(--border-neon);
+    background: var(--bg-panel-hover);
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+}
+.who-here-lede {
+    font-size: 0.6rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-accent);
+}
+.who-here-names { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.who-here-name {
+    font-family: inherit;
+    font-size: 0.75rem;
+    padding: 0.3rem 0.7rem;
+    min-height: 2rem;
+    color: var(--text-main);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-neon);
+    border-radius: var(--radius-control, 0.25rem);
+    cursor: pointer;
+}
+.who-here-name:hover { border-color: var(--text-accent); }
+.who-here-name.is-here {
+    background: var(--text-accent);
+    color: var(--text-on-accent, var(--bg-panel));
+    border-color: var(--text-accent);
+}
+.who-here-note {
+    flex: 1 1 14rem;
+    font-size: 0.55rem;
+    line-height: 1.4;
+    color: var(--text-dim);
+}
 
 .profile-empty {
     font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
