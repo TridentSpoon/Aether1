@@ -58,6 +58,7 @@ mod launchers;
 mod llm;
 mod local_only;
 mod local_server;
+mod members;
 mod model_scanner;
 mod net;
 mod paths;
@@ -2139,7 +2140,9 @@ fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
 ) -> Result<serde_json::Value, String> {
-    commands::approve_action(&engine, id)
+    // The window runs on the machine itself, so whoever is at it is the owner -- the same
+    // reasoning as the loopback path in `server::CallerOf`.
+    commands::approve_action(&engine, id, &engine.db().owner().name)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2401,6 +2404,25 @@ fn vault_note_rust(
     name: String,
 ) -> Result<vault::reader::NoteView, String> {
     commands::vault_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/note.
+#[tauri::command(async)]
+fn vault_save_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    content: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_save_note(&engine, &name, &content)
+}
+
+/// Rust-native equivalent of POST /api/vault/note/undo.
+#[tauri::command(async)]
+fn vault_restore_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_restore_note(&engine, &name)
 }
 
 /// Rust-native equivalent of GET /api/vault/graph.
@@ -3953,6 +3975,8 @@ fn main() {
             allow_connector_tool_rust,
             vault_notes_rust,
             vault_note_rust,
+            vault_save_note_rust,
+            vault_restore_note_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,

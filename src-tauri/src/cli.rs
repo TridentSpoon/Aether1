@@ -2967,6 +2967,10 @@ fn how_long_ago(seconds: u64) -> String {
 fn run_devices() -> Result<String, String> {
     let auth = crate::serve_auth::open_devices()?;
     let devices = auth.list_devices();
+    // Whose each device is, said plainly: an operator who has just taken somebody out of
+    // the household wants to see which machines that left behind. The engine is built for
+    // its database alone, the same way `aether1 doctor` does it.
+    let engine = crate::build_llm_engine();
     if devices.is_empty() {
         return Ok("No devices are paired with this machine.".to_string());
     }
@@ -2981,8 +2985,9 @@ fn run_devices() -> Result<String, String> {
     );
     for device in devices {
         let ago = how_long_ago(now.saturating_sub(device.paired_at));
+        let whose = crate::members::describe_device_owner(&device.owner, engine.db());
         out.push_str(&format!(
-            "\n    {}  {}  (paired {ago})",
+            "\n    {}  {}  ({whose}, paired {ago})",
             device.id, device.label
         ));
     }

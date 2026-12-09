@@ -7,6 +7,7 @@
 // rather than holding one open across the app's lifetime -- SQLite handles that fine at
 // this traffic level, and it sidesteps any Send/Sync ceremony around a shared handle.
 
+use crate::members::{self, Authority, Member};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -265,6 +266,17 @@ impl MemoryDb {
                 last_used DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (provider, model)
             );
+            -- Who lives here. One row per person who talks to this AETHER1, with the
+            -- owner's row created by `migrate` on the first open so that there is never a
+            -- database without one. `authority` is read through
+            -- `crate::members::Authority::from_key`, which reads anything it does not
+            -- recognise as the value that can do least.
+            CREATE TABLE IF NOT EXISTS members (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                authority TEXT NOT NULL,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS provider_ledger (
                 provider TEXT PRIMARY KEY,
                 requests_left INTEGER,
@@ -306,6 +318,24 @@ impl MemoryDb {
         if !columns.iter().any(|c| c == "session_id") {
             conn.execute("ALTER TABLE action_log ADD COLUMN session_id TEXT", [])?;
         }
+
+        // The owner's row. Every database must have one -- it is what everything written
+        // before members existed belongs to, and what the loopback path resolves to -- so
+        // it is created here rather than by whichever screen first asks for a member list.
+        //
+        // `INSERT OR IGNORE` and not an existence check: two processes open this database
+        // (the window and `--serve` are separate processes, which is the whole reason
+        // serve_auth re-reads its file), and a check-then-insert between them would be a
+        // race that ends in one of them erroring on a primary key it had just been told
+        // was free.
+        conn.execute(
+            "INSERT OR IGNORE INTO members (id, name, authority) VALUES (?1, ?2, ?3)",
+            params![
+                crate::members::OWNER_ID,
+                crate::members::OWNER_DEFAULT_NAME,
+                crate::members::Authority::Owner.key()
+            ],
+        )?;
         Ok(())
     }
 
@@ -435,6 +465,119 @@ impl MemoryDb {
         )?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         Ok(())
+    }
+
+    /// Everyone who lives here, the owner first and the rest by name.
+    ///
+    /// The owner is pinned to the top rather than sorted there: a list of a household is
+    /// read by a person looking for themselves, and the one row that cannot be removed
+    /// belongs where it does not move when somebody is added.
+    pub fn members(&self) -> rusqlite::Result<Vec<Member>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, authority FROM members \
+             ORDER BY (id = ?1) DESC, name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![members::OWNER_ID], |row| {
+            Ok(Member {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                authority: Authority::from_key(&row.get::<_, String>(2)?),
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// One member by id, or nothing if no such member lives here. A device whose owner has
+    /// been removed resolves through this and gets `None`, which is what makes removing a
+    /// member take their devices' authority with them without touching the device list.
+    pub fn member(&self, id: &str) -> rusqlite::Result<Option<Member>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, authority FROM members WHERE id = ?1 LIMIT 1")?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok(Member {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                authority: Authority::from_key(&row.get::<_, String>(2)?),
+            })
+        })?;
+        rows.next().transpose()
+    }
+
+    /// The owner, who always exists -- `migrate` makes the row on the first open and
+    /// `remove_member` refuses to take it away. The fallback is for the one case left: a
+    /// database file edited by hand. Answering with a synthesised owner rather than an
+    /// error keeps a tampered database usable in read-only ways instead of making the
+    /// program refuse to start.
+    pub fn owner(&self) -> Member {
+        match self.member(members::OWNER_ID) {
+            Ok(Some(member)) => member,
+            _ => Member::owner(members::OWNER_DEFAULT_NAME),
+        }
+    }
+
+    /// Adds a member and returns them. Their authority is not an argument: a new member is
+    /// always `Member`, and raising it is a separate, deliberate act by the owner
+    /// (`set_member_authority`). Adding somebody and granting them the machine should not
+    /// be reachable in one call, even by a caller that means well.
+    pub fn add_member(&self, name: &str) -> rusqlite::Result<Member> {
+        let name = members::tidy_name(name);
+        let conn = self.connect()?;
+        // A fresh id rather than the name: a member can be renamed, and everything their
+        // conversations and memories are filed under must not move when they are.
+        let id = members::new_id();
+        conn.execute(
+            "INSERT INTO members (id, name, authority) VALUES (?1, ?2, ?3)",
+            params![id, name, Authority::Member.key()],
+        )?;
+        Ok(Member {
+            id,
+            name,
+            authority: Authority::Member,
+        })
+    }
+
+    /// Renames a member. Does not touch their id, so nothing they own moves.
+    pub fn rename_member(&self, id: &str, name: &str) -> rusqlite::Result<()> {
+        self.connect()?.execute(
+            "UPDATE members SET name = ?2 WHERE id = ?1",
+            params![id, members::tidy_name(name)],
+        )?;
+        Ok(())
+    }
+
+    /// Changes what a member may do.
+    ///
+    /// The owner's own row is left alone: there is always exactly one owner, and a call
+    /// that could demote it is a call that could leave a house with nobody who can approve
+    /// anything -- including the approval needed to put it back.
+    pub fn set_member_authority(&self, id: &str, authority: Authority) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let changed = self.connect()?.execute(
+            "UPDATE members SET authority = ?2 WHERE id = ?1",
+            params![id, authority.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Removes a member, and refuses to remove the owner.
+    ///
+    /// What this deliberately does *not* do is delete what they wrote. A conversation or a
+    /// memory is not a permission, and a call that took somebody's access away by deleting
+    /// their words would be the one mistake in this file that cannot be undone. Their rows
+    /// stay, owned by an id that no longer resolves to a member, which is exactly how an
+    /// owner who removed the wrong person puts it back.
+    pub fn remove_member(&self, id: &str) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let removed = self
+            .connect()?
+            .execute("DELETE FROM members WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
     }
 
     pub fn get_all_memories(&self) -> rusqlite::Result<Vec<MemoryEntry>> {
@@ -1144,6 +1287,129 @@ mod tests {
             std::env::temp_dir().join(format!("aether1_test_{name}_{}_{n}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         MemoryDb::open(path).expect("temp db should open")
+    }
+
+    #[test]
+    fn every_database_has_an_owner_the_moment_it_is_opened() {
+        // Nothing else works without this row: it is what the loopback path resolves to and
+        // what everything written before members existed belongs to.
+        let db = temp_db("members_owner_seeded");
+        let owner = db.owner();
+        assert_eq!(owner.id, members::OWNER_ID);
+        assert_eq!(owner.authority, Authority::Owner);
+        assert_eq!(db.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_the_same_database_twice_does_not_make_a_second_owner() {
+        // Two processes open this file -- the window and `--serve` -- and `migrate` runs on
+        // every open, so the seed has to be idempotent.
+        let db = temp_db("members_owner_once");
+        let path = db.db_path.clone();
+        let again = MemoryDb::open(&path).unwrap();
+        assert_eq!(again.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_member_can_approve_nothing_until_the_owner_says_so() {
+        let db = temp_db("members_default_authority");
+        let millie = db.add_member("Millie").unwrap();
+        assert_eq!(millie.authority, Authority::Member);
+        assert!(!millie.authority.may_approve());
+        assert!(!millie.authority.may_write_settings());
+
+        // And raising it is a separate, deliberate act.
+        assert!(db
+            .set_member_authority(&millie.id, Authority::Owner)
+            .unwrap());
+        assert_eq!(
+            db.member(&millie.id).unwrap().unwrap().authority,
+            Authority::Owner
+        );
+    }
+
+    #[test]
+    fn the_owners_own_row_cannot_be_demoted_or_removed() {
+        // A house with nobody who can approve anything cannot approve putting one back.
+        let db = temp_db("members_owner_immovable");
+        assert!(!db
+            .set_member_authority(members::OWNER_ID, Authority::Member)
+            .unwrap());
+        assert!(!db.remove_member(members::OWNER_ID).unwrap());
+        assert_eq!(db.owner().authority, Authority::Owner);
+    }
+
+    #[test]
+    fn removing_a_member_does_not_delete_what_they_wrote() {
+        // The one mistake in this file that could not be undone. Their rows stay, owned by
+        // an id that no longer resolves, which is how an owner who removed the wrong person
+        // puts them back.
+        let db = temp_db("members_removal_keeps_rows");
+        let millie = db.add_member("Millie").unwrap();
+        db.add_message("millies-chat", "user", "hello").unwrap();
+        assert!(db.remove_member(&millie.id).unwrap());
+        assert!(db.member(&millie.id).unwrap().is_none());
+        assert_eq!(db.get_messages("millies-chat", 10).unwrap().len(), 1);
+
+        // Put back under the same name; the id is new, which is the honest outcome -- it is
+        // a new member, and what the old one wrote is still there to be reassigned.
+        let again = db.add_member("Millie").unwrap();
+        assert_ne!(again.id, millie.id);
+    }
+
+    #[test]
+    fn a_renamed_member_keeps_their_id() {
+        // Everything they own is filed under the id, so a rename must not move any of it.
+        let db = temp_db("members_rename");
+        let millie = db.add_member("Millie").unwrap();
+        db.rename_member(&millie.id, "Amelia").unwrap();
+        let after = db.member(&millie.id).unwrap().unwrap();
+        assert_eq!(after.id, millie.id);
+        assert_eq!(after.name, "Amelia");
+    }
+
+    #[test]
+    fn a_name_is_tidied_on_the_way_in() {
+        let db = temp_db("members_tidy_name");
+        let member = db.add_member("  Millie \n Jones  ").unwrap();
+        assert_eq!(member.name, "Millie Jones");
+    }
+
+    #[test]
+    fn the_owner_is_listed_first_whoever_else_lives_here() {
+        // The one row that cannot be removed belongs where it does not move when somebody
+        // is added -- a list of a household is read by a person looking for themselves.
+        let db = temp_db("members_owner_first");
+        db.rename_member(members::OWNER_ID, "Trident").unwrap();
+        db.add_member("Amelia").unwrap();
+        db.add_member("Millie").unwrap();
+        let names: Vec<String> = db
+            .members()
+            .unwrap()
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, vec!["Trident", "Amelia", "Millie"]);
+    }
+
+    #[test]
+    fn an_authority_word_this_build_does_not_know_reads_as_the_weakest_one() {
+        // A row written by a later build must not read as more authority than this build
+        // can reason about. Written straight to the table, which is the only way to get
+        // such a row in.
+        let db = temp_db("members_unknown_authority");
+        let millie = db.add_member("Millie").unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE members SET authority = 'archmage' WHERE id = ?1",
+                params![millie.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.member(&millie.id).unwrap().unwrap().authority,
+            Authority::Member
+        );
     }
 
     #[test]

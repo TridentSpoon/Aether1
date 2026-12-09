@@ -4769,6 +4769,66 @@ document.addEventListener('DOMContentLoaded', () => {
        the same reason a switched-off panel gets `aether1:panels-changed`. */
     let onTerminalTabShown = null;
 
+    /* What the strip over the conversation says, and where its words come from.
+     *
+     * Nothing here decides anything. The model, the tools and the autonomy level are
+     * settled elsewhere -- by the picker, by the tool catalogue, by the effective-
+     * permissions report -- and this reads those, so the strip and the thing it reports
+     * cannot drift apart. js/modes.js turns the facts into the four phrases; this gathers
+     * them and hands them over.
+     *
+     * Cached, and painted from the cache straight away: switching mode has to feel like
+     * switching mode, not like waiting for three requests. A stale value is replaced a
+     * moment later by refreshModeFacts, and the only values on it that change without the
+     * operator doing something are ones a repaint is already hooked to. */
+    const modeFacts = {
+        settings: null,
+        brains: null,
+        tools: null,
+        codeAdvice: null,
+        codeEffective: null,
+        companionModel: '',
+    };
+
+    function paintModeStrip() {
+        if (!window.A1Modes) return;
+        /* The picker's own trigger rather than the stored setting: it already says "Auto"
+           where Auto is deciding, which is the answer to "what is about to answer" and the
+           stored model is not. Same reason currentModelLabel reads it for the other
+           window. */
+        modeFacts.companionModel = currentModelLabel();
+        /* Already in hand, so it is read rather than fetched: the picker's payload is
+           where local-only mode is visible without a setting to read, since the
+           environment can force it on. */
+        modeFacts.brains = brainState.data || null;
+        window.A1Modes.paint(modeFacts);
+    }
+
+    /* Reads what the mode in force needs, and nothing else: asking the coding model which
+       model it is while the operator is in Chat is a request nobody asked for. */
+    async function refreshModeFacts() {
+        if (!window.A1Modes) return;
+        const mode = window.A1Modes.active();
+        try {
+            if (mode === 'conversation') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.tools = IS_TAURI
+                    ? await tauriInvoke('get_tools_rust')
+                    : await toolsApi('/api/tools');
+            } else if (mode === 'code') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.codeAdvice = await fetchCodeAdvice();
+                modeFacts.codeEffective = await refreshCodeEffective();
+            }
+        } catch (e) {
+            /* The strip keeps whatever it last knew rather than blanking. A line that
+               empties itself when a request fails reads as "no tools, no permissions",
+               which is the opposite of what an unanswered question means. */
+            console.warn('[AETHER1] could not refresh what this mode brings:', e);
+        }
+        paintModeStrip();
+    }
+
     function switchChatTab(which) {
         /* A view the operator has switched off is not somewhere anything may send
            them -- not the sidebar, not the menu, not sendToTerminal, not a remembered
@@ -4785,14 +4845,34 @@ document.addEventListener('DOMContentLoaded', () => {
             view.classList.toggle('hidden', !mine);
             view.classList.toggle('flex', mine);
         });
+        /* Which mode is in force, which is not the same question as which view is on
+           screen. Opening a shelf -- Notes, Activity, whatever the work left behind --
+           does not take you out of Code, so the mode it leaves behind stays lit and the
+           strip goes on saying what is about to answer. Only a mode changes the mode. */
+        const before = window.A1Modes ? window.A1Modes.active() : null;
+        if (window.A1Modes && window.A1Modes.isMode(which)) window.A1Modes.setActive(which);
+        const live = window.A1Modes ? window.A1Modes.active() : null;
+
         document.querySelectorAll('.chat-tab').forEach(tab => {
-            const mine = tab.getAttribute('data-chat-tab') === which;
+            const id = tab.getAttribute('data-chat-tab');
+            const mine = id === which;
             tab.setAttribute('aria-selected', mine ? 'true' : 'false');
             tab.classList.toggle('text-cyan-300', mine);
             tab.classList.toggle('border-cyan-400', mine);
             tab.classList.toggle('text-slate-400', !mine);
             tab.classList.toggle('border-transparent', !mine);
+            // Lit, but not the view you are looking at: the mode you will be back in.
+            tab.classList.toggle('mode-live', !mine && id === live);
         });
+        /* Paint from what is already known so the switch is instant, then go and check.
+           Only a change of mode is worth three requests; opening a shelf is not. */
+        paintModeStrip();
+        if (live && live !== before) refreshModeFacts();
+        /* The sidebar draws the same eight views, so it is painted from here rather than
+           left to each caller: the two that switch the view without touching it -- the
+           terminal hand-off and the code panel's own "open this in Code" -- used to leave
+           the sidebar pointing at the view you had left. */
+        paintStudioNav(which);
         if (which === 'terminal') {
             if (typeof onTerminalTabShown === 'function') onTerminalTabShown();
         }
@@ -10718,20 +10798,23 @@ document.addEventListener('DOMContentLoaded', () => {
     function brainTriggerLabel() {
         const name = document.getElementById('studio-model-name');
         if (!name) return;
+        name.textContent = brainTriggerWords();
+        // The strip reads this trigger, so it is repainted from here rather than from
+        // every place that could change which model is answering.
+        paintModeStrip();
+    }
+
+    function brainTriggerWords() {
         const data = brainState.data;
-        if (!data) {
-            name.textContent = 'Model — could not ask';
-            return;
-        }
+        if (!data) return 'Model — could not ask';
         if (brainAutoOn()) {
             // What is answering is a decision, not a model, and saying the model it last
             // fell back to would be the trigger quietly disagreeing with the row that is
             // lit inside the popover.
-            name.textContent = 'Auto';
-            return;
+            return 'Auto';
         }
         const current = data.current || {};
-        name.textContent = current.model || current.provider || 'Select model';
+        return current.model || current.provider || 'Select model';
     }
 
     function renderBrainPopover() {
@@ -10982,6 +11065,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!response.ok) throw new Error((await response.text()) || 'Could not save that.');
         }
         if (studio.settings) studio.settings[key] = value;
+        /* Several of these are on the mode strip -- the tool switch, the web switch, the
+           two coding grants, the project folder. A strip that still says "22 tools" after
+           the tools were turned off is worse than no strip. */
+        refreshModeFacts();
     }
 
     /* ---- the chips under the box ---------------------------------------------- */
@@ -11159,8 +11246,13 @@ document.addEventListener('DOMContentLoaded', () => {
     /* ---- the sidebar ---------------------------------------------------------- */
 
     function paintStudioNav(which) {
+        const live = window.A1Modes ? window.A1Modes.active() : null;
         document.querySelectorAll('[data-studio-nav]').forEach((btn) => {
-            btn.setAttribute('aria-current', btn.getAttribute('data-studio-nav') === which ? 'true' : 'false');
+            const id = btn.getAttribute('data-studio-nav');
+            btn.setAttribute('aria-current', id === which ? 'true' : 'false');
+            // Same rule as the tab strip: the mode you are in stays lit while you glance
+            // at a shelf, because you have not left it.
+            btn.classList.toggle('mode-live', id !== which && id === live);
         });
     }
 
@@ -14666,6 +14758,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // operator sees that there is still no folder: naming one here has to make
             // that line go away without reopening the panel.
             refreshCodeWorkspaceNote();
+            // And the strip over the conversation. This panel writes its fields straight
+            // through rather than through writeStoredSetting, so the repaint hung off
+            // that one never fires here -- and the tool switch, the two coding grants,
+            // the project folder and local-only mode are all on that line.
+            refreshModeFacts();
             // And the two brain pickers. A provider chosen here, a key pasted here or an
             // endpoint corrected here all change what they should be offering, and the
             // one in the chat row is in view the moment this panel closes.
@@ -15036,6 +15133,22 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('aether-settings-section', (event) => {
         if (event.detail === 'connectors') loadConnectors();
     });
+    const noteEditor = document.getElementById('note-editor');
+    const noteSaveStatus = document.getElementById('note-save-status');
+    const noteLinked = document.getElementById('note-linked');
+    const btnNoteEdit = document.getElementById('btn-note-edit');
+    const btnNoteSave = document.getElementById('btn-note-save');
+    const btnNoteCancel = document.getElementById('btn-note-cancel');
+    const btnNoteUndo = document.getElementById('btn-note-undo');
+
+    /* The note on screen and the text it had when it was opened. The second is what
+       Cancel goes back to, and what tells Save there is nothing to do. */
+    let openNoteName = '';
+    let openNoteText = '';
+    let editingNote = false;
+    /* The note whose last save can still be taken back, or '' for none. One note at a
+       time, because the stash on the other side is one note at a time. */
+    let undoableNote = '';
 
     async function fetchNotes() {
         if (IS_TAURI) return tauriInvoke('vault_notes_rust');
@@ -15048,6 +15161,28 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('vault_note_rust', { name });
         const res = await apiFetch(`/api/vault/note?name=${encodeURIComponent(name)}`);
         if (!res.ok) throw new Error(res.status === 404 ? 'no such note' : `status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveNote(name, content) {
+        if (IS_TAURI) return tauriInvoke('vault_save_note_rust', { name, content });
+        const res = await apiFetch('/api/vault/note', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, content }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function undoNoteSave(name) {
+        if (IS_TAURI) return tauriInvoke('vault_restore_note_rust', { name });
+        const res = await apiFetch('/api/vault/note/undo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
     }
 
@@ -15230,10 +15365,58 @@ document.addEventListener('DOMContentLoaded', () => {
         notesBacklinks.classList.add('hidden');
     }
 
+    /* Which of the two faces the note is showing, and which buttons go with it. Kept in
+       one place because every way out of the editor -- Save, Cancel, following a link,
+       leaving the tab -- has to put all five back the same way, and five toggles spread
+       across five handlers is how one of them ends up stuck on. */
+    function setNoteEditing(on) {
+        editingNote = on;
+        notesBody.classList.toggle('hidden', on);
+        noteEditor.classList.toggle('hidden', !on);
+        btnNoteEdit.classList.toggle('hidden', on || !openNoteName);
+        btnNoteSave.classList.toggle('hidden', !on);
+        btnNoteCancel.classList.toggle('hidden', !on);
+        /* Undo belongs to a note, not to the pane: it shows only on the note whose save
+           it would take back, and never while that note is being edited again. */
+        btnNoteUndo.classList.toggle('hidden', on || !openNoteName || undoableNote !== openNoteName);
+        if (on) noteEditor.focus();
+    }
+
+    function showNoteStatus(message, tone) {
+        noteSaveStatus.textContent = message || '';
+        noteSaveStatus.className = message
+            ? `text-[10px] font-mono ${tone === 'bad' ? 'text-red-300' : 'text-emerald-300'}`
+            : 'hidden text-[10px] font-mono';
+    }
+
     async function openNote(name) {
         notesTitle.textContent = name;
         try {
             const view = await fetchNote(name);
+            openNoteName = name;
+            openNoteText = view.text;
+            /* The vault knows whether a save on this note can still be taken back, and it
+               knows across a restart; what this page happens to have done does not. */
+            undoableNote = view.undoable ? name : '';
+            /* A note too big to show in full is a note we must not let anyone save from
+               here: the textarea would hold the part we were given and Save would write
+               it over the whole file. */
+            /* A symlink the operator placed is followed like any other note, and saying
+               where it goes is the only warning they get that Save writes outside the
+               folder they are looking at. */
+            if (view.linked) {
+                noteLinked.textContent = `This note is a link to ${view.linked} — editing it writes there.`;
+                noteLinked.classList.remove('hidden');
+            } else {
+                noteLinked.textContent = '';
+                noteLinked.classList.add('hidden');
+            }
+            btnNoteEdit.disabled = !!view.truncated;
+            btnNoteEdit.title = view.truncated
+                ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
+                : '';
+            setNoteEditing(false);
+            showNoteStatus('');
             renderMarkdown(notesBody, view.text, (target) => {
                 /* A link the note names but nobody has written yet resolves to nothing.
                    Say so rather than opening an empty page or failing silently. */
@@ -15292,6 +15475,66 @@ document.addEventListener('DOMContentLoaded', () => {
         btnNotesBack.classList.toggle('hidden', noteTrail.length === 0);
     });
 
+    btnNoteEdit.addEventListener('click', () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        noteEditor.value = openNoteText;
+        showNoteStatus('');
+        setNoteEditing(true);
+    });
+
+    btnNoteCancel.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        setNoteEditing(false);
+        showNoteStatus('');
+    });
+
+    btnNoteSave.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        const content = noteEditor.value;
+        /* Nothing typed is not a save. Writing the same bytes back would spend the undo
+           stash on a no-op, which is how an Undo button ends up unable to undo the edit
+           anyone actually wanted back. */
+        if (content === openNoteText) {
+            setNoteEditing(false);
+            showNoteStatus('Nothing changed.');
+            return;
+        }
+        btnNoteSave.disabled = true;
+        try {
+            await saveNote(openNoteName, content);
+            /* Re-read rather than re-render what was typed: the links and backlinks the
+               reader draws come from the note as the vault now parses it, and showing
+               the text we sent would show them as they were a moment ago. */
+            await openNote(openNoteName);
+            showNoteStatus(
+                undoableNote ? 'Saved. Undo puts back what was there.' : 'Saved.',
+            );
+            /* The list carries each note's size and age, and both just changed. */
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not save: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteSave.disabled = false;
+        }
+    });
+
+    btnNoteUndo.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        btnNoteUndo.disabled = true;
+        try {
+            await undoNoteSave(openNoteName);
+            await openNote(openNoteName);
+            showNoteStatus('Put back.');
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not undo: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteUndo.disabled = false;
+        }
+    });
+
     /* Typing runs the same search the companion uses on the vault, so what you find here
        is what it would have found. Debounced: every keystroke scanning the folder would
        make a big vault feel broken. */
@@ -15313,6 +15556,12 @@ document.addEventListener('DOMContentLoaded', () => {
         showReaderView();
         notesSearch.value = '';
         noteTrail = [];
+        /* No note is open yet, so neither is the editor and neither are its buttons. */
+        openNoteName = '';
+        openNoteText = '';
+        setNoteEditing(false);
+        showNoteStatus('');
+        noteLinked.classList.add('hidden');
         btnNotesBack.classList.add('hidden');
         try {
             renderNoteList(await fetchNotes());
@@ -15337,8 +15586,9 @@ document.addEventListener('DOMContentLoaded', () => {
     /* vault", and answering the first by scrolling a list looking for a    */
     /* marker is how you end up not asking it.                              */
     /*                                                                      */
-    /* Read-only, like the reader: a note is changed through the tools,     */
-    /* behind the consent path, with a way back.                            */
+    /* Clicking one opens it in that reader, where it can now also be      */
+    /* edited -- these four are the notes where a stray line changes every  */
+    /* answer, so they are the ones worth being able to correct yourself.   */
     /* -------------------------------------------------------------------- */
 
     const memoriesList = document.getElementById('memories-list');
@@ -17023,6 +17273,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    // The window opens in Chat, so the strip has to say what Chat brings before anybody
+    // presses anything. Not awaited: a line over the conversation is not worth holding
+    // the rest of the start-up for.
+    refreshModeFacts();
     initFlowMode();
     initSpriteListenBridge();
     runVoiceStartupSelfTest();

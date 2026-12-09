@@ -17,6 +17,49 @@
  */
 const SENTENCE_GAP_MS = 140;
 
+/**
+ * How long a finished clip's graph node and blob URL are kept alive after `ended`.
+ *
+ * `ended` is the element's own clock saying it has handed over its last sample, and in
+ * WebKitGTK that clock runs ahead of what the sink has actually played -- the same offset
+ * that made clips *begin* part-way in before playClip waited for `loadeddata` (measured at
+ * 0.56 to 1.11 seconds). Tearing a clip down on `ended` therefore destroys audio that is
+ * still on its way to the speakers, which is the end of a sentence going missing. The
+ * floor here is above the largest offset measured; drainWindow widens it when the context
+ * reports a latency of its own.
+ */
+const CLIP_DRAIN_MS = 1200;
+
+/**
+ * How long the analyser has to read quiet before a clip counts as finished playing, and
+ * the longest the wait for that can take. See waitForTail: this is what decides when the
+ * *next* sentence may start, so the figures are a compromise between never talking over
+ * the tail of a sentence and not leaving a hole between two of them.
+ */
+const TAIL_SILENCE_MS = 100;
+const TAIL_WAIT_CAP_MS = 2500;
+
+/**
+ * What counts as audible. A byte frequency bin sits at 0-255, and real decoded audio --
+ * even a quiet word -- clears a few counts somewhere across the spectrum, so this only
+ * reads as quiet on genuine silence (a muted device, an empty clip, a pipeline that
+ * produced nothing). playClip uses it to tell a clip that was heard from one that was not.
+ */
+const TAIL_SIGNAL_THRESHOLD = 2;
+
+/**
+ * How far a time-domain sample has to sit from the midpoint (128) to count as sound.
+ *
+ * waitForTail reads the waveform rather than the spectrum because the analyser smooths its
+ * frequency data -- `smoothingTimeConstant` defaults to 0.8 -- and that smoothing keeps
+ * bins above any useful threshold for most of a second after the audio has actually
+ * stopped. Driven in Chromium, a spectrum-based wait put 1,018 ms between every pair of
+ * sentences where the waveform-based one puts the 140 ms it should. The waveform is not
+ * smoothed, so silence reads as silence immediately; the clips Aether1 plays end in exact
+ * digital silence (see pad_wav), which is 128 in every sample.
+ */
+const TAIL_WAVEFORM_THRESHOLD = 1;
+
 class VoiceAudioEngine {
     constructor() {
         this.audioCtx = null;
@@ -40,6 +83,13 @@ class VoiceAudioEngine {
         // disconnected when the clip is done instead of being left live for the life of the
         // page (one per sentence spoken adds up over a conversation).
         this.currentSource = null;
+        // Clips whose element has said `ended` but whose last samples may still be in
+        // flight: their node stays connected and their blob stays alive for a drain
+        // window. See retire.
+        this.draining = [];
+        // Scratch buffer for the waveform waitForTail reads. Allocated on first use,
+        // because the analyser decides its size. See tailWaveform.
+        this.tailArray = null;
 
         this.onStateChange = null;
         this.onAudioFrequency = null;
@@ -129,7 +179,10 @@ class VoiceAudioEngine {
                     // sentences. Drop the clip and carry on with this reply's own.
                     console.warn('a sentence could not be played', e);
                 } finally {
-                    VoiceAudioEngine.releaseClip(url);
+                    // Not revoked here: in the desktop app this is a blob the element may
+                    // still be reading from, because `ended` is ahead of the sound that
+                    // has actually been played. See retire and CLIP_DRAIN_MS.
+                    this.retire({ url });
                 }
                 // Something else is on the speaker right now (a Replay button, the voice
                 // test, an avatar tap): the rest of this reply is no longer what should be
@@ -190,13 +243,123 @@ class VoiceAudioEngine {
      */
     releaseCurrentSource() {
         if (!this.currentSource) return;
-        try {
-            this.currentSource.disconnect();
-        } catch (e) {
-            // Already disconnected, or a context that has gone away -- either way there is
-            // nothing left to release.
-        }
+        this.retire({ source: this.currentSource });
         this.currentSource = null;
+    }
+
+    /**
+     * How long to leave a finished clip connected before disconnecting it.
+     *
+     * `outputLatency` is the context's own estimate of how far behind the speakers are;
+     * where a backend reports it, trust it over the floor and add a margin, because the
+     * floor was measured on one machine and one audio backend.
+     */
+    drainWindow() {
+        const ctx = this.audioCtx;
+        const reported = ctx ? Number(ctx.outputLatency || ctx.baseLatency || 0) : 0;
+        const fromLatency = Number.isFinite(reported) ? reported * 1000 + 500 : 0;
+        return Math.min(4000, Math.max(CLIP_DRAIN_MS, fromLatency));
+    }
+
+    /**
+     * Hands a finished clip's node and blob over to be released later rather than now.
+     *
+     * A disconnected MediaElementAudioSourceNode has no output, and a revoked blob URL is
+     * bytes the element can no longer read -- do either while the tail of the sentence is
+     * still draining and the sentence audibly stops short. Deferring costs one connected
+     * node summing zeroes for a second or so, which is what the leak fix this replaces was
+     * worth in the first place.
+     *
+     * A deliberate cut is not affected: what silences a clip is `pause()`, which
+     * cutCurrentClip still does at once. Only the clearing up waits.
+     */
+    retire(entry) {
+        if (!entry || (!entry.source && !entry.url)) return;
+        const release = () => {
+            const at = this.draining.indexOf(entry);
+            if (at !== -1) this.draining.splice(at, 1);
+            clearTimeout(entry.timer);
+            if (entry.source) {
+                try {
+                    entry.source.disconnect();
+                } catch (e) {
+                    // Already disconnected, or a context that has gone away -- either way
+                    // there is nothing left to release.
+                }
+                entry.source = null;
+            }
+            if (entry.url) {
+                VoiceAudioEngine.releaseClip(entry.url);
+                entry.url = null;
+            }
+        };
+        entry.release = release;
+        entry.timer = setTimeout(release, this.drainWindow());
+        this.draining.push(entry);
+        // A long reply must not keep a node per sentence connected merely because the
+        // timers have not come round yet: past a couple in flight, the oldest has
+        // certainly been heard.
+        while (this.draining.length > 3) {
+            this.draining[0].release();
+        }
+    }
+
+    /** The scratch buffer waitForTail reads the waveform into, one per engine. */
+    tailWaveform() {
+        const want = this.analyser ? this.analyser.fftSize : 128;
+        if (!this.tailArray || this.tailArray.length !== want) {
+            this.tailArray = new Uint8Array(want);
+        }
+        return this.tailArray;
+    }
+
+    /**
+     * Waits until the clip that has just reported `ended` has actually been heard.
+     *
+     * `ended` is the element's clock, and in WebKitGTK that clock is ahead of the audio:
+     * the element has handed its samples over, but the graph has not been pulled for them
+     * yet, so up to a second of the sentence is still to come. Starting the next sentence
+     * on `ended` therefore talks over the end of this one -- which is what "it cuts its own
+     * voice off" sounds like from the outside.
+     *
+     * The analyser is the one thing here that sees the samples as the graph pulls them, so
+     * it, not a timer, is what says when the tail is through. A backend whose clock is
+     * honest reads quiet immediately and waits only TAIL_SILENCE_MS.
+     */
+    waitForTail(claim) {
+        const started = Date.now();
+        let lastSound = started;
+        return new Promise((resolve) => {
+            const tick = () => {
+                // Something else has taken the speaker: there is nothing left to protect,
+                // and whoever cut this clip is waiting on it.
+                if (claim !== this.playClaim) return resolve('cut');
+                if (this.analyser) {
+                    const wave = this.tailWaveform();
+                    this.analyser.getByteTimeDomainData(wave);
+                    let heard = false;
+                    for (let i = 0; i < wave.length; i++) {
+                        if (Math.abs(wave[i] - 128) > TAIL_WAVEFORM_THRESHOLD) {
+                            heard = true;
+                            break;
+                        }
+                    }
+                    if (heard) lastSound = Date.now();
+                    // The avatar keeps its mouth moving for as long as something is
+                    // audible, rather than dropping on the element's say-so.
+                    if (this.onAudioFrequency) {
+                        this.analyser.getByteFrequencyData(this.dataArray);
+                        this.onAudioFrequency(this.dataArray);
+                    }
+                }
+                const now = Date.now();
+                if (now - lastSound >= TAIL_SILENCE_MS) return resolve('drained');
+                // A backend that never reads quiet must not hold up the rest of the reply.
+                if (now - started >= TAIL_WAIT_CAP_MS) return resolve('capped');
+                setTimeout(tick, 20);
+            };
+            tick();
+        });
     }
 
     /** A plain delay, used for the beat between two sentences of one reply. */
@@ -461,11 +624,7 @@ class VoiceAudioEngine {
 
             let signalDetected = false;
             let playbackError = null;
-            // A byte frequency bin sits at 0-255; real decoded audio -- even a quiet
-            // sentence -- clears a few counts somewhere across the spectrum, so this
-            // threshold only fails to trip on genuine silence (a muted device, an empty
-            // clip, a pipeline that produced nothing).
-            const SIGNAL_THRESHOLD = 2;
+            const SIGNAL_THRESHOLD = TAIL_SIGNAL_THRESHOLD;
 
             if (this.audioCtx && this.analyser) {
                 try {
@@ -536,21 +695,43 @@ class VoiceAudioEngine {
                    left connected to one node rather than one per sentence, which is all the
                    leak fix needed; a node that has stopped being pulled costs a summed zero,
                    and the silence cost a sentence. */
-                // Mid-queue, the next clip is about to start: staying SPEAKING keeps the
-                // avatar steady across the seam. enqueueTTS emits IDLE when it drains.
-                if (!this.ttsQueue.length) {
-                    if (this.onStateChange) this.onStateChange('IDLE');
-                    if (this.onAudioFrequency) this.onAudioFrequency(new Uint8Array(64));
+                const report = () => {
+                    // Mid-queue, the next clip is about to start: staying SPEAKING keeps
+                    // the avatar steady across the seam. enqueueTTS emits IDLE when it
+                    // drains.
+                    //
+                    // The claim check is what the wait below made necessary: reporting is
+                    // no longer synchronous with `ended`, so a Replay, the voice test or an
+                    // avatar tap can take the speaker in between -- and it has already set
+                    // SPEAKING for its own clip by the time this runs. Saying IDLE here
+                    // would blank the avatar and the frequency readout while that clip is
+                    // still talking. A cut that left the speaker free is reported by
+                    // enqueueTTS's own IDLE, which tests `currentAudio` for exactly this.
+                    if (!this.ttsQueue.length && claim === this.playClaim) {
+                        if (this.onStateChange) this.onStateChange('IDLE');
+                        if (this.onAudioFrequency) this.onAudioFrequency(new Uint8Array(64));
+                    }
+                    resolve({
+                        played: !playbackError,
+                        error: playbackError,
+                        signalDetected: this.analyser ? signalDetected : null,
+                        // Settled by a cut rather than by the clip running out: whoever is
+                        // working through a queue should stop instead of playing the next
+                        // sentence over the clip that just took the speaker.
+                        superseded: claim !== this.playClaim,
+                    });
+                };
+
+                // Nothing left to wait for when the clip was cut, failed to play, or there
+                // is no analyser to ask -- and a cut in particular has someone waiting on
+                // this promise to get the speaker back.
+                if (playbackError || claim !== this.playClaim || !this.analyser) {
+                    report();
+                    return;
                 }
-                resolve({
-                    played: !playbackError,
-                    error: playbackError,
-                    signalDetected: this.analyser ? signalDetected : null,
-                    // Settled by a cut rather than by the clip running out: whoever is
-                    // working through a queue should stop instead of playing the next
-                    // sentence over the clip that just took the speaker.
-                    superseded: claim !== this.playClaim,
-                });
+                // Otherwise `ended` is only the element's opinion; hold the turn until the
+                // tail has actually been heard. See waitForTail.
+                this.waitForTail(claim).then(report);
             };
 
             this.settleCurrent = finish;
