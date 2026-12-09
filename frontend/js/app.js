@@ -14830,6 +14830,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const noteEditor = document.getElementById('note-editor');
     const noteSaveStatus = document.getElementById('note-save-status');
+    const noteLinked = document.getElementById('note-linked');
     const btnNoteEdit = document.getElementById('btn-note-edit');
     const btnNoteSave = document.getElementById('btn-note-save');
     const btnNoteCancel = document.getElementById('btn-note-cancel');
@@ -15095,6 +15096,16 @@ document.addEventListener('DOMContentLoaded', () => {
             /* A note too big to show in full is a note we must not let anyone save from
                here: the textarea would hold the part we were given and Save would write
                it over the whole file. */
+            /* A symlink the operator placed is followed like any other note, and saying
+               where it goes is the only warning they get that Save writes outside the
+               folder they are looking at. */
+            if (view.linked) {
+                noteLinked.textContent = `This note is a link to ${view.linked} — editing it writes there.`;
+                noteLinked.classList.remove('hidden');
+            } else {
+                noteLinked.textContent = '';
+                noteLinked.classList.add('hidden');
+            }
             btnNoteEdit.disabled = !!view.truncated;
             btnNoteEdit.title = view.truncated
                 ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
@@ -15245,6 +15256,7 @@ document.addEventListener('DOMContentLoaded', () => {
         openNoteText = '';
         setNoteEditing(false);
         showNoteStatus('');
+        noteLinked.classList.add('hidden');
         btnNotesBack.classList.add('hidden');
         try {
             renderNoteList(await fetchNotes());
