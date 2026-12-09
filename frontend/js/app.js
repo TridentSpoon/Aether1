@@ -4777,6 +4777,7 @@ document.addEventListener('DOMContentLoaded', () => {
      * operator doing something are ones a repaint is already hooked to. */
     const modeFacts = {
         settings: null,
+        brains: null,
         tools: null,
         codeAdvice: null,
         codeEffective: null,
@@ -4790,6 +4791,10 @@ document.addEventListener('DOMContentLoaded', () => {
            stored model is not. Same reason currentModelLabel reads it for the other
            window. */
         modeFacts.companionModel = currentModelLabel();
+        /* Already in hand, so it is read rather than fetched: the picker's payload is
+           where local-only mode is visible without a setting to read, since the
+           environment can force it on. */
+        modeFacts.brains = brainState.data || null;
         window.A1Modes.paint(modeFacts);
     }
 
@@ -14747,6 +14752,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // operator sees that there is still no folder: naming one here has to make
             // that line go away without reopening the panel.
             refreshCodeWorkspaceNote();
+            // And the strip over the conversation. This panel writes its fields straight
+            // through rather than through writeStoredSetting, so the repaint hung off
+            // that one never fires here -- and the tool switch, the two coding grants,
+            // the project folder and local-only mode are all on that line.
+            refreshModeFacts();
             // And the two brain pickers. A provider chosen here, a key pasted here or an
             // endpoint corrected here all change what they should be offering, and the
             // one in the chat row is in view the moment this panel closes.

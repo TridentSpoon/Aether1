@@ -62,13 +62,25 @@
             ? catalog.always_allowed.length
             : 0;
 
+        /* Local-only mode is the stronger of the two things that stop a turn leaving this
+           machine, and it is not a tool switch: `search_web` and `fetch_url` are still in
+           the catalogue and still counted, and they refuse at the egress gate instead. A
+           line that counted them without saying so would overstate what Chat can reach in
+           exactly the mode an operator turned on to be sure of it. Read from the brain
+           picker's own payload rather than the stored setting, because the environment can
+           force the mode on without a row to read (local_only::env_forced). */
+        const brains = facts.brains || null;
+        const localOnly = !!(brains && brains.local_only);
+
         let tools = 'off';
         if (on && list.length) {
             tools = `${list.length} available`;
             if (mutating) tools += `, ${plural(mutating, 'of them changes', 'of them change')} things`;
-            /* The web switch earns words rather than a number: it is the one that decides
-               whether a turn can leave this machine at all. */
-            if (settings.web_search_enabled === false) tools += ', no web';
+            /* The switches that decide whether a turn can leave this machine earn words
+               rather than a number. Local-only is said instead of "no web", not as well:
+               it is the wider statement and it is true of every tool, not two of them. */
+            if (localOnly) tools += ', nothing leaves this machine';
+            else if (settings.web_search_enabled === false) tools += ', no web';
         } else if (on) {
             tools = 'on';
         }
@@ -81,12 +93,19 @@
             acting = 'reads only';
         }
 
-        return {
-            model: facts.companionModel || 'no model chosen',
-            tools,
-            acting,
-            where: '',
-        };
+        /* The picker shows a configured cloud provider while local-only refuses it --
+           deliberately, so that somebody who set Claude up can see why they cannot pick
+           it -- and the trigger this strip reads says its name either way. Repeating that
+           name here as the model that will answer would be this line telling the same
+           half-truth the bar was built to stop, so it carries the reason. */
+        const chosen = (brains && brains.current) || {};
+        const cloudChosen = localOnly
+            && Array.isArray(brains.online)
+            && brains.online.some((entry) => entry && entry.provider === chosen.provider);
+        let model = facts.companionModel || 'no model chosen';
+        if (cloudChosen) model += ' — blocked by local-only mode';
+
+        return { model, tools, acting, where: '' };
     }
 
     /* What Code brings. Everything here comes out of the effective-permissions report,
