@@ -66,6 +66,18 @@ pub struct NoteView {
     /// Notes that link *here*. Obsidian's backlinks pane, and the reason a note is worth
     /// reading in a graph rather than as a list.
     pub backlinks: Vec<String>,
+    /// Where this note really lives, when it is a symlink: the path it points at.
+    ///
+    /// `None` for an ordinary note, which is nearly all of them. Shown in the pane because
+    /// editing a link writes through to wherever it goes, and that is worth seeing first.
+    pub linked: Option<String>,
+    /// Whether the last save from the editor can still be taken back.
+    ///
+    /// Read from disk rather than remembered by the pane, because the stash outlives the
+    /// page: close the window after a save, come back tomorrow, and the edit is still one
+    /// click from being undone. A button that knew only what this session had done would
+    /// quietly stop offering something that is still perfectly possible.
+    pub undoable: bool,
 }
 
 /// A `[[wiki link]]`, and whether it goes anywhere.
@@ -144,16 +156,55 @@ pub fn notes(db: &MemoryDb) -> Vec<NoteSummary> {
     out
 }
 
+/// Where a note's text really lives, when that is not where its name says.
+///
+/// Two shapes, and the first version of this caught one. A note that is itself a symlink is
+/// plain from `symlink_metadata` on its own path. A note sitting inside a **symlinked
+/// folder** is not: `symlink_metadata` follows the parent directories and reports an
+/// ordinary file, so an operator editing `research/rag.md` through a folder link was told
+/// nothing at all, while the save went to a file outside their vault. Found by review on
+/// #328, and it matters more than a missing label: the notice is the only thing standing
+/// between following the operator's own links and surprising them with where the write
+/// landed.
+///
+/// Asking the filesystem where the path actually lands answers both shapes. The note's own
+/// link is still reported in the operator's own spelling, because that is what they wrote;
+/// a folder link is reported as the resolved file, because there is no spelling of it to
+/// quote.
+fn linked_destination(root: &Path, path: &Path) -> Option<String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return std::fs::read_link(path)
+                .ok()
+                .map(|target| target.to_string_lossy().to_string());
+        }
+    }
+
+    let real = path.canonicalize().ok()?;
+    let inside = root.canonicalize().ok()?;
+    if real.starts_with(&inside) {
+        return None;
+    }
+    Some(real.to_string_lossy().to_string())
+}
+
 /// Opens one note.
 pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     let root = super::vault_path(db);
     let path = super::resolve_note(db, name)?;
 
-    // `resolve_note` has already refused the dangerous *shapes* of a path. This refuses the
-    // dangerous destinations: a symlink inside the vault pointing anywhere else resolves to
-    // a name outside it, and `note_in_vault` compares both sides canonicalised.
+    // `resolve_note` has already refused the dangerous *shapes* of a path, and the rule it
+    // states is the whole check: a name that stays inside the vault by spelling is followed
+    // wherever the operator's own links point. This used to refuse a destination outside
+    // the root, which made the one pane that opens a note the only part of the vault that
+    // could not -- the list, the graph, search, the related index and the system prompt all
+    // followed the link and showed the note.
     let name = super::note_in_vault(db, &path)
         .ok_or_else(|| format!("{name} is not a note in this vault"))?;
+
+    // Where it is a link, say so: a note whose text lives somewhere else is worth knowing
+    // about before you edit it, and it is the only visible sign that the folder has one.
+    let linked = linked_destination(&root, &path);
 
     let bytes = std::fs::read(&path).map_err(|e| format!("could not read {name}: {e}"))?;
     let truncated = bytes.len() > MAX_NOTE_BYTES;
@@ -188,6 +239,8 @@ pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     backlinks.sort();
 
     Ok(NoteView {
+        linked,
+        undoable: super::has_undo(db, &name),
         name,
         text,
         truncated,
@@ -408,18 +461,72 @@ mod tests {
         }
     }
 
-    /// A symlink is the case a path check cannot catch on shape alone: `link.md` is a
-    /// perfectly ordinary relative name, and it is the destination that is the problem.
+    /// A symlink the operator put in their vault is followed, and the pane is told it is one.
+    ///
+    /// This test used to assert the opposite, and the reversal is the point of the rule in
+    /// `resolve_note`: everything else in the vault already followed these links -- the
+    /// list, the graph, search, the related index and the system prompt -- so refusing here
+    /// did not keep anything out, it only made the one pane that opens a note unable to
+    /// open this one. A name that climbs out by its own spelling is still refused, which is
+    /// what `nothing_outside_the_vault_can_be_opened` covers.
     #[cfg(unix)]
     #[test]
-    fn a_symlink_pointing_out_of_the_vault_is_refused() {
+    fn a_symlink_the_operator_placed_is_followed_and_named_as_one() {
         let (db, root) = fixture("symlink");
-        let secret = root.parent().unwrap().join("secret.md");
-        std::fs::write(&secret, "the passphrase is hunter2").unwrap();
-        std::os::unix::fs::symlink(&secret, root.join("link.md")).unwrap();
+        let elsewhere = root.parent().unwrap().join("elsewhere.md");
+        std::fs::write(&elsewhere, "# Elsewhere\n\nKept in another folder.\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("link.md")).unwrap();
 
-        let err = read(&db, "link.md").unwrap_err();
-        assert!(err.contains("not a note in this vault"), "{err}");
+        let view = read(&db, "link.md").expect("the operator's own link opens");
+        assert!(view.text.contains("Kept in another folder."));
+        assert_eq!(
+            view.linked.as_deref(),
+            Some(elsewhere.to_string_lossy().as_ref()),
+            "the pane is told where the note really lives"
+        );
+
+        // A note that is not a link says nothing about one.
+        assert_eq!(read(&db, "profile.md").unwrap().linked, None);
+    }
+
+    /// A folder symlinked into the vault behaves like a folder in it, which is how people
+    /// actually organise: one shared research folder, linked into the vault.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_lists_and_opens_like_any_other() {
+        let (db, root) = fixture("symlink_dir");
+        let shared = root.parent().unwrap().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("rag.md"), "# RAG\n\nSee [[profile]].\n").unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("research")).unwrap();
+
+        assert!(
+            notes(&db).iter().any(|n| n.name == "research/rag.md"),
+            "the walker already listed it"
+        );
+        let view = read(&db, "research/rag.md").expect("and now it opens");
+        assert!(view.text.contains("# RAG"));
+        // The link is on the folder and not on the note, which is exactly why this used to
+        // report nothing: `symlink_metadata` follows the parent directories and sees an
+        // ordinary file. Review on #328 pointed out what that cost -- the operator editing
+        // a note in a linked folder was writing outside their vault with no sign of it. The
+        // notice now names where the text really is, however the link was placed.
+        assert_eq!(
+            view.linked.as_deref(),
+            Some(
+                shared
+                    .canonicalize()
+                    .unwrap()
+                    .join("rag.md")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "a note reached through a folder link says where it really lives"
+        );
+        assert!(
+            view.links.iter().any(|l| l.target == "profile"),
+            "its [[links]] resolve like any other note's"
+        );
     }
 
     /// The graph is the same links, arranged. A note everything points at is drawn bigger,

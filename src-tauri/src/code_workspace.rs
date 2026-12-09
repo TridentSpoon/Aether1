@@ -533,6 +533,9 @@ fn run_inner(db: &MemoryDb, args: &Value, approved_once: bool) -> Result<String,
     let access = crate::code_sandbox::Access {
         write_workspace: level.writes_the_project(),
         extra: crate::code_policy::mounts(&root),
+        // The toolchain and the system's own files, as every command the operator starts
+        // needs. See `Access::system_only` for the box a connector gets instead.
+        system_only: false,
         // No engine state, for the same reason there is no model socket below: this is every
         // command the operator or the companion starts, and nothing it does should outlive
         // the box. See `code_engine`.

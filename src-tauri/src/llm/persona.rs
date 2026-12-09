@@ -713,6 +713,14 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
         ];
         const READS_FILES: &[&str] = &[
             "read_file",
@@ -730,6 +738,14 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
         ];
         /// What the two machine-facing personas share: the file tools, plus the two that
         /// answer "what is this machine doing" -- the process table, and the Windows event
@@ -756,6 +772,14 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
         ];
 
         match self {

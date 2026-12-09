@@ -13,6 +13,7 @@
 // something the caller decides per call.
 
 pub(crate) mod builtin;
+pub mod connectors;
 pub mod consent;
 pub mod domain;
 mod eventlog;
@@ -74,6 +75,22 @@ pub trait Tool: Send + Sync {
     /// those the earlier answer was not about this.
     fn asks_every_time(&self, _args: &Value) -> Option<&'static str> {
         None
+    }
+
+    /// Whether the operator has already approved *this particular call*, somewhere other
+    /// than the always-allow list.
+    ///
+    /// The always-allow list is keyed by tool name, which is the right granularity for
+    /// every built-in tool: `write_file` means one bounded thing, and the path guard
+    /// decides the rest. It is the wrong granularity for a tool that is a door to other
+    /// people's tools. Saying yes once to `use_connector` would say yes to every tool of
+    /// every connector, including the ones connected next month, and that is not a
+    /// question anybody was asked.
+    ///
+    /// So a tool may keep a narrower answer of its own and report it here. The default is
+    /// false, which leaves every existing tool exactly where it was: the list decides.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
+        false
     }
 
     /// Runs the tool. `args` has been checked against `parameters` for required keys and
@@ -320,6 +337,9 @@ pub fn registry() -> &'static Registry {
             // model that does not call this does not know they exist -- which is the
             // point: the cost is paid by the turns that use it.
             Box::new(skills::FindSkill),
+            // The catalogue of other people's tools, found the same way and for the same
+            // reason: nothing about a connector is in the prompt until the model asks.
+            Box::new(connectors::FindConnector),
             // Looks over the vault and says what wants attention. Reads only: it
             // reports what to propose, and `archive_note` is what acts.
             Box::new(crate::vault::curator::ReviewMemory),
@@ -347,6 +367,9 @@ pub fn registry() -> &'static Registry {
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
+            // Somebody else's tool, run inside the sandbox. Mutating whatever it does, and
+            // never pre-approvable as a whole -- see its own `always_allowable`.
+            Box::new(connectors::UseConnector),
         ] {
             registry
                 .register(tool)
@@ -479,10 +502,13 @@ pub fn run(
         // to be pre-approved stays proposed even if its name is somehow on that list --
         // from an older database, or a tool that used to allow it and no longer does.
         let every_time = tool.asks_every_time(args);
-        if !tool.always_allowable()
-            || every_time.is_some()
-            || !consent::is_always_allowed(ctx.db, name)
-        {
+        // Two ways a call can already have been approved: the operator put the tool on the
+        // always-allow list, or the tool keeps a narrower record of its own -- which is how
+        // `use_connector` can be allowed for one tool of one connector without being
+        // allowed for all of them. See `Tool::pre_approved`.
+        let narrowly_approved = tool.pre_approved(args, ctx);
+        let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
+        if every_time.is_some() || !(listed || narrowly_approved) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -494,7 +520,20 @@ pub fn run(
                 tool.preview(args)
             ));
         }
-        return run_now(ctx, tool, name, args, "always-allow");
+        return run_now(
+            ctx,
+            tool,
+            name,
+            args,
+            if listed {
+                "always-allow"
+            } else {
+                // Named differently in the log, because it is a different decision: the
+                // operator allowed this one tool of this one connector, not the tool that
+                // reached it.
+                "connector allow-list"
+            },
+        );
     }
 
     run_now(ctx, tool, name, args, "automatic")
@@ -754,6 +793,13 @@ mod tests {
                 do. See tools/selfcheck.rs. */
                 "self_repair",
                 "set_aether_setting",
+                /* Somebody else's tool, so AETHER1 cannot know what it changes: MCP has
+                no field that says, and a server's own word for "this only reads" would
+                be the one claim deciding whether the operator is asked. Mutating is the
+                honest default, and the narrower answer -- this tool of this connector,
+                ticked in Settings -- is `Tool::pre_approved` rather than a weaker
+                reading of this list. */
+                "use_connector",
                 "write_file",
                 "write_note"
             ],

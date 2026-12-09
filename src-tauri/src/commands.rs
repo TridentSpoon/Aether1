@@ -1800,12 +1800,121 @@ pub fn vault_notes(engine: &LlmEngine) -> Vec<crate::vault::reader::NoteSummary>
     crate::vault::reader::notes(engine.db())
 }
 
+/// Every connector the operator has set up, with what each one last said it offered.
+///
+/// Read-only like the vault reader above, and for a narrower reason: the list is the
+/// operator's own, so reading it is theirs, but *running* one is a tool call that goes
+/// through the consent path like any other.
+pub fn connectors(engine: &LlmEngine) -> Vec<crate::connectors::Server> {
+    crate::connectors::load(engine.db())
+}
+
+/// Replaces the list of connectors.
+pub fn save_connectors(
+    engine: &LlmEngine,
+    servers: Vec<crate::connectors::Server>,
+) -> Result<Vec<crate::connectors::Server>, String> {
+    // The tools and the approvals a connector already has are not the operator's to type
+    // in: they are what the server said, and what the operator agreed to per tool. Carried
+    // over here rather than taken from the request, so a page cannot pre-approve a tool by
+    // posting a list that says it was already approved.
+    let existing = crate::connectors::load(engine.db());
+    let merged: Vec<crate::connectors::Server> = servers
+        .into_iter()
+        .map(|mut incoming| {
+            if let Some(old) = existing.iter().find(|s| s.name == incoming.name) {
+                // A connector whose command changed is a different program under the same
+                // name, so what the old one offered and what it was allowed to do do not
+                // carry over. Probing it again is what fills them back in.
+                let same_program = old.command == incoming.command && old.args == incoming.args;
+                incoming.tools = if same_program {
+                    old.tools.clone()
+                } else {
+                    Vec::new()
+                };
+                incoming.allowed = if same_program {
+                    old.allowed.clone()
+                } else {
+                    Vec::new()
+                };
+                incoming.status = if same_program {
+                    old.status.clone()
+                } else {
+                    "not checked yet".to_string()
+                };
+            } else {
+                incoming.tools = Vec::new();
+                incoming.allowed = Vec::new();
+                incoming.status = "not checked yet".to_string();
+            }
+            incoming
+        })
+        .collect();
+    crate::connectors::save(engine.db(), &merged)?;
+    Ok(merged)
+}
+
+/// Starts one connector, asks it what it offers, and remembers the answer.
+pub fn probe_connector(
+    engine: &LlmEngine,
+    name: &str,
+) -> Result<crate::connectors::Server, String> {
+    crate::connectors::probe(engine.db(), name)
+}
+
+/// Says whether one tool of one connector may run without the operator being asked.
+///
+/// Per tool, never per connector and never for `use_connector` as a whole -- see
+/// `Tool::pre_approved`. A tool the connector does not offer cannot be approved, so an
+/// approval can never be waiting for a name to come into existence.
+pub fn allow_connector_tool(
+    engine: &LlmEngine,
+    name: &str,
+    tool: &str,
+    allowed: bool,
+) -> Result<crate::connectors::Server, String> {
+    let db = engine.db();
+    let mut servers = crate::connectors::load(db);
+    let Some(server) = servers
+        .iter_mut()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(format!("no connector called {name}"));
+    };
+    if !server.tools.iter().any(|t| t.name == tool) {
+        return Err(format!(
+            "{name} does not offer a tool called {tool:?}; check the connector first"
+        ));
+    }
+    server.allowed.retain(|t| t != tool);
+    if allowed {
+        server.allowed.push(tool.to_string());
+    }
+    let updated = server.clone();
+    crate::connectors::save(db, &servers)?;
+    Ok(updated)
+}
+
 /// One note: its text, the links in it, and the notes pointing back at it.
 pub fn vault_note(
     engine: &LlmEngine,
     name: &str,
 ) -> Result<crate::vault::reader::NoteView, String> {
     crate::vault::reader::read(engine.db(), name)
+}
+
+/// The operator's own edit to a note, from the Memories pane.
+pub fn vault_save_note(
+    engine: &LlmEngine,
+    name: &str,
+    content: &str,
+) -> Result<crate::vault::Saved, String> {
+    crate::vault::save_note(engine.db(), name, content)
+}
+
+/// Puts back what the last save from the pane replaced.
+pub fn vault_restore_note(engine: &LlmEngine, name: &str) -> Result<crate::vault::Saved, String> {
+    crate::vault::restore_note(engine.db(), name)
 }
 
 /// The vault as a graph, for drawing.
@@ -1875,9 +1984,14 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// `session_id` comes back so the caller knows whether the conversation that asked for this
 /// can be resumed -- see `resume_after_action`, which is the half that makes an approved
 /// tool worth approving.
-pub fn approve_action(engine: &LlmEngine, id: i64) -> Result<Value, String> {
+/// `approver` is who tapped approve, by name -- `members::Caller::describe`. It used to be
+/// the literal string "operator", which was true when there was only ever one person who
+/// could tap it; in a house with several members, `action_log.approved_by` is the only
+/// record of which of them did, and a column that says "operator" for all of them answers
+/// the question it exists to answer with a shrug.
+pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
     let ctx = tools::ToolContext::new(engine.db());
-    let result = tools::consent::approve(tools::registry(), &ctx, id, "operator")?;
+    let result = tools::consent::approve(tools::registry(), &ctx, id, approver)?;
     let session_id = engine
         .db()
         .get_action(id)
