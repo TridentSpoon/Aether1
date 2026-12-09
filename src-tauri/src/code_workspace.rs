@@ -1178,6 +1178,14 @@ mod tests {
         let settings = project.join("backend").join("aether1_memory.db");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, "ORIGINAL").unwrap();
+        // What really sits beside it: the GitHub token, the LAN private key, the paired
+        // devices' tokens. The first draft of this fix bound the directory read-only, which
+        // hid the database and handed the box these.
+        std::fs::write(
+            settings.with_file_name("github_token"),
+            "ghp_THE_REAL_TOKEN",
+        )
+        .unwrap();
 
         // `AETHER1_CODE_EVAL_DB` is the supported way to move the database, and
         // `settings_db_path` honours it first precisely because when it is set, that file
@@ -1196,8 +1204,9 @@ mod tests {
                 &db,
                 &serde_json::json!({"shell": format!(
                     "printf OVERWRITTEN > {db}; printf WAL > {db}-wal; cat {db}; \
-                     printf ok > beside.txt",
-                    db = settings.display()
+                     cat {dir}/github_token; ls {dir}; printf ok > beside.txt",
+                    db = settings.display(),
+                    dir = settings.parent().unwrap().display()
                 )}),
             );
 
@@ -1222,11 +1231,17 @@ mod tests {
             "a write-ahead log was left beside it, which decides what the settings say on \
              the next open: {out}"
         );
-        // Masked rather than merely read-only, so the API keys and the pairing token do not
-        // come back either. `cat` of `/dev/null` is empty, so the marker must be absent.
+        // Emptied rather than merely read-only, so nothing in that directory comes back:
+        // not the settings database, and not the credentials beside it. The box may write
+        // and read its own files in the tmpfs -- what it reads back there is its own, which
+        // is why the marker the host file holds is what this looks for.
         assert!(
             !out.contains("ORIGINAL"),
             "the box read the settings database: {out}"
+        );
+        assert!(
+            !out.contains("ghp_THE_REAL_TOKEN"),
+            "the box read the GitHub token sitting beside the database: {out}"
         );
         assert!(
             project.join("beside.txt").is_file(),

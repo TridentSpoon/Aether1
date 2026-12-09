@@ -193,25 +193,6 @@ pub fn settings_db_path() -> PathBuf {
     project_root().join("backend").join("aether1_memory.db")
 }
 
-/// The files SQLite may have open alongside a database, each of which can change what the
-/// database says.
-///
-/// Masking the database alone would not be enough. A write-ahead log is replayed into the
-/// database on the next open, so a box that could write `-wal` could still choose what the
-/// settings say; `-shm` is the index into that log, and `-journal` is the rollback journal
-/// used when the database is not in WAL mode. The suffixes are SQLite's own, not a guess.
-pub fn settings_db_sidecars(db: &std::path::Path) -> Vec<PathBuf> {
-    let name = db
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    ["-wal", "-shm", "-journal"]
-        .iter()
-        .map(|suffix| db.with_file_name(format!("{name}{suffix}")))
-        .collect()
-}
-
 #[derive(Deserialize)]
 struct GhCommit {
     sha: String,
