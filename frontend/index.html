@@ -568,6 +568,22 @@
                 <span id="mode-strip-where" class="mode-strip-where hidden"></span>
             </div>
 
+            <!-- The bar on a screen that belongs to nobody.
+                 A phone is one person's and carries their authority; a screen on a kitchen
+                 wall is nobody's in particular, so it is marked shared when it pairs and it
+                 approves nothing whoever is standing in front of it. This is how the person
+                 who IS standing in front of it says so -- and it is a label, not a login:
+                 it changes what the companion calls you and nothing else. The one thing it
+                 must never become is a way to tap your way to an approval, which is why it
+                 is written here, in the page, and never sent. See src-tauri/src/members.rs.
+                 Hidden unless /api/whoami says this device is a shared one. -->
+            <div id="who-here" class="who-here hidden">
+                <span class="who-here-lede">Who is here?</span>
+                <div id="who-here-names" class="who-here-names"></div>
+                <span class="who-here-note">Names the person it is talking to. Approving
+                    anything is still done from a device that belongs to one person.</span>
+            </div>
+
             <div id="chat-view-conversation" class="flex-1 min-h-0 flex flex-col" data-chat-view="conversation">
             <!-- The line over an empty conversation. Shown only while #chat-messages is
                  empty and only in the studio, where there is room for it; the HUD's chat
@@ -1315,6 +1331,10 @@
                         <span class="settings-nav-icon">👤</span>
                         <span class="settings-nav-text">Profile</span>
                     </button>
+                    <button type="button" id="settings-nav-household" class="settings-nav-item" data-settings-section="household" data-keywords="household members member people family who person add remove rename authority approve owner shared screen kitchen child children device whose" data-hint="who lives here, and what each of them may do" title="who lives here, and what each of them may do">
+                        <span class="settings-nav-icon">&#127968;</span>
+                        <span class="settings-nav-text">Household</span>
+                    </button>
                     <button type="button" id="settings-nav-appearance" class="settings-nav-item" data-settings-section="appearance" data-keywords="avatar avatars theme colour colors persona speciality hologram identity name agent genesis forge" data-hint="avatar, colours, identity and which persona answers" title="avatar, colours, identity and which persona answers">
                         <span class="settings-nav-icon">🎨</span>
                         <span class="settings-nav-text">Appearance &amp; Avatars</span>
@@ -1526,6 +1546,59 @@
                         pair again.
                     </p>
                     <div id="profile-devices" class="profile-devices"></div>
+                </div>
+            </section>
+
+            <!-- SECTION: HOUSEHOLD -- who lives here.
+                 The list is the household's, not a permission screen: a name, and one line
+                 saying what that person may do. The authority is shown and not offered as a
+                 control, because there are exactly two values and the upper one is the
+                 machine; see src-tauri/src/members.rs. -->
+            <section class="settings-pane" data-settings-section="household">
+                <div class="settings-pane-head">
+                    <h3 class="settings-pane-title">&#127968; Household</h3>
+                    <p class="settings-pane-hint">who lives here, and what each of them may do</p>
+                </div>
+
+                <p id="household-whoami" class="household-whoami"></p>
+
+                <div class="profile-card">
+                    <div class="profile-card-head">
+                        <h4 class="profile-card-title">Who lives here</h4>
+                        <p class="profile-card-hint">
+                            One AETHER1 on this machine, which each of you talks to as
+                            yourself. Conversations and memories are each person&rsquo;s own.
+                            The sandbox, what may leave this machine and the four autonomy
+                            levels are the machine&rsquo;s and are not per person &mdash; a
+                            boundary you can have four of is not a boundary.
+                        </p>
+                    </div>
+                    <div id="household-members" class="household-members"></div>
+                    <p id="household-error" class="household-error hidden"></p>
+                    <div class="household-add">
+                        <input id="household-add-name" type="text" maxlength="40" placeholder="Their name" autocomplete="off" class="w-full bg-slate-900 border border-cyan-500/40 rounded p-2 text-sm text-cyan-100 font-mono">
+                        <button type="button" id="btn-household-add" class="cyber-btn text-[10px] py-1 px-3">Add</button>
+                    </div>
+                    <p class="profile-card-hint">
+                        Somebody added here can talk to it and keeps their own conversations
+                        and memories. They approve nothing: a proposal raised in their
+                        conversation waits for you. Removing somebody leaves what they wrote
+                        alone &mdash; it is their access that goes, not their words &mdash;
+                        and their devices drop to approving nothing with them.
+                    </p>
+                </div>
+
+                <div class="profile-card">
+                    <div class="profile-card-head">
+                        <h4 class="profile-card-title">Devices and who they belong to</h4>
+                        <p class="profile-card-hint">
+                            Whose a device is lives in <strong>Network &amp; Remote</strong>,
+                            beside the device list itself. A phone is one person&rsquo;s and
+                            carries their authority; a screen on a wall is nobody&rsquo;s in
+                            particular, so it is marked shared and approves nothing whoever is
+                            standing in front of it.
+                        </p>
+                    </div>
                 </div>
             </section>
 

@@ -442,6 +442,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/whoami", get(whoami))
         .route("/api/members", get(list_members).post(add_member))
         .route("/api/members/rename", post(rename_member))
         .route("/api/members/authority", post(set_member_authority))
@@ -2383,6 +2384,19 @@ struct SessionBody {
     title: Option<String>,
 }
 
+/// Who is asking, and what that lets them do.
+///
+/// Every page in the interface was written when the answer was "the operator", and several
+/// of them still assume it: a member's phone draws the owner's consent cards and a kitchen
+/// screen offers a Save button that cannot save. This is the one read that lets a page know
+/// better before it offers something that will be refused.
+///
+/// Readable by anybody, because the answer is about the caller and tells them nothing they
+/// could not find out by trying.
+async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
+    Json(members::whoami(&caller))
+}
+
 /// Who lives here.
 ///
 /// Readable by anybody who got through the door, including a shared screen: a household
@@ -2452,9 +2466,16 @@ async fn rename_member(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Changes what a member may do. Raising somebody to the owner is not reachable here and
-/// not reachable anywhere: `MemoryDb::set_member_authority` refuses the owner's own row, so
-/// there is always exactly one owner and no call can leave the house without one.
+/// Changes what a member may do.
+///
+/// `MemoryDb::set_member_authority` refuses the *owner's own row*, so no call can leave the
+/// house without somebody who can approve things. It does **not** refuse raising another
+/// member to `Authority::Owner`, and an earlier version of this comment said it did. The
+/// difference matters: the second reading would make this route incapable of granting
+/// approval, and the code has always been capable of it. Nothing in the interface offers
+/// it -- the Household pane shows a member's authority and has no control that changes it --
+/// so the capability is reachable by a request and by nothing a person can tap. Said out
+/// loud here rather than left to be rediscovered.
 async fn set_member_authority(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
