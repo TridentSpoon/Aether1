@@ -9973,16 +9973,23 @@ document.addEventListener('DOMContentLoaded', () => {
                    a 0 read as a size makes a 30B repository the smallest model in the
                    world and puts it above everything that genuinely fits. So the row says
                    it does not know, and the ranking gives not-knowing a band of its own. */
-                const sized = quants && quants.find(q => q.label === chosen);
+                const picked = quants && quants.find(q => q.label === chosen);
+                /* A row is sized once the quantisation in play reports what it needs, not
+                   merely once one is picked: a repository that does not report its file
+                   sizes has a quant and still no figure, and calling that known put a 0 in
+                   front of the ranking all over again. When it is known, the figures are
+                   that quantisation's, so the All tab, the Smallest and Largest sorts and
+                   the fit band all read the size the picker is showing. */
+                const sized = picked && typeof picked.needs_gb === 'number' ? picked : null;
                 return {
                     name: repo.id,
                     label: repo.id.split('/').pop(),
                     blurb: hubHfBlurb(repo),
                     source: repo.source || 'hugging_face',
                     download: '',
-                    needs_gb: 0,
+                    needs_gb: sized ? sized.needs_gb : 0,
                     needs_vram_gb: 0,
-                    fits_on_gpu: false,
+                    fits_on_gpu: !!sized && sized.fits_on_gpu === true,
                     recommended: false,
                     installed: !!pull && installed.some(have => have.toLowerCase() === pull.toLowerCase()),
                     /* What the repository is for, as `hf::purpose` read it off the
@@ -9998,7 +10005,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Only known once a quantisation is chosen; until then the row makes no
                     // claim about fit rather than claiming it fits.
                     size_unknown: !sized,
-                    fits: hubHfFits(repo),
+                    fits: sized && typeof sized.fits === 'boolean' ? sized.fits : hubHfFits(repo),
                     runs_aether1: repo.tools !== 'none',
                     /* Three states, not two. `repo.tools` is 'known', 'none' or 'unknown'
                        and the detail panel has always said all three -- but the row
@@ -10197,11 +10204,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 || (model.label || '').toLowerCase().includes(term)
                 || (model.blurb || '').toLowerCase().includes(term));
         }
+        /* A Hugging Face row on the All tab has already been through its own purpose and
+           size rules in `hubUnionRows`, and the generic ones below would undo them: the
+           purpose filter wants `'embedding'` in a list that an embedder from Hugging Face
+           leaves empty on purpose, so "Not for talking" hid exactly the rows it exists to
+           show, and the size filter wants a quantisation in a repository name that never
+           has one. So those rows pass the two generic filters untouched. */
         if (hub.purpose !== 'all') {
-            rows = rows.filter(model => (model.purposes || []).includes(hub.purpose));
+            rows = rows.filter(model => model.hf || (model.purposes || []).includes(hub.purpose));
         }
         if (hub.scale !== 'all') {
             rows = rows.filter(model => {
+                if (model.hf) return true;
                 const local = hub.localModels.find(choice => choice.name === model.name);
                 const metadata = local?.parameter_size || model.name;
                 const billions = Number((String(metadata).match(/(\d+(?:\.\d+)?)\s*[bB]/) || [])[1] || 0);
@@ -10220,8 +10234,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (fitting.length) rows = fitting;
         }
 
-        if (hub.sort === 'smallest') rows.sort((a, b) => a.needs_gb - b.needs_gb);
-        else if (hub.sort === 'largest') rows.sort((a, b) => b.needs_gb - a.needs_gb);
+        /* A size nobody knows goes last under both size sorts rather than reading as 0
+           GB, which put an unsized 30B repository at the top of Smallest. */
+        const bySize = (dir) => (a, b) =>
+            (hubSizeUnknown(a) ? 1 : 0) - (hubSizeUnknown(b) ? 1 : 0)
+            || dir * ((a.needs_gb || 0) - (b.needs_gb || 0));
+        if (hub.sort === 'smallest') rows.sort(bySize(1));
+        else if (hub.sort === 'largest') rows.sort(bySize(-1));
         else if (hub.tab === 'all') rows.sort(hubByFit);
         else {
             // Recommended: the pick for this machine first, then what is downloaded, then
@@ -10380,10 +10399,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const rows = hubVisibleRows();
 
         if (title) {
+            /* On the All tab a Hugging Face failure leaves a list that looks complete and
+               is not: the local rows are there and the search's half is missing. So the
+               heading says which half is missing rather than giving a plain count. */
             title.textContent = hub.tab === 'all'
                 ? (hub.hfLoading
                     ? 'Searching Hugging Face...'
-                    : `${rows.length} models, best fit first`)
+                    : hub.hfError
+                        ? `${rows.length} shown without Hugging Face, which did not answer`
+                        : `${rows.length} models, best fit first`)
                 : hub.tab === 'device'
                 ? `${rows.length} downloaded on this computer`
                 : hub.tab === 'hf'
@@ -10404,7 +10428,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
             empty.textContent = hub.tab === 'all'
-                ? (hub.search.trim()
+                ? (hub.hfError
+                    ? `Nothing here matches, and Hugging Face could not be searched (${hub.hfError.replace(/\.$/, '')}). Check this computer's internet connection, then search again.`
+                    : hub.search.trim()
                     ? 'Nothing matches that search, here or on Hugging Face.'
                     : 'No models to show yet. Start a model server on this computer, or '
                       + 'search to look on Hugging Face.')
