@@ -3631,8 +3631,9 @@ mod tests {
             ],
         );
         assert_eq!(asked, 3, "{text}");
+        // The answer stands as written, after the line naming the tool it called.
         assert!(
-            text.starts_with("The machine has 512 GB of memory [1]."),
+            text.contains("\nThe machine has 512 GB of memory [1].\n"),
             "{text}"
         );
         assert!(text.contains("could not find this in [1]"), "{text}");
