@@ -241,6 +241,12 @@ fn read_block(body: &str) -> Result<Value, serde_json::Error> {
     })
 }
 
+/// Whether the inside of a `tool` block reads as JSON, as `parse_round` reads it. For the
+/// coding panel's stream filter, which has to end a block where `parse_round` will.
+pub fn block_reads(body: &str) -> bool {
+    read_block(body).is_ok()
+}
+
 /// `text` with the control characters inside its JSON strings escaped, or None when there
 /// were none to escape.
 fn escape_raw_controls(text: &str) -> Option<String> {
