@@ -85,7 +85,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability {
         name: "create_file",
         grant: Grant::Edit,
-        line: "create_file {\"path\": \"src/new.rs\", \"content\": \"...\"} -- write a whole file in the project folder, creating it or replacing it.",
+        line: "create_file {\"path\": \"src/new.rs\", \"content\": \"...\"} -- write a whole file in the project folder, creating it or replacing it, and any folders it needs. The content is one JSON string: write its line breaks as \\n and its quotes as \\\".",
     },
     Capability {
         name: "run",
