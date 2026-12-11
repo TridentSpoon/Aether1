@@ -129,6 +129,10 @@ grep -q 'Provider::Ollama => LocalApi::Native' src-tauri/src/tools/support.rs &&
     grep -q '_ => return None,' src-tauri/src/tools/support.rs ||
     fail "tools/support.rs may now pick a model that is not local for the check." \
         "Only Ollama and LM Studio count; anything else falls back to a model found on this machine."
+grep -q 'crate::local_only::is_local_endpoint(endpoint)' src-tauri/src/tools/support.rs &&
+    grep -q 'crate::tools::support::local_checker(endpoint, api, model)' "$CODE" ||
+    fail "the check may now ask a model server at an address off this network." \
+        "A provider of Ollama or LM Studio is not enough; its address has to be local too."
 
 if [ "$status" -eq 0 ]; then
     echo "Answers in chat and in the coding panel are numbered against their sources, audited on every way out, and shown with what they cite."

@@ -711,14 +711,13 @@ pub fn ask_in_session(
     // Citations to numbers that were never handed out and addresses no source gave come off,
     // and a line goes under an answer that rests on nothing.
     let text = sources::settled(&visible, &operator_text);
-    /* Each sentence that cites something looked up is read against it by the same local
-    model, which is the operator's call: "Model calls are fine on local models." */
+    /* Each sentence that cites something looked up is read against it by the same model
+    when it is a local one, which is the operator's call: "Model calls are fine on local
+    models." A coding model at an address off this network is not asked; a model found
+    running on this machine is, or the answer says the check did not run. */
     let checked = crate::tools::support::check(&text, || {
-        Some(crate::tools::support::Checker {
-            endpoint: endpoint.to_string(),
-            api,
-            model: model.to_string(),
-        })
+        crate::tools::support::local_checker(endpoint, api, model)
+            .or_else(crate::tools::support::any_local_checker)
     });
     if !checked.is_empty() {
         sink(&checked);

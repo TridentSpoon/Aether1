@@ -900,11 +900,18 @@ pub struct Claim {
 /// A sentence citing only what the prompt carried (the readings, a primed note) is not
 /// here: there is no text kept for it to be checked against. Code is never a claim.
 pub fn claims_in(reply: &str) -> Vec<Claim> {
+    claims_and_skipped(reply).0
+}
+
+/// The claims to check, and how many more cited sentences there were past `MAX_CLAIMS`, so
+/// the answer can say that those were not checked.
+pub fn claims_and_skipped(reply: &str) -> (Vec<Claim>, usize) {
     let texts = with_ledger(|ledger| ledger.texts.clone()).unwrap_or_default();
     if texts.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let mut claims = Vec::new();
+    let mut skipped = 0;
     for sentence in sentences(&prose_only(reply)) {
         let cited: Vec<(usize, String)> = citations_in(&sentence)
             .into_iter()
@@ -918,15 +925,16 @@ pub fn claims_in(reply: &str) -> Vec<Claim> {
         if bare.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
             continue;
         }
+        if claims.len() == MAX_CLAIMS {
+            skipped += 1;
+            continue;
+        }
         claims.push(Claim {
             sentence: bare,
             cited,
         });
-        if claims.len() == MAX_CLAIMS {
-            break;
-        }
     }
-    claims
+    (claims, skipped)
 }
 
 /// The answer with its fenced blocks taken out. Inline code stays, because a sentence that
@@ -1288,6 +1296,23 @@ mod tests {
         assert!(claims[0].cited[0].1.contains("name = \"aether1\""));
         // The marker after the full stop belongs to the sentence before it.
         assert_eq!(claims[1].sentence, "Its version is 0.4.2.");
+    }
+
+    #[test]
+    fn cited_sentences_past_the_cap_are_counted() {
+        let (claims, skipped) = on_a_turn(|| {
+            tag_result(
+                "read_file",
+                &json!({"path": "/home/t/app/Cargo.toml"}),
+                "[package]\nname = \"aether1\"",
+            );
+            let reply: String = (0..MAX_CLAIMS + 3)
+                .map(|i| format!("Point number {i} is in the file [1]. "))
+                .collect();
+            claims_and_skipped(&reply)
+        });
+        assert_eq!(claims.len(), MAX_CLAIMS);
+        assert_eq!(skipped, 3);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::llm::Provider;
 use crate::model_scanner::LocalApi;
 
 use super::protocol::trace_of;
-use super::sources::{claims_in, Claim};
+use super::sources::{claims_and_skipped, Claim, MAX_CLAIMS};
 
 /// A model on this machine that can be asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,13 +35,26 @@ pub struct Checker {
 
 /// The companion's own model, when it is a local one. Anything else -- a cloud provider, a
 /// gateway, no model picked -- is not, and the check looks for a local model instead.
+///
+/// The provider alone does not settle it: Ollama or LM Studio can be pointed at a server
+/// somewhere on the internet. So the address has to be local too, by the project's own
+/// definition of local (`local_only::is_local_endpoint`: this machine or its own network).
 pub fn checker_for(provider: Provider, endpoint: &str, model: &str) -> Option<Checker> {
     let api = match provider {
         Provider::Ollama => LocalApi::Native,
         Provider::LmStudio => LocalApi::OpenAi,
         _ => return None,
     };
+    local_checker(endpoint, api, model)
+}
+
+/// A checker for `model` at `endpoint`, but only when that address is local. Anything else
+/// is `None`, and the caller falls back to a model found running on this machine.
+pub fn local_checker(endpoint: &str, api: LocalApi, model: &str) -> Option<Checker> {
     if endpoint.trim().is_empty() || model.trim().is_empty() {
+        return None;
+    }
+    if !crate::local_only::is_local_endpoint(endpoint) {
         return None;
     }
     Some(Checker {
@@ -124,22 +137,48 @@ pub fn verdicts(reply: &str, count: usize) -> Vec<Option<bool>> {
     out
 }
 
-/// The lines that go under the answer for what the check found.
+/// The lines that go under the answer for what the check found. A "no" is named, and so is
+/// a claim the model gave no readable verdict on: that sentence was not checked, and an
+/// answer that says nothing about it would read as though it had been.
 pub fn findings(claims: &[Claim], verdicts: &[Option<bool>], model: &str) -> String {
     let mut out = String::new();
     for (claim, verdict) in claims.iter().zip(verdicts) {
-        if *verdict != Some(false) {
-            continue;
-        }
         let numbers: Vec<String> = claim.cited.iter().map(|(n, _)| format!("[{n}]")).collect();
+        let what = match verdict {
+            Some(true) => continue,
+            Some(false) => format!(
+                "a check by the local model {model} could not find this in {}",
+                numbers.join(", ")
+            ),
+            None => format!(
+                "a check by the local model {model} gave no answer it could read for this, so \
+                 it was not checked against {}",
+                numbers.join(", ")
+            ),
+        };
         out.push_str(&trace_of(&format!(
-            "a check by {model} on this machine could not find this in {}: \"{}\" -- read it \
-             there before relying on it",
-            numbers.join(", "),
+            "{what}: \"{}\" -- read it there before relying on it",
             short(&claim.sentence)
         )));
     }
     out
+}
+
+/// The line for cited sentences past the number one check reads, so the answer never looks
+/// fully checked when it was not.
+fn skipped_line(skipped: usize) -> String {
+    if skipped == 0 {
+        return String::new();
+    }
+    trace_of(&format!(
+        "{skipped} more cited sentence{} past the first {MAX_CLAIMS} {} not checked against \
+         {} sources -- read {} before relying on {}",
+        if skipped == 1 { "" } else { "s" },
+        if skipped == 1 { "was" } else { "were" },
+        if skipped == 1 { "its" } else { "their" },
+        if skipped == 1 { "it" } else { "them" },
+        if skipped == 1 { "it" } else { "them" },
+    ))
 }
 
 fn short(sentence: &str) -> String {
@@ -157,7 +196,7 @@ fn short(sentence: &str) -> String {
 /// `find` is asked for a model only when there is something to check, because looking for
 /// one means probing the machine's ports.
 pub fn check(reply: &str, find: impl FnOnce() -> Option<Checker>) -> String {
-    let claims = claims_in(reply);
+    let (claims, skipped) = claims_and_skipped(reply);
     if claims.is_empty() {
         return String::new();
     }
@@ -168,7 +207,10 @@ pub fn check(reply: &str, find: impl FnOnce() -> Option<Checker>) -> String {
         );
     };
     match ask(&checker, &question(&claims)) {
-        Ok(reply) => findings(&claims, &verdicts(&reply, claims.len()), &checker.model),
+        Ok(reply) => {
+            findings(&claims, &verdicts(&reply, claims.len()), &checker.model)
+                + &skipped_line(skipped)
+        }
         Err(why) => trace_of(&format!(
             "the cited sources could not be checked against what each sentence says: {}",
             short(why.trim())
@@ -243,6 +285,38 @@ mod tests {
         assert!(!lines.contains("The crate is aether1."), "{lines}");
         assert!(lines.contains("could not find this in [2]"), "{lines}");
         assert!(lines.contains("qwen2.5:7b"), "{lines}");
+    }
+
+    #[test]
+    fn a_claim_with_no_readable_verdict_is_said_to_be_unchecked() {
+        let claims = vec![
+            claim("The crate is aether1.", 2, "name = \"aether1\""),
+            claim("Its version is 0.4.2.", 2, "version = \"0.4.2\""),
+        ];
+        let lines = findings(&claims, &[Some(true), None], "qwen2.5:7b");
+        assert!(lines.contains("Its version is 0.4.2."), "{lines}");
+        assert!(lines.contains("not checked against [2]"), "{lines}");
+        assert!(!lines.contains("The crate is aether1."), "{lines}");
+    }
+
+    #[test]
+    fn sentences_past_the_cap_are_said_to_be_unchecked() {
+        assert_eq!(skipped_line(0), "");
+        assert!(skipped_line(1).contains("1 more cited sentence past the first"));
+        assert!(skipped_line(3).contains("3 more cited sentences"));
+    }
+
+    #[test]
+    fn a_local_provider_pointed_off_the_network_is_not_the_checker() {
+        for endpoint in [
+            "https://models.example.com:1234",
+            "http://203.0.113.9:11434",
+        ] {
+            assert_eq!(checker_for(Provider::LmStudio, endpoint, "m"), None);
+            assert_eq!(checker_for(Provider::Ollama, endpoint, "m"), None);
+        }
+        assert!(checker_for(Provider::LmStudio, "http://localhost:1234/v1", "m").is_some());
+        assert!(checker_for(Provider::Ollama, "http://192.168.1.20:11434", "m").is_some());
     }
 
     #[test]
