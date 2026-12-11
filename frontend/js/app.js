@@ -3404,6 +3404,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = IS_TAURI
                     ? await tauriInvoke('approve_action_rust', { id: action.id })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
+                /* Asked for in another household member's conversation. The tool ran in
+                   their space and the answer went back into their conversation, which is
+                   theirs alone, so this card says where it went rather than what it said. */
+                if (data && data.answered_in) {
+                    const whose = data.answered_in === 'the household'
+                        ? "the household's"
+                        : `${data.answered_in}'s`;
+                    settle(`✔ Done — the answer went to ${whose} conversation`, 'text-emerald-300');
+                    return;
+                }
                 settle(`✔ Done — ${data && data.result ? data.result : 'no output'}`, 'text-emerald-300');
                 /* The half that was missing. Printing the output into this card and
                    stopping is what made approving pointless: the model's own tool result

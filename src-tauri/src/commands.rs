@@ -68,7 +68,11 @@ pub fn generate_response_streamed_with_media(
         return Err("Add a message or image first".to_string());
     }
     validate_chat_media(media)?;
-    let session_id = valid_session_id(session_id)?;
+    // From here on the conversation is named by its stored key, which says whose it is --
+    // see `crate::spaces`. Everything below that writes or reads history, raises a proposal
+    // or journals the exchange is handed that key, so none of it can land in somebody
+    // else's conversation.
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
 
     let stored_prompt = if media.is_empty() {
         prompt.clone()
@@ -220,7 +224,11 @@ pub fn agent_genesis(engine: &LlmEngine, purpose: String) -> Result<Value, Strin
         return Err("Please provide a purpose description".to_string());
     }
     let identity = engine.generate_identity_from_purpose(&purpose);
-    engine.add_message("default", &identity.name.to_lowercase(), &identity.greeting);
+    engine.add_message(
+        &crate::spaces::current().storage_key(DEFAULT_SESSION),
+        &identity.name.to_lowercase(),
+        &identity.greeting,
+    );
 
     Ok(serde_json::json!({
         "name": identity.name,
@@ -708,11 +716,24 @@ const MAX_SESSIONS: u32 = 200;
 /// boundary as much as a convenience -- the model is given the history of the session it
 /// is answering in and has no way to reach across to another one, or even to learn that
 /// another one exists.
+///
+/// And only the caller's own: the list is of the space this thread is speaking in (see
+/// `crate::spaces`), with each id turned back into the one the client knows. A row that
+/// does not belong to the space is dropped rather than shown under its stored key.
 pub fn list_sessions(engine: &LlmEngine) -> Result<Vec<llm::SessionSummary>, String> {
-    engine
+    let space = crate::spaces::current();
+    let prefix = space.prefix();
+    let rows = engine
         .db()
-        .list_sessions(MAX_SESSIONS)
-        .map_err(|e| e.to_string())
+        .list_sessions_in(prefix.as_deref(), MAX_SESSIONS)
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|mut row| {
+            row.id = space.client_id(&row.id)?.to_string();
+            Some(row)
+        })
+        .collect())
 }
 
 /// Mints an id for a new conversation. Nothing is written: a conversation starts existing
@@ -751,7 +772,7 @@ pub fn rename_session(
     }
     engine
         .db()
-        .set_session_title(&session_id, &title)
+        .set_session_title(&crate::spaces::current().storage_key(&session_id), &title)
         .map_err(|e| e.to_string())
 }
 
@@ -768,7 +789,7 @@ pub fn delete_session(engine: &LlmEngine, session_id: String) -> Result<(), Stri
     }
     engine
         .db()
-        .delete_session(&session_id)
+        .delete_session(&crate::spaces::current().storage_key(&session_id))
         .map_err(|e| e.to_string())
 }
 
@@ -777,7 +798,7 @@ pub fn get_messages(
     limit: Option<u32>,
     session_id: Option<String>,
 ) -> Result<Vec<llm::Message>, String> {
-    let session_id = valid_session_id(session_id)?;
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
     Ok(engine
         .db()
         .get_messages(&session_id, limit.unwrap_or(50))
@@ -785,7 +806,7 @@ pub fn get_messages(
 }
 
 pub fn clear_messages(engine: &LlmEngine, session_id: Option<String>) -> Result<(), String> {
-    let session_id = valid_session_id(session_id)?;
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
     engine
         .db()
         .clear_history(&session_id)
@@ -2002,16 +2023,62 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// could tap it; in a house with several members, `action_log.approved_by` is the only
 /// record of which of them did, and a column that says "operator" for all of them answers
 /// the question it exists to answer with a shrug.
+///
+/// The tool runs in the space of the conversation that asked for it, not the approver's
+/// (see `crate::spaces`). An admin approving a note Millie's companion proposed is saying
+/// yes to *Millie's* note: it goes in Millie's vault, and a file tool it runs is fenced the
+/// way Millie's turn was. Running it in the approver's space would put a member's words in
+/// the owner's memory -- and let a member reach the owner's files by asking for something
+/// that only needs approving.
+///
+/// And the conversation is resumed only by whoever it belongs to. When the approver is
+/// somebody else, the answer the model gives once it can see the result is written into
+/// that member's conversation before this returns, and the approver is told whose it was
+/// rather than shown it -- approving a proposal is not a way to read somebody's chat.
 pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
-    let ctx = tools::ToolContext::new(engine.db());
-    let result = tools::consent::approve(tools::registry(), &ctx, id, approver)?;
-    let session_id = engine
+    let record = engine
         .db()
         .get_action(id)
-        .ok()
-        .flatten()
-        .and_then(|record| record.session_id);
-    Ok(serde_json::json!({ "id": id, "result": result, "session_id": session_id }))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no action {id}"))?;
+    let theirs = record
+        .session_id
+        .as_deref()
+        .map(crate::spaces::Space::of_key)
+        .unwrap_or(crate::spaces::Space::Owner);
+    let result = {
+        let _speaking = crate::spaces::Speaking::begin(theirs.clone(), engine.db());
+        let ctx = tools::ToolContext::new(engine.db());
+        tools::consent::approve(tools::registry(), &ctx, id, approver)?
+    };
+
+    let mine = crate::spaces::current();
+    let Some(key) = record.session_id else {
+        return Ok(serde_json::json!({ "id": id, "result": result, "session_id": null }));
+    };
+    if theirs == mine {
+        let session_id = mine.client_id(&key).map(str::to_string);
+        return Ok(serde_json::json!({ "id": id, "result": result, "session_id": session_id }));
+    }
+
+    // On this thread, before answering the approver: the engine is borrowed, and an answer
+    // that is still being written when the approver's screen says "done" would be read by
+    // the member as the companion ignoring the result.
+    let whose = theirs.describe(engine.db());
+    {
+        let _speaking = crate::spaces::Speaking::begin(theirs, engine.db());
+        if let Err(e) = resume_after_action(engine, id, &mut |_| {}, &mut |_| {}) {
+            eprintln!(
+                "[AETHER1] Could not hand action {id}'s result back to its conversation: {e}"
+            );
+        }
+    }
+    Ok(serde_json::json!({
+        "id": id,
+        "result": result,
+        "session_id": null,
+        "answered_in": whose,
+    }))
 }
 
 /// Hands an approved action's output back to the model that asked for it, and streams the
@@ -2057,7 +2124,19 @@ pub fn resume_after_action(
     let Some(session_id) = record.session_id else {
         return Err(format!("action {id} was not proposed in a conversation"));
     };
-    let session_id = valid_session_id(Some(session_id))?;
+    // Stored under the key that says whose conversation it is (`crate::spaces`), and only
+    // that space may carry it on: resuming feeds the model that conversation's history and
+    // returns its answer, so resuming somebody else's would be reading their chat.
+    if crate::spaces::Space::of_key(&session_id) != crate::spaces::current() {
+        return Err(format!(
+            "action {id} was asked for in somebody else's conversation, so only they can carry it on"
+        ));
+    }
+    let client_id = crate::spaces::current()
+        .client_id(&session_id)
+        .unwrap_or_default()
+        .to_string();
+    valid_session_id(Some(client_id))?;
 
     // The answer that follows is grounded in this output, so it is numbered as a source of
     // that turn like any result the tool loop runs itself -- see `sources::carry`.
@@ -2094,7 +2173,19 @@ pub fn resume_after_action(
 }
 
 /// Reverses an action that ran.
+///
+/// In the space the action ran in, for the reason `approve_action` gives: undoing Millie's
+/// note has to look for it in Millie's vault.
 pub fn undo_action(engine: &LlmEngine, id: i64) -> Result<Value, String> {
+    let theirs = engine
+        .db()
+        .get_action(id)
+        .ok()
+        .flatten()
+        .and_then(|record| record.session_id)
+        .map(|key| crate::spaces::Space::of_key(&key))
+        .unwrap_or(crate::spaces::Space::Owner);
+    let _speaking = crate::spaces::Speaking::begin(theirs, engine.db());
     let ctx = tools::ToolContext::new(engine.db());
     let result = tools::consent::undo(tools::registry(), &ctx, id)?;
     Ok(serde_json::json!({ "id": id, "result": result }))

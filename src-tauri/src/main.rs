@@ -73,6 +73,7 @@ mod serve_auth;
 mod serve_tls;
 mod server;
 mod setup;
+mod spaces;
 mod speech_words;
 mod terminal;
 mod tools;

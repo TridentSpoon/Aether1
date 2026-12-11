@@ -400,6 +400,25 @@ impl MemoryDb {
     /// thing that can't be recovered from the transcript. A session row without messages
     /// is not a conversation yet and deliberately doesn't appear.
     pub fn list_sessions(&self, limit: u32) -> rusqlite::Result<Vec<SessionSummary>> {
+        self.list_sessions_in(None, limit)
+    }
+
+    /// The history list of one space (see `crate::spaces`): the owner's when `prefix` is
+    /// `None`, otherwise only the conversations whose stored key starts with `prefix`.
+    ///
+    /// The prefix is an argument and not a filter applied afterwards, because this is the
+    /// one query in the conversation store that reads across keys -- every other one is
+    /// handed a single key that was derived from the caller, and so cannot reach anybody
+    /// else's conversation. The ids come back as stored; `commands::list_sessions` turns them
+    /// back into the ids the client knows.
+    ///
+    /// The owner's list leaves out every key that starts with the sigil rather than every key
+    /// that has a member's prefix, so a member added tomorrow is already out of it.
+    pub fn list_sessions_in(
+        &self,
+        prefix: Option<&str>,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<SessionSummary>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT m.session_id, \
@@ -412,10 +431,12 @@ impl MemoryDb {
                       ORDER BY f.id LIMIT 1 ) \
              FROM messages m \
              LEFT JOIN sessions s ON s.id = m.session_id \
+             WHERE CASE WHEN ?2 IS NULL THEN substr(m.session_id, 1, 1) <> '@' \
+                        ELSE substr(m.session_id, 1, length(?2)) = ?2 END \
              GROUP BY m.session_id \
              ORDER BY MAX(m.id) DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let rows = stmt.query_map(params![limit, prefix], |row| {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let first: Option<String> = row.get(5)?;
@@ -1547,6 +1568,35 @@ mod tests {
             db.get_messages("c2", 50).unwrap().is_empty(),
             "a conversation asked to be gone leaves no transcript behind"
         );
+    }
+
+    #[test]
+    fn each_space_lists_only_its_own_conversations() {
+        // The one query that reads across stored keys, so the one that has to be shown to
+        // keep a member's history out of the owner's list and the owner's out of theirs.
+        let db = temp_db("sessions_spaces");
+        db.add_message("default", "user", "the owner's").unwrap();
+        db.add_message("@m1f/default", "user", "Millie's").unwrap();
+        db.add_message("@m2a/default", "user", "Ben's").unwrap();
+        db.add_message("@household/default", "user", "the kitchen's")
+            .unwrap();
+
+        let owner = db.list_sessions(50).unwrap();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].title, "the owner's");
+
+        let millie = db.list_sessions_in(Some("@m1f/"), 50).unwrap();
+        assert_eq!(millie.len(), 1);
+        assert_eq!(millie[0].id, "@m1f/default");
+        assert_eq!(millie[0].title, "Millie's");
+
+        let house = db.list_sessions_in(Some("@household/"), 50).unwrap();
+        assert_eq!(house.len(), 1);
+        assert_eq!(house[0].title, "the kitchen's");
+
+        // A prefix is matched as text, not as a pattern: `_` and `%` mean nothing here.
+        assert!(db.list_sessions_in(Some("@m_f/"), 50).unwrap().is_empty());
+        assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
     }
 
     #[test]

@@ -1310,6 +1310,14 @@ impl LlmEngine {
                 }
             }
             let fact = rest.trim();
+            // The key-value table below is the owner's, shared by nobody else: a member
+            // whose vault could not be written is told so rather than having their fact
+            // filed where the owner's turns read it.
+            if crate::spaces::current() != crate::spaces::Space::Owner {
+                return Some(format!(
+                    "I couldn't write that to your notes, so it isn't remembered yet: \"{fact}\""
+                ));
+            }
             if let Some((k, v)) = fact.split_once(':') {
                 let (k, v) = (k.trim(), v.trim());
                 let _ = self.db.set_memory(k, v, "general");
