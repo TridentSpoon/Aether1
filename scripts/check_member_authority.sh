@@ -115,8 +115,67 @@ if [ "$layers" != "1" ]; then
   fail=1
 fi
 
+# Who lives here stays the owner's.
+#
+# `Authority` has three rungs, and since Trident chose a full admin the only thing left
+# between `Admin` and `Owner` is deciding who lives here: adding somebody, removing
+# somebody, making another admin, saying whose a device is, revoking a device. If those
+# routes ever drift back onto `owner_only` -- which now admits an admin -- an admin becomes
+# able to make more admins and to revoke every device in the house, and nothing in a diff
+# would say so, because the call would read exactly like the ones around it.
+MEMBERS=src-tauri/src/members.rs
+test -f "$MEMBERS" || { echo "check_member_authority: $MEMBERS is not there"; exit 1; }
+
+# `the_owner_alone` is the gate that reads `may_change_the_household`; `owner_only` reads
+# `may_write_settings`. The handlers below must call the first one.
+HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device"
+
+for handler in $HOUSEHOLD_HANDLERS; do
+  body=$(awk -v fn="async fn $handler(" '
+    index($0, fn) { inside = 1 }
+    inside { print }
+    inside && /^}/ { exit }
+  ' "$SERVER")
+
+  if [ -z "$body" ]; then
+    echo "check_member_authority: could not find \`async fn $handler(\` in $SERVER"
+    fail=1
+    continue
+  fi
+  if ! printf '%s' "$body" | grep -q "the_owner_alone("; then
+    echo "check_member_authority: $handler does not go through \`the_owner_alone\`."
+    echo "    It decides who lives here, which is the owner's and not an admin's."
+    echo "    \`owner_only\` is not enough: an admin passes that one. See"
+    echo "    Authority::may_change_the_household in $MEMBERS."
+    fail=1
+  fi
+done
+
+# And the gate itself reads the household bit rather than the settings bit.
+gate=$(awk '
+  /^fn the_owner_alone\(/ { inside = 1 }
+  inside { print }
+  inside && /^}/ { exit }
+' "$SERVER")
+if [ -z "$gate" ]; then
+  echo "check_member_authority: \`fn the_owner_alone\` is gone from $SERVER."
+  echo "    If the household gate has another name now, point this check at it."
+  fail=1
+elif ! printf '%s' "$gate" | grep -q "may_change_the_household()"; then
+  echo "check_member_authority: the_owner_alone no longer asks may_change_the_household()."
+  echo "    Then it is a second spelling of owner_only, and an admin passes it."
+  fail=1
+fi
+
+# A shared screen stays the bottom rung whatever rungs exist.
+if ! grep -q "Caller::Shared { .. } => Authority::LOWEST" "$MEMBERS"; then
+  echo "check_member_authority: Caller::authority no longer answers Authority::LOWEST for a shared device."
+  echo "    A screen on a wall must not inherit a rung because the house gained one."
+  fail=1
+fi
+
 if [ "$fail" != "0" ]; then
   exit 1
 fi
 
-echo "check_member_authority: every boundary route asks who is calling."
+echo "check_member_authority: every boundary route asks who is calling, and who lives here is still the owner's."

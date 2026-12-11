@@ -39,6 +39,7 @@ mod code_tasks;
 mod code_tools;
 mod code_workspace;
 mod commands;
+mod connectors;
 mod desktop_theme;
 mod discovery;
 mod doctor;
@@ -168,6 +169,30 @@ fn project_root() -> PathBuf {
         return baked_in;
     }
     paths::share_dir().unwrap_or(baked_in)
+}
+
+/// The settings database: the one file nearly every control in AETHER CODE is a row in.
+///
+/// Factored out of `open_llm_engine` because the sandbox has to know it too. At the
+/// Developer level the workspace root is bind-mounted writable, and a build run out of the
+/// checkout keeps this file *inside* the checkout (see `project_root` above) -- so a
+/// workspace pointed at the checkout, which is the first thing anyone working on AETHER1
+/// does, would put the four levels, the approved policy, the permission switches, the API
+/// keys and the pairing token inside that writable mount. `code_sandbox::bwrap_args` masks
+/// it; this is the one place that says where it is, so the mask and the database cannot
+/// drift apart.
+pub fn settings_db_path() -> PathBuf {
+    // The evaluation override comes first for the same reason it does in `open_llm_engine`:
+    // when it is set, that file *is* the settings database, and it is the one to protect.
+    if let Some(path) = std::env::var_os("AETHER1_CODE_EVAL_DB") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute(),
+            "AETHER1_CODE_EVAL_DB must be an absolute path"
+        );
+        return path;
+    }
+    project_root().join("backend").join("aether1_memory.db")
 }
 
 #[derive(Deserialize)]
@@ -629,6 +654,29 @@ fn member_rename_rust(
         .db()
         .rename_member(&id, &name)
         .map_err(|e| e.to_string())
+}
+
+/// Changes what a member may do, from the window.
+///
+/// The window is always the owner (see `whoami_rust`), so there is no gate here -- the
+/// check lives on the door in `server.rs`. The authority arrives as the word the database
+/// stores and is read through `Authority::from_key`, which reads anything it does not know
+/// as the value that can do least: a page sending a typo raises nobody.
+#[tauri::command(async)]
+fn member_authority_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    authority: String,
+) -> Result<(), String> {
+    let authority = members::Authority::from_key(&authority);
+    match engine
+        .db()
+        .set_member_authority(&id, authority)
+        .map_err(|e| e.to_string())?
+    {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner's own row".to_string()),
+    }
 }
 
 #[tauri::command(async)]
@@ -2446,6 +2494,41 @@ fn open_vault_folder_rust(engine: tauri::State<LlmEngine>) -> Result<(), String>
     commands::open_vault_folder(&engine)
 }
 
+/// Rust-native equivalent of GET /api/connectors.
+#[tauri::command(async)]
+fn connectors_rust(engine: tauri::State<LlmEngine>) -> Vec<connectors::Server> {
+    commands::connectors(&engine)
+}
+
+/// Rust-native equivalent of POST /api/connectors.
+#[tauri::command(async)]
+fn save_connectors_rust(
+    engine: tauri::State<LlmEngine>,
+    servers: Vec<connectors::Server>,
+) -> Result<Vec<connectors::Server>, String> {
+    commands::save_connectors(&engine, servers)
+}
+
+/// Rust-native equivalent of POST /api/connectors/check.
+#[tauri::command(async)]
+fn check_connector_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<connectors::Server, String> {
+    commands::probe_connector(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/connectors/allow.
+#[tauri::command(async)]
+fn allow_connector_tool_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    tool: String,
+    allowed: bool,
+) -> Result<connectors::Server, String> {
+    commands::allow_connector_tool(&engine, &name, &tool, allowed)
+}
+
 /// Rust-native equivalent of GET /api/vault/notes.
 #[tauri::command(async)]
 fn vault_notes_rust(engine: tauri::State<LlmEngine>) -> Vec<vault::reader::NoteSummary> {
@@ -3783,16 +3866,9 @@ fn open_llm_engine() -> LlmEngine {
     // Evaluation runs use a separate database. A bad override must fail rather than
     // silently falling back to the operator's real conversations and settings.
     let eval_db = std::env::var_os("AETHER1_CODE_EVAL_DB");
-    let db_path = if let Some(path) = eval_db.as_ref() {
-        let path = PathBuf::from(path);
-        assert!(
-            path.is_absolute(),
-            "AETHER1_CODE_EVAL_DB must be an absolute path"
-        );
-        path
-    } else {
-        project_root().join("backend").join("aether1_memory.db")
-    };
+    // One place decides where this is, because the sandbox masks the same path. See
+    // `settings_db_path`.
+    let db_path = settings_db_path();
     // The native path creates backend/ as a side effect of setting up the audio cache in
     // setup(), but a headless run (--serve, or a CLI subcommand) reaches this first. Without
     // this, sqlite can't create the file in a directory that doesn't exist yet, and every
@@ -4024,6 +4100,10 @@ fn main() {
             terminal_close_rust,
             reset_benchmarks_rust,
             open_vault_folder_rust,
+            connectors_rust,
+            save_connectors_rust,
+            check_connector_rust,
+            allow_connector_tool_rust,
             vault_notes_rust,
             vault_note_rust,
             vault_save_note_rust,
@@ -4091,6 +4171,7 @@ fn main() {
             members_list_rust,
             member_add_rust,
             member_rename_rust,
+            member_authority_rust,
             member_remove_rust,
             device_owner_rust,
             lan_status_rust,

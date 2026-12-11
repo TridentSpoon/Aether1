@@ -454,6 +454,12 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/sessions/delete", post(delete_session))
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
+        .route(
+            "/api/connectors",
+            get(connectors_list).post(connectors_save),
+        )
+        .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/allow", post(connectors_allow))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
@@ -1261,7 +1267,7 @@ async fn revoke_device(
     // `id: "all"` revokes every device including the owner's, so without this a member
     // could lock the owner out of their own machine until they paired again. Taking access
     // away is the same authority as giving it.
-    owner_only(&caller, "Revoking a device")?;
+    the_owner_alone(&caller, "Revoking a device")?;
     crate::profile::revoke(&req.id)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1341,13 +1347,14 @@ async fn approve_action(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     // The consent card is the one thing standing between a conversation and a tool that
-    // changes the machine. A member can raise a proposal by asking for something; the
-    // owner is who approves it. Default authority for a new member is to approve nothing,
-    // so this refuses by default rather than by configuration.
+    // changes the machine. A member can raise a proposal by asking for something; whoever
+    // the owner has let approve things is who answers it. Default authority for a new
+    // member is to approve nothing, so this refuses by default rather than by
+    // configuration.
     if !caller.may_approve() {
         return Err((
             StatusCode::FORBIDDEN,
-            members::refusal(&caller, "Approving this"),
+            members::refusal_to_approve(&caller, "Approving this"),
         ));
     }
     let engine = state.engine.clone();
@@ -1428,8 +1435,11 @@ async fn set_always_allowed(
     Json(req): Json<AlwaysAllowRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     // A standing exception is approval given once for every time afterwards, so it belongs
-    // to whoever may approve at all. This is the call that decides a lamp does not need a
-    // card every evening, and it must stay the call that can never cover the lock.
+    // to whoever may approve at all -- which, since Trident chose a full admin, is an admin
+    // as well as the owner. Worth saying why it is not held back: `tool_always_allow` is
+    // not a key `/api/settings` will write (the allowlist from #304 refuses it), so this is
+    // genuinely a second door rather than a lock in front of an open one -- and a lock kept
+    // against somebody who may turn the sandbox off would be the decoration.
     if !caller.may_approve() {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2443,7 +2453,7 @@ async fn add_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberName>,
 ) -> Result<Json<members::Member>, (StatusCode, String)> {
-    owner_only(&caller, "Adding somebody to the household")?;
+    the_owner_alone(&caller, "Adding somebody to the household")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || engine.db().add_member(&req.name))
         .await
@@ -2457,7 +2467,7 @@ async fn rename_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberRename>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Renaming somebody")?;
+    the_owner_alone(&caller, "Renaming somebody")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || engine.db().rename_member(&req.id, &req.name))
         .await
@@ -2470,18 +2480,20 @@ async fn rename_member(
 ///
 /// `MemoryDb::set_member_authority` refuses the *owner's own row*, so no call can leave the
 /// house without somebody who can approve things. It does **not** refuse raising another
-/// member to `Authority::Owner`, and an earlier version of this comment said it did. The
-/// difference matters: the second reading would make this route incapable of granting
-/// approval, and the code has always been capable of it. Nothing in the interface offers
-/// it -- the Household pane shows a member's authority and has no control that changes it --
-/// so the capability is reachable by a request and by nothing a person can tap. Said out
-/// loud here rather than left to be rediscovered.
+/// member to `Authority::Owner`, and an earlier version of this comment said it did.
+///
+/// The Household pane has a control on this route, and it offers two of the three values:
+/// a member can be made an `Admin` and taken back down. A second `Owner` is reachable by a
+/// request and by nothing a person can tap. That is still the right shape now that an admin
+/// runs the machine, because the one thing the owner has left is deciding who lives here --
+/// a button that hands *that* away as a side effect of promoting somebody would be a
+/// different decision from the one that was made, and it is not this route's to make.
 async fn set_member_authority(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberAuthority>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Changing what somebody may do")?;
+    the_owner_alone(&caller, "Changing what somebody may do")?;
     let engine = state.engine.clone();
     let changed = tokio::task::spawn_blocking(move || {
         engine.db().set_member_authority(&req.id, req.authority)
@@ -2506,7 +2518,7 @@ async fn remove_member(
     CallerOf(caller): CallerOf,
     Json(req): Json<MemberId>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Removing somebody from the household")?;
+    the_owner_alone(&caller, "Removing somebody from the household")?;
     let engine = state.engine.clone();
     let removed = tokio::task::spawn_blocking(move || engine.db().remove_member(&req.id))
         .await
@@ -2546,7 +2558,7 @@ async fn set_device_owner(
     CallerOf(caller): CallerOf,
     Json(req): Json<DeviceOwnerRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    owner_only(&caller, "Saying whose a device is")?;
+    the_owner_alone(&caller, "Saying whose a device is")?;
     let owner = if req.shared {
         serve_auth::DeviceOwner::Shared
     } else {
@@ -2578,9 +2590,24 @@ async fn set_device_owner(
     }
 }
 
-/// Refuses anybody but the owner, in the words `members::refusal` chooses.
+/// Refuses anybody who may not change what the machine will do -- the owner and, since
+/// Trident's call, an admin. In the words `members::refusal` chooses.
 fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
     if caller.may_write_settings() {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
+}
+
+/// Refuses anybody but the owner for the handful of calls that decide **who lives here**.
+///
+/// Kept apart from `owner_only` rather than folded into it, because the two now admit
+/// different people and the difference is the entire remaining meaning of the `Owner` rung.
+/// An admin runs the machine; the owner decides who may run it. The two directions an admin
+/// could otherwise take the house away from the person whose house it is are making more
+/// admins, and `revoke` with `id: "all"`, which cuts off every paired device at once.
+fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_change_the_household() {
         return Ok(());
     }
     Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
@@ -2661,6 +2688,73 @@ async fn open_vault_folder(
 /// outside the vault folder than the companion's own tools can -- vault::reader checks
 /// every name it is handed, both for its shape and, after canonicalising, for where it
 /// actually lands.
+async fn connectors_list(State(state): State<AppState>) -> Json<Vec<crate::connectors::Server>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::connectors(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+async fn connectors_save(
+    State(state): State<AppState>,
+    Json(servers): Json<Vec<crate::connectors::Server>>,
+) -> Result<Json<Vec<crate::connectors::Server>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || commands::save_connectors(&engine, servers))
+        .await
+        .map_err(internal_error)?
+        // A name that is not a name, a missing command, two connectors sharing a name: all
+        // of them are the caller's mistake rather than the server's.
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct ConnectorName {
+    name: String,
+}
+
+/// Starts one connector and asks it what it offers.
+///
+/// Deliberately a request of its own rather than something saving a connector does for
+/// you: starting somebody else's program is an act, and it happens when the operator
+/// presses the button that says so.
+async fn connectors_check(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorName>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server =
+        tokio::task::spawn_blocking(move || commands::probe_connector(&engine, &body.name))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorAllow {
+    name: String,
+    tool: String,
+    allowed: bool,
+}
+
+async fn connectors_allow(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorAllow>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::allow_connector_tool(&engine, &body.name, &body.tool, body.allowed)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
 async fn vault_notes(State(state): State<AppState>) -> Json<Vec<vault::reader::NoteSummary>> {
     let engine = state.engine.clone();
     Json(

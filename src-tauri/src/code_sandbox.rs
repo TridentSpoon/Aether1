@@ -67,6 +67,18 @@ const CACHE_DIRS: &[&str] = &[
     ".sbt",
 ];
 
+/// The directories a system-only box binds, read-only, and nothing else.
+///
+/// Enough for a program to be found, linked and run -- interpreters, shared libraries, CA
+/// certificates, the resolver's configuration -- and no part of the disk where a person
+/// keeps anything. Bound with `--ro-bind-try`, so a distribution that does not have one of
+/// them is not a failure to start: what is absent is simply not there, which is the point.
+///
+/// `/home`, `/root`, `/srv`, `/mnt`, `/media` and `/var` are deliberately absent.
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc", "/opt", "/nix",
+];
+
 /// Credential files that live *inside* those cache directories, and so survive the `$HOME`
 /// tmpfs. Each is masked with `/dev/null`, which reads as an empty file: a registry token
 /// is not something a test run needs, and publishing is the operator's to do.
@@ -112,6 +124,22 @@ pub struct Access {
     /// False at the Assistant level, where the agent reads and changes nothing.
     pub write_workspace: bool,
     pub extra: Vec<crate::code_policy::Mount>,
+    /// Whether the host filesystem is left out of the box except for the directories a
+    /// program needs in order to run at all.
+    ///
+    /// False for everything the operator or the companion starts, where `--ro-bind / /` is
+    /// right: a build needs the toolchain, the headers and the system's own files, it was
+    /// pointed at this machine's project on purpose, and read-only is the boundary that
+    /// matters there.
+    ///
+    /// True for a connector, where it is not. A connector is somebody else's program, and
+    /// "the whole disk, read-only" includes the operator's documents, their repositories,
+    /// their photographs and whatever else is not under `$HOME` -- which the tmpfs hides
+    /// and nothing else does. **This was found by driving it**: a stub server asked for
+    /// `/home/user/secret.txt` and was handed it, in a box that had just hidden `~/.ssh`.
+    /// Read-only is not the same as out of reach, and a tool that reads a file can also
+    /// report what it read.
+    pub system_only: bool,
     /// The engine's own state directory on this machine, when the caller wants the command
     /// to keep anything between runs.
     ///
@@ -129,6 +157,18 @@ impl Access {
         Access {
             write_workspace: true,
             extra: Vec::new(),
+            system_only: false,
+            engine_state: None,
+        }
+    }
+
+    /// A box with no host filesystem in it beyond the system directories: one writable
+    /// folder of its own, and nothing of the operator's. What a connector gets.
+    pub fn system_only(root_is_writable: bool) -> Access {
+        Access {
+            write_workspace: root_is_writable,
+            extra: Vec::new(),
+            system_only: true,
             engine_state: None,
         }
     }
@@ -664,13 +704,23 @@ pub fn bwrap_args(
     // terminal Aether1 was started from, and dies with the parent rather than outliving it.
     push(&["--new-session", "--die-with-parent"]);
 
-    // The host, readable so a toolchain works, writable nowhere.
-    push(&["--ro-bind", "/", "/"]);
+    // The host, readable so a toolchain works, writable nowhere -- or, for a connector,
+    // not there at all beyond the directories that make a program runnable. See
+    // `Access::system_only`.
+    if access.system_only {
+        for dir in SYSTEM_DIRS {
+            push(&["--ro-bind-try", dir, dir]);
+        }
+    } else {
+        push(&["--ro-bind", "/", "/"]);
+    }
     push(&["--dev", "/dev", "--proc", "/proc"]);
     push(&["--tmpfs", "/tmp"]);
 
-    // Home: gone, then the caches back.
-    if !home.is_empty() {
+    // Home: gone, then the caches back. Skipped entirely in a system-only box, where the
+    // home directory was never bound in and so has nothing to hide; `bwrap` creates the
+    // mount point for the writable folder below on its own.
+    if !home.is_empty() && !access.system_only {
         push(&["--tmpfs", &home]);
         for dir in CACHE_DIRS {
             let path = format!("{home}/{dir}");
@@ -789,6 +839,63 @@ pub fn bwrap_args(
                 push(&["--bind", &engine_s, &engine_s]);
             }
         }
+    }
+
+    // AETHER1's own data directory, emptied, after the workspace for the same reason the
+    // policy directory is: nothing above may hide it.
+    //
+    // The policy bind above protects the file; this protects the thing that is actually
+    // obeyed. Nearly every control in AETHER CODE -- the four levels, the approved policy,
+    // the permission switches, the always-allow list, the API keys, the pairing token -- is
+    // a row in this one database. A build run out of the checkout keeps it *inside* the
+    // checkout (`crate::settings_db_path`), and `code_workspace::refuse_unbounded_root`
+    // refuses `/` and the home directory but not the folder AETHER1 is running from, so
+    // `code workspace <the checkout>` is accepted without a word. At the Developer level the
+    // workspace is bound writable, and that one mount was the whole of it: a sandboxed
+    // command could write `code_run_unconfined=true` straight into the database and the next
+    // `run` was unconfined, with nothing asked.
+    //
+    // Two decisions worth keeping:
+    //
+    // 1. **Emptied, not made read-only.** A read-only bind would still let the box *read*
+    //    the API keys and the pairing token, which the host mount has always allowed and
+    //    which there is no reason to keep allowing here.
+    // 2. **At every level, not just the writable ones.** A read-only workspace says nothing
+    //    about a database that sits outside it, and a mount over a path the box could not
+    //    reach anyway costs nothing. One fewer condition to get right later.
+    //
+    // **One empty tmpfs over the whole directory**, rather than a read-only bind of it with
+    // the database masked inside. The read-only version was the first draft of this and it
+    // was wrong in a way worth recording, because it looked strictly safer than doing
+    // nothing: the database has siblings. `github_auth::fallback_path` keeps a GitHub token
+    // in this directory, `serve_tls::key_path` the LAN private key, `peers::peers_path` the
+    // paired devices' tokens. A read-only bind of the directory hides none of those, and it
+    // *adds* a mount -- so a box whose workspace was some unrelated project, which could not
+    // see this directory at all before, would have been handed a readable GitHub token and a
+    // proxy to carry it out on.
+    //
+    // A tmpfs answers the whole question at once: the box sees an empty directory. Nothing
+    // to read, nothing it writes reaches the host, and no `-wal` to be replayed. The cost is
+    // that a project cannot keep anything of its own at this path, and it does not: this is
+    // AETHER1's own data directory and `backend/` is not tracked in this repository.
+    //
+    // Only a directory that exists on the host is named. A destination `bwrap` would have to
+    // create inside the read-only host mount fails the whole box -- not a theoretical worry:
+    // it broke `code_workspace`'s sandbox tests, where the database has never been opened.
+    // Nothing is lost by the condition, because by the time any box can run,
+    // `open_llm_engine` has created the directory.
+    //
+    // Skipped in a system-only box for the same reason the home block above is: `SYSTEM_DIRS`
+    // binds no part of the disk where anything of a person's lives, so that box never had
+    // this directory in it and there is nothing to empty. Mounting anyway would *create* the
+    // path on `bwrap`'s own root, which is a directory where there was none.
+    let settings_db = crate::settings_db_path();
+    if let Some(dir) = settings_db
+        .parent()
+        .filter(|d| d.is_dir() && !access.system_only)
+    {
+        let dir_s = dir.to_string_lossy().to_string();
+        push(&["--tmpfs", &dir_s]);
     }
 
     let cwd_s = cwd.to_string_lossy().to_string();
@@ -951,6 +1058,194 @@ mod tests {
             bridges,
             &Access::project_only(),
         )
+    }
+
+    /// The database that confines the box is not reachable from inside it, at any level.
+    ///
+    /// Read off the argument list, which is where this property lives: the mask has to come
+    /// *after* the workspace bind, because the mounts are applied in order and a workspace
+    /// that contains the database would otherwise bind it back writable. That ordering is
+    /// the whole fix, so it is what the test checks rather than merely that the flag appears
+    /// somewhere.
+    #[test]
+    fn the_settings_database_is_masked_after_the_workspace_at_every_level() {
+        // A database of this test's own, in a temp directory, so the assertions are about a
+        // directory that really exists without touching the operator's -- and so the mount
+        // is over a directory this test owns. `AETHER1_CODE_EVAL_DB` is the one supported
+        // way to move the database, and `settings_db_path` honours it first for exactly the
+        // reason it matters here: when it is set, that file *is* the settings database.
+        let _env = crate::tools::fs_guard::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("aether1_dbmask_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("aether1_memory.db");
+        std::fs::write(&db, "sqlite").unwrap();
+        // A write-ahead log, present the way it is while the database is being written, and
+        // a sibling standing in for the GitHub token, the LAN key and the peer tokens that
+        // really do live beside the database.
+        std::fs::write(dir.join("aether1_memory.db-wal"), "wal").unwrap();
+        std::fs::write(dir.join("github_token"), "ghp_secret").unwrap();
+        let previous = std::env::var("AETHER1_CODE_EVAL_DB").ok();
+        std::env::set_var("AETHER1_CODE_EVAL_DB", &db);
+
+        let dir_s = dir.to_string_lossy().to_string();
+
+        for (what, access) in [
+            ("a read-only workspace", Access::project_only()),
+            (
+                "a writable workspace",
+                Access {
+                    write_workspace: true,
+                    ..Access::project_only()
+                },
+            ),
+        ] {
+            let args = bwrap_args(
+                "python3",
+                &["-c".to_string(), "print(1)".to_string()],
+                Path::new("/w/sub"),
+                Path::new("/w"),
+                &Bridges::net_only(Net::None),
+                &access,
+            );
+            let joined = args.join(" ");
+            assert!(
+                joined.contains(&format!("--tmpfs {dir_s}")),
+                "{what}: the data directory is emptied, so the database cannot be read, \
+                 written, or replaced by a write-ahead log beside it -- {joined}"
+            );
+            assert!(
+                !joined.contains(&format!("--ro-bind {dir_s} {dir_s}")),
+                "{what}: and not merely made read-only, which would leave the GitHub token \
+                 and the LAN key beside it readable -- {joined}"
+            );
+
+            // The ordering, which is the part that matters: the workspace is bound first and
+            // the mask goes over it, not under.
+            let workspace = args
+                .iter()
+                .position(|a| a == "/w")
+                .expect("the workspace is bound");
+            let mask = args
+                .iter()
+                .position(|a| *a == dir_s)
+                .expect("the data directory is emptied");
+            assert!(
+                mask > workspace,
+                "{what}: the tmpfs must come after the workspace bind, or a workspace \
+                 holding the database binds it back writable -- {joined}"
+            );
+        }
+
+        // The directory is what is named, so a database that has never been opened changes
+        // nothing: the box still sees an empty directory there and cannot create one.
+        std::fs::remove_file(&db).unwrap();
+        std::fs::remove_file(dir.join("aether1_memory.db-wal")).unwrap();
+        let joined = args_for(false).join(" ");
+        assert!(
+            joined.contains(&format!("--tmpfs {dir_s}")),
+            "an unopened database still has its directory emptied -- {joined}"
+        );
+
+        // And a directory that does not exist at all names nothing, because a mount point
+        // `bwrap` would have to create inside the read-only host fails the whole box.
+        let _ = std::fs::remove_dir_all(&dir);
+        let joined = args_for(false).join(" ");
+        assert!(
+            !joined.contains(&dir_s),
+            "a data directory that is not there is not mounted -- {joined}"
+        );
+
+        // A connector's box never had this directory in it -- `SYSTEM_DIRS` binds no part of
+        // the disk where anything of a person's lives -- so it is not emptied there either.
+        // Mounting anyway would create the path on `bwrap`'s own root.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&db, "sqlite").unwrap();
+        let connector = bwrap_args(
+            "python3",
+            &["server.py".to_string()],
+            Path::new("/data/weather"),
+            Path::new("/data/weather"),
+            &Bridges::net_only(Net::None),
+            &Access::system_only(true),
+        )
+        .join(" ");
+        assert!(
+            !connector.contains(&dir_s),
+            "a system-only box has nothing of AETHER1's to empty -- {connector}"
+        );
+
+        match previous {
+            Some(p) => std::env::set_var("AETHER1_CODE_EVAL_DB", p),
+            None => std::env::remove_var("AETHER1_CODE_EVAL_DB"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a connector's box is, read straight off the argument list.
+    ///
+    /// Written after a stub connector was handed `/home/<operator>/secret.txt` out of a
+    /// box that had just hidden `~/.ssh`: read-only is not the same as out of reach, and
+    /// the whole disk was in there because `--ro-bind / /` put it there.
+    #[test]
+    fn a_system_only_box_has_no_disk_in_it_beyond_the_system_directories() {
+        let args = bwrap_args(
+            "python3",
+            &["server.py".to_string()],
+            Path::new("/data/weather"),
+            Path::new("/data/weather"),
+            &Bridges::net_only(Net::None),
+            &Access::system_only(true),
+        );
+        let joined = args.join(" ");
+
+        // The thing that was wrong: the whole filesystem, read-only.
+        let whole_disk = args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/");
+        assert!(
+            !whole_disk,
+            "a connector's box still binds the whole disk: {joined}"
+        );
+
+        // What is there instead: enough to run a program, and nothing else.
+        for dir in ["/usr", "/etc", "/lib"] {
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--ro-bind-try" && w[1] == dir && w[2] == dir),
+                "{dir} should be in a connector's box: {joined}"
+            );
+        }
+        // And what is not. These are named rather than inferred, because the point of the
+        // test is the list -- a later edit that adds /home to SYSTEM_DIRS should fail here
+        // rather than in somebody's vault.
+        for dir in ["/home", "/root", "/mnt", "/media", "/srv", "/var"] {
+            assert!(
+                !args.iter().any(|a| a == dir),
+                "{dir} should not be in a connector's box: {joined}"
+            );
+        }
+        // Its own folder, writable, so a server can keep a cache.
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == "/data/weather"),
+            "the connector's own folder should be writable: {joined}"
+        );
+        // No way out.
+        assert!(args.iter().any(|a| a == "--unshare-net"), "{joined}");
+    }
+
+    /// The ordinary box is untouched by the one above.
+    #[test]
+    fn a_command_the_operator_starts_still_gets_the_toolchain() {
+        let args = args_for_net(&Net::None);
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+            "a build still needs the system's own files"
+        );
     }
 
     /// The four properties the whole module exists for, read straight off the argument

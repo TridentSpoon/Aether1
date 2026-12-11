@@ -1329,6 +1329,42 @@ mod tests {
     }
 
     #[test]
+    fn an_admin_survives_a_round_trip_through_the_database() {
+        // The `authority` column holds the word, not a number, so a third rung needs no
+        // migration -- but it does need the word to come back as itself. A row that went in
+        // as `admin` and came back as `member` would silently take a yes away from
+        // somebody who had been given one.
+        let db = temp_db("members_admin_round_trip");
+        let steph = db.add_member("Steph").unwrap();
+        assert!(db
+            .set_member_authority(&steph.id, Authority::Admin)
+            .unwrap());
+
+        let read = db.member(&steph.id).unwrap().unwrap();
+        assert_eq!(read.authority, Authority::Admin);
+        assert!(read.authority.may_approve());
+        assert!(read.authority.may_write_settings());
+        // The one thing the word still has to carry: an admin is not the owner.
+        assert!(!read.authority.may_change_the_household());
+
+        // And through the whole list, which is what the Household pane draws from.
+        let listed = db.members().unwrap();
+        let hers = listed.iter().find(|m| m.id == steph.id).unwrap();
+        assert_eq!(hers.authority, Authority::Admin);
+
+        // Lowering again is the same call with the other word, and takes the yes back.
+        assert!(db
+            .set_member_authority(&steph.id, Authority::Member)
+            .unwrap());
+        assert!(!db
+            .member(&steph.id)
+            .unwrap()
+            .unwrap()
+            .authority
+            .may_approve());
+    }
+
+    #[test]
     fn the_owners_own_row_cannot_be_demoted_or_removed() {
         // A house with nobody who can approve anything cannot approve putting one back.
         let db = temp_db("members_owner_immovable");

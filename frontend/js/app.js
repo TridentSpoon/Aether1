@@ -1526,37 +1526,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     /* The named palettes, built from the preset list rather than from markup.
-       What a swatch *does* depends on the mode, which is the whole of the change here:
-       in Cyberpunk it is the palette, ground included; in Daylight and Midnight it is the
-       two accents, worn on the shell those modes were designed with. The two flat presets
-       are not offered as swatches -- they are what those modes already are, which is what
-       the mode buttons above and the reset button below already say. */
+       What a swatch *does* depends on where it came from:
+
+         - a palette drawn for this shell (Steampunk's brass, pewter, orichalcum, emerald)
+           brings its ground as well as its accents, because the ground is part of the
+           drawing -- pewter wants a cool charcoal and emerald a green-black, and either of
+           them on walnut is the wrong machine;
+         - a palette borrowed from Cyberpunk hands over its two accents only, worn on the
+           shell you are already in.
+
+       In Cyberpunk itself every swatch is the whole palette, which is the same rule: there
+       they are all its own. */
     function renderThemePalette(theme) {
         const grid = document.getElementById('theme-palette-grid');
         if (!grid) return;
         const accentOnly = Aether1Theme.groundIsFixed(theme.mode);
-        const list = Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk');
-        if (accentOnly) {
-            // The mode's own accents belong in the row too, or the palette it ships with is
-            // the one thing you cannot pick.
-            const own = Aether1Theme.preset(theme.mode);
-            if (own) list.unshift(own);
-        }
+        // Its own first, then the borrowable ones. A mode's own palettes are the answer to
+        // "what does this shell look like"; the rest are a question about accents.
+        const list = (accentOnly ? Aether1Theme.presetsFor(theme.mode) : [])
+            .concat(Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk'));
         grid.innerHTML = '';
         list.forEach((p) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'theme-palette-btn';
             btn.dataset.colorTheme = p.id;
-            btn.title = accentOnly
-                ? `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`
-                : `${p.label}: the whole palette, background included`;
+            const isOwn = p.mode === theme.mode;
+            btn.title = (!accentOnly || isOwn)
+                ? `${p.label}: the whole palette, background included`
+                : `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`;
             const bars = document.createElement('span');
             bars.className = 'theme-palette-bars';
             bars.setAttribute('aria-hidden', 'true');
             // In accent mode the ground bar is the mode's own, not the preset's, so the
             // swatch shows what pressing it would actually paint.
-            const ground = accentOnly ? theme.colours.background : p.background;
+            const ground = (!accentOnly || isOwn) ? p.background : theme.colours.background;
             [ground, p.main, p.highlight].forEach((hex) => {
                 const bar = document.createElement('span');
                 bar.className = 'theme-palette-bar';
@@ -1576,7 +1580,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.appendChild(label);
             btn.addEventListener('click', () => {
                 voiceEngine.playSFX('click');
-                paintTheme(accentOnly ? Aether1Theme.setAccents(p.id) : Aether1Theme.setPreset(p.id));
+                paintTheme((!accentOnly || isOwn) ? Aether1Theme.setPreset(p.id) : Aether1Theme.setAccents(p.id));
             });
             grid.appendChild(btn);
         });
@@ -1658,17 +1662,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const groundNote = document.getElementById('theme-ground-note');
         if (groundNote) {
-            groundNote.textContent = accentOnly
-                ? `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`
-                : '';
+            const family = accentOnly ? Aether1Theme.presetsFor(theme.mode).length : 0;
+            groundNote.textContent = !accentOnly
+                ? ''
+                : family > 1
+                    /* A shell with several drawn colourways: the ground still is not a
+                       colour you mix, but it is not one fixed colour either. */
+                    ? `${Aether1Theme.MODE_LABELS[theme.mode]} comes in ${family} colourways, each with the page it was drawn on. The accents are yours on any of them, and Depth below moves how dark that page sits.`
+                    : `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`;
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 
@@ -1684,9 +1693,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // palette is simply untouched, which is worth saying instead.
             themeEntryMeta.textContent = !named
                 ? 'Colours of your own'
-                : named.id === theme.mode
+                : named.id === Aether1Theme.DEFAULT_PRESET[theme.mode]
                     ? 'As it was designed'
-                    : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
+                    /* One of the shell's other drawn colourways: its name is the whole
+                       answer, because it is this shell and not a borrowing. */
+                    : named.mode === theme.mode
+                        ? named.label
+                        : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
         }
         const painted = Aether1Theme.variablesFor(theme.mode, theme.colours);
         [['main', '--neon-cyan'], ['mid', '--neon-blue'], ['highlight', '--neon-purple']].forEach(([name, variable]) => {
@@ -3055,7 +3068,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const what = `Approving ${tool}`;
         return caller.kind === 'shared'
             ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+            : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
     }
 
     async function toolsApi(path, options) {
@@ -3118,7 +3131,13 @@ document.addEventListener('DOMContentLoaded', () => {
             always.className = 'block text-[10px] font-mono text-slate-500 mt-2';
             always.textContent = isElevation
                 ? 'There is no "stop asking" for this. What runs without asking is decided by the persona\u2019s field, in Settings.'
-                : `${action.tool} is asked about every time — approving it once would approve every command.`;
+                /* The connector door has a narrower answer than "stop asking", and saying
+                   "every command" here would point at the wrong one: ticking use_connector
+                   would allow every tool of every connector, which is why it cannot be
+                   ticked at all. The tick that exists is per tool, in Settings. */
+                : action.tool === 'use_connector'
+                    ? 'Approving this runs one tool of one connector, once. To stop being asked about this tool, tick it under Connectors in Settings — which allows that tool alone.'
+                    : `${action.tool} is asked about every time — approving it once would approve every command.`;
         }
 
         const buttons = document.createElement('div');
@@ -3127,7 +3146,7 @@ document.addEventListener('DOMContentLoaded', () => {
         approveBtn.className = 'text-xs font-mono border border-emerald-500/50 text-emerald-300 px-3 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/40 cursor-pointer';
         approveBtn.textContent = '✔ Approve';
         const rejectBtn = document.createElement('button');
-        rejectBtn.className = 'text-xs font-mono border border-rose-500/50 text-rose-300 px-3 py-1 rounded bg-rose-950/40 hover:bg-rose-900/40 cursor-pointer';
+        rejectBtn.className = 'text-xs font-mono border border-rose-500/50 text-red-400 px-3 py-1 rounded bg-rose-950/40 hover:bg-rose-900/40 cursor-pointer';
         rejectBtn.textContent = '✖ Decline';
         buttons.appendChild(approveBtn);
         buttons.appendChild(rejectBtn);
@@ -3160,7 +3179,7 @@ document.addEventListener('DOMContentLoaded', () => {
                    rather than by guessing at the one currently open. */
                 if (data && data.session_id) await resumeAfterAction(action.id);
             } catch (e) {
-                settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
             }
         };
 
@@ -3172,7 +3191,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 else await toolsApi(`/api/actions/${action.id}/reject`, { method: 'POST' });
                 settle('✖ Declined', 'text-slate-400');
             } catch (e) {
-                settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
             }
         };
 
@@ -3192,12 +3211,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!card.isConnected) return;
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
-            // The promise is about a tool and only the approver can make it.
+            // The promise is about a tool and belongs to whoever may approve at all, which
+            // is an admin as well as the owner.
             always.classList.toggle('hidden', !allowed);
             notAllowed.classList.toggle('hidden', allowed);
             notAllowed.textContent = allowed
                 ? ''
-                : (callerState && callerState.refusal)
+                : callerState
                     ? members_refusalFor(callerState, action.tool)
                     : 'Working out what this screen may do…';
         };
@@ -3223,7 +3243,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const ACTION_TONES = {
         executed: 'text-emerald-300 border-emerald-500/30',
-        failed: 'text-rose-300 border-rose-500/30',
+        failed: 'text-red-400 border-rose-500/30',
         rejected: 'text-slate-400 border-slate-600/40',
         proposed: 'text-amber-300 border-amber-500/40',
         undone: 'text-cyan-300 border-cyan-500/30'
@@ -3294,7 +3314,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             for (const action of actions) list.appendChild(renderActivityRow(action));
         } catch (e) {
-            list.innerHTML = `<div class="text-rose-300">Could not load the activity log: ${escapeHtml(e.message || e)}</div>`;
+            list.innerHTML = `<div class="text-red-400">Could not load the activity log: ${escapeHtml(e.message || e)}</div>`;
         }
     }
 
@@ -6940,6 +6960,11 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
+    /* Who lives here is the owner's alone, and it is the only thing an admin may not do.
+       Read as its own bit rather than from `mayWriteSettings`, which an admin now has: a
+       pane that drew the Household buttons from that would offer an admin four controls
+       that answer 403. Fails closed like the other two. */
+    const mayChangeHousehold = () => !!(callerState && callerState.may_change_household);
 
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
@@ -7004,16 +7029,17 @@ document.addEventListener('DOMContentLoaded', () => {
        reading a list of their own family wants to decipher. */
     function authorityWords(authority, isOwner) {
         if (isOwner) return 'sets this machine up, and approves what it does';
-        // Reachable by a request and by nothing a person can tap, and the list still has
-        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
+        // A second owner is reachable by a request and by nothing a person can tap, and the
+        // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
+        if (authority === 'admin') return 'admin \u2014 approves what the companion asks, and can change this machine';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
     function renderHousehold(members) {
         if (!householdListEl) return;
         householdListEl.replaceChildren();
-        const mayEdit = mayWriteSettings();
+        const mayEdit = mayChangeHousehold();
 
         (members || []).forEach(member => {
             const isOwner = member.id === 'owner';
@@ -7084,6 +7110,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 });
 
+                /* The switch this pane did not have.
+                 *
+                 * One button with two directions rather than a menu of authorities,
+                 * because there are two values a person can be put at from here and the
+                 * third -- a second owner -- is deliberately not among them: it is also a
+                 * second person who can turn the sandbox off. See the comment on
+                 * `set_member_authority` in server.rs.
+                 *
+                 * Three labels and not two, because a second owner that a request has
+                 * made is a row this pane must be able to undo. Drawing nothing there was
+                 * the first attempt and it was a dead end: the one authority the interface
+                 * cannot create would have been the one authority it cannot take back,
+                 * and the owner would have had to send a request to fix a row they could
+                 * see. Every direction this button goes is downward or sideways; none of
+                 * them makes an owner.
+                 */
+                const AUTHORITY_SWITCH = {
+                    owner: { label: 'Make them a member again', to: 'member',
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things, to change this machine's settings, and to decide who lives here.` },
+                    admin: { label: 'Stop them being an admin', to: 'member',
+                        ask: name => `Stop ${name} being an admin? They go back to talking to it and keeping their own conversations; anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Make them an admin', to: 'admin',
+                        // Said as what it does and what it does not, both, because the
+                        // thing people fear about this button is the thing it does not do.
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks and to change this machine's settings, which includes turning the sandbox off. Who lives here stays yours alone.` },
+                };
+                const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
+                const authority = document.createElement('button');
+                authority.type = 'button';
+                authority.className = 'cyber-btn text-[10px] py-1 px-2';
+                authority.dataset.memberAuthority = member.id;
+                authority.textContent = step.label;
+                authority.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(step.ask(member.name))) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/authority', 'member_authority_rust',
+                            { id: member.id, authority: step.to });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(authority);
+
                 buttons.append(rename, remove);
                 row.appendChild(buttons);
             }
@@ -7097,9 +7169,11 @@ document.addEventListener('DOMContentLoaded', () => {
             householdListEl.appendChild(empty);
         }
 
-        // Somebody who cannot write settings cannot add or remove a member either, and the
+        // Somebody who may not decide who lives here cannot add or remove a member, and the
         // honest thing is to say so where the buttons would have been rather than let them
-        // press one and collect a 403. The sentence is the backend's own.
+        // press one and collect a 403. The sentence is the backend's own. Note this now
+        // catches an *admin* too, who may change every setting on the machine and still may
+        // not add somebody to the house.
         const canAdd = mayEdit;
         if (householdAddName) householdAddName.disabled = !canAdd;
         if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
@@ -7109,7 +7183,12 @@ document.addEventListener('DOMContentLoaded', () => {
         // this screen is did not come back -- which fails closed, so the pane has to say
         // that rather than leave an owner looking at a list with no buttons and no reason.
         householdSays(callerState
-            ? (callerState.refusal || '')
+            // An admin has no `refusal` -- nothing about *changing the machine* refuses
+            // them -- so the household refusal is worded here, where the distinction
+            // between running the machine and deciding who runs it lives.
+            ? (callerState.may_write_settings
+                ? 'Who lives here is the owner\u2019s to decide. You can change everything else about this machine.'
+                : (callerState.refusal || ''))
             : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
     }
 
@@ -7128,11 +7207,21 @@ document.addEventListener('DOMContentLoaded', () => {
             : callerState.kind === 'member'
                 ? `This screen is ${name}'s.`
                 : `This screen is ${name}, which belongs to nobody in particular.`;
-        const may = callerState.may_write_settings
+        /* Ordered from the top of the ladder down, and read from the bit that is true of
+           exactly that rung. `may_write_settings` was the first branch while it meant "the
+           owner"; the moment an admin had it too, an admin's screen said "You approve what
+           the machine does", which is the owner's sentence and says nothing about the one
+           thing she is refused. Driven, not reasoned about -- it read correctly in every
+           test and wrongly on her phone. */
+        const may = callerState.may_change_household
             ? 'You approve what the machine does.'
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
-                : 'It can talk, and anything that changes the machine waits for the owner.';
+                : callerState.may_write_settings
+                    // An admin, told what they can do before what they cannot: the first
+                    // half is why they were given the rung.
+                    ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
+                    : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }
 
@@ -15594,6 +15683,208 @@ document.addEventListener('DOMContentLoaded', () => {
     let noteTrail = [];
     let notesCache = [];
 
+    /* ------------------------------------------------------------------ */
+    /* Connectors: other people's MCP servers, listed and approved per tool. */
+    /*                                                                      */
+    /* The pane is deliberately plain. What a connector is allowed to do is  */
+    /* decided by the sandbox and by the tick beside each tool, so there is  */
+    /* nothing here that pretends to be a permission -- the list, what the   */
+    /* server said it offers, and one checkbox per tool.                     */
+    /* ------------------------------------------------------------------ */
+
+    const connectorsList = document.getElementById('connectors-list');
+
+    async function fetchConnectors() {
+        if (IS_TAURI) return tauriInvoke('connectors_rust');
+        const res = await apiFetch('/api/connectors');
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveConnectors(servers) {
+        if (IS_TAURI) return tauriInvoke('save_connectors_rust', { servers });
+        const res = await apiFetch('/api/connectors', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(servers),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function checkConnector(name) {
+        if (IS_TAURI) return tauriInvoke('check_connector_rust', { name });
+        const res = await apiFetch('/api/connectors/check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function allowConnectorTool(name, tool, allowed) {
+        if (IS_TAURI) return tauriInvoke('allow_connector_tool_rust', { name, tool, allowed });
+        const res = await apiFetch('/api/connectors/allow', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, tool, allowed }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    function renderConnectors(servers) {
+        if (!connectorsList) return;
+        connectorsList.textContent = '';
+        if (!servers.length) {
+            const empty = document.createElement('p');
+            empty.className = 'text-[10px] font-mono text-slate-400 leading-snug';
+            empty.textContent = 'Nothing connected yet. An MCP server is a command -- add one below, '
+                + 'then press Check to see what it offers.';
+            connectorsList.appendChild(empty);
+            return;
+        }
+        servers.forEach((server) => {
+            const card = document.createElement('div');
+            card.className = 'border border-cyan-500/40 rounded p-2 bg-slate-900';
+
+            const head = document.createElement('div');
+            head.className = 'flex items-center gap-2 flex-wrap';
+            const name = document.createElement('span');
+            name.className = 'font-mono text-xs text-cyan-200';
+            name.textContent = server.name;
+            const command = document.createElement('span');
+            command.className = 'font-mono text-[10px] text-slate-500 truncate';
+            command.textContent = [server.command].concat(server.args || []).join(' ');
+            head.append(name, command);
+
+            const check = document.createElement('button');
+            check.type = 'button';
+            check.className = 'ml-auto text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+                + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer';
+            check.textContent = 'Check';
+            check.addEventListener('click', async () => {
+                check.disabled = true;
+                check.textContent = 'Checking…';
+                try {
+                    await checkConnector(server.name);
+                } catch (err) {
+                    /* The status line carries the reason: probe writes it down even when it
+                       fails, so the next paint shows what went wrong rather than a toast
+                       that is gone before it is read. */
+                } finally {
+                    await loadConnectors();
+                }
+            });
+
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'text-[10px] font-mono text-red-400 hover:text-red-400 '
+                + 'border border-rose-500/50 rounded px-2 py-0.5 bg-rose-950/40 cursor-pointer';
+            remove.textContent = 'Remove';
+            remove.addEventListener('click', async () => {
+                const left = servers.filter((s) => s.name !== server.name);
+                try {
+                    await saveConnectors(left.map(asSaved));
+                } finally {
+                    await loadConnectors();
+                }
+            });
+            head.append(check, remove);
+            card.appendChild(head);
+
+            const status = document.createElement('div');
+            status.className = 'font-mono text-[10px] text-slate-400 mt-1 leading-snug';
+            status.textContent = server.status || 'not checked yet';
+            card.appendChild(status);
+
+            (server.tools || []).forEach((tool) => {
+                const row = document.createElement('label');
+                row.className = 'flex items-start gap-2 mt-1.5 cursor-pointer';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.className = 'mt-0.5 rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0';
+                box.checked = (server.allowed || []).includes(tool.name);
+                box.addEventListener('change', async () => {
+                    box.disabled = true;
+                    try {
+                        await allowConnectorTool(server.name, tool.name, box.checked);
+                    } finally {
+                        await loadConnectors();
+                    }
+                });
+                const text = document.createElement('span');
+                text.className = 'font-mono text-[10px] text-slate-300 leading-snug';
+                const label = document.createElement('span');
+                label.className = 'text-cyan-200';
+                label.textContent = tool.name;
+                text.append(label, document.createTextNode(
+                    ` — ${tool.description || 'the connector gave no description'}`
+                ));
+                row.append(box, text);
+                card.appendChild(row);
+            });
+
+            if ((server.tools || []).length) {
+                const note = document.createElement('p');
+                note.className = 'font-mono text-[10px] text-slate-500 leading-snug mt-1';
+                note.textContent = 'Ticked tools run without asking. The rest are put to you each time.';
+                card.appendChild(note);
+            }
+            connectorsList.appendChild(card);
+        });
+    }
+
+    /* What the server is told about a connector: the operator's own fields and nothing
+       else. The tools and the ticks are the backend's to keep -- posting them back would
+       be a page claiming a tool was already approved. */
+    function asSaved(server) {
+        return { name: server.name, command: server.command, args: server.args || [] };
+    }
+
+    async function loadConnectors() {
+        if (!connectorsList) return;
+        try {
+            renderConnectors(await fetchConnectors());
+        } catch (err) {
+            connectorsList.textContent = '';
+            const failed = document.createElement('p');
+            failed.className = 'text-[10px] font-mono text-red-400';
+            failed.textContent = `The connector list could not be read: ${err.message || err}`;
+            connectorsList.appendChild(failed);
+        }
+    }
+
+    document.getElementById('btn-connector-add')?.addEventListener('click', async () => {
+        const nameEl = document.getElementById('connector-name');
+        const commandEl = document.getElementById('connector-command');
+        const argsEl = document.getElementById('connector-args');
+        const errorEl = document.getElementById('connector-add-error');
+        if (!nameEl || !commandEl) return;
+        if (errorEl) errorEl.textContent = '';
+        const next = {
+            name: nameEl.value.trim(),
+            command: commandEl.value.trim(),
+            args: (argsEl?.value || '').split(' ').map((a) => a.trim()).filter(Boolean),
+        };
+        try {
+            const current = (await fetchConnectors()).map(asSaved);
+            await saveConnectors(current.concat([next]));
+            nameEl.value = '';
+            commandEl.value = '';
+            if (argsEl) argsEl.value = '';
+            await loadConnectors();
+        } catch (err) {
+            if (errorEl) errorEl.textContent = String(err.message || err);
+        }
+    });
+
+    /* Filled when the section is chosen rather than on load: reading the list is cheap,
+       but a pane nobody opened is a pane nobody needs painted. */
+    document.addEventListener('aether-settings-section', (event) => {
+        if (event.detail === 'connectors') loadConnectors();
+    });
     const noteEditor = document.getElementById('note-editor');
     const noteSaveStatus = document.getElementById('note-save-status');
     const noteLinked = document.getElementById('note-linked');
@@ -17154,7 +17445,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function netDomainChip(domain, kind) {
         const chip = document.createElement('span');
         const tone = kind === 'removed'
-            ? 'border-rose-500/40 text-rose-300/80 bg-rose-950/20 line-through'
+            ? 'border-red-500/40 text-red-400/80 bg-rose-950/20 line-through'
             : kind === 'added'
                 ? 'border-emerald-500/40 text-emerald-200 bg-emerald-950/20'
                 : 'border-cyan-500/30 text-cyan-200/80 bg-slate-900/60';
@@ -17288,7 +17579,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const choices = [
             ['once', '↻ Allow once', 'border-amber-500/50 text-amber-200 bg-amber-950/40 hover:bg-amber-900/40', 'Lets this attempt through and writes nothing. The next one asks again.'],
             ['project', '✔ Allow for this project', 'border-emerald-500/50 text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/40', 'Writes the domain into this project’s .aether/policy.json. Nothing asks again.'],
-            ['deny', '✖ Refuse', 'border-rose-500/50 text-rose-300 bg-rose-950/40 hover:bg-rose-900/40', 'Refuses the connection and records it in Settings.'],
+            ['deny', '✖ Refuse', 'border-rose-500/50 text-red-400 bg-rose-950/40 hover:bg-rose-900/40', 'Refuses the connection and records it in Settings.'],
         ];
         const made = choices.map(([key, label, tone, title]) => {
             const button = document.createElement('button');
@@ -17333,7 +17624,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         deny: `✖ ${ask.host} refused`,
                     }[button.dataset.decision], button.dataset.decision === 'deny' ? 'text-slate-400' : 'text-emerald-300');
                 } catch (e) {
-                    settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                    settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
                 }
             };
         }
