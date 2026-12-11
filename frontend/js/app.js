@@ -5306,14 +5306,208 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? await tauriInvoke('get_settings_rust')
                 : await (await apiFetch('/api/settings')).json();
             const s = data?.settings || {};
-            const root = typeof s.code_workspace_root === 'string' ? s.code_workspace_root.trim() : '';
+            /* The folder the panel actually works in: the one named for it, or else the
+               project picked in Graft, which is what code_workspace::root falls back to. */
+            const named = typeof s.code_workspace_root === 'string' ? s.code_workspace_root.trim() : '';
+            const grafted = typeof s.graft_selected_project === 'string' ? s.graft_selected_project.trim() : '';
+            const root = named || grafted;
             const mayAct = s.code_perm_edit === true || s.code_perm_run === true;
-            note.classList.toggle('hidden', !!root || !mayAct);
+            const choicesShown = paintCodeStartChoices(s.code_perm_edit === true, s.code_perm_run === true, root);
+            /* The choices above the conversation already say there is no folder; the strip
+               saying it as well is the same line twice. After Not now it stays quiet too,
+               because Not now promised quiet until the next start. */
+            note.classList.toggle('hidden', !!root || !mayAct || choicesShown || codeStartChoicesSetAside);
         } catch (e) {
             /* The strip already says when the model cannot be reached. A second amber line
                about settings that could not be read says the same thing twice. */
             note.classList.add('hidden');
+            document.getElementById('code-start-choices')?.classList.add('hidden');
         }
+    }
+
+    /* "Not now" on the start choices, for this run of the app only. Nothing is written:
+       the next start offers them again, which is what was asked for. */
+    let codeStartChoicesSetAside = false;
+
+    /* Saves the few code settings the start choices touch, through the same save the
+       Settings page uses, so the two can never disagree about what was written. */
+    async function saveCodeStartSetting(payload) {
+        if (IS_TAURI) {
+            await tauriInvoke('save_settings_rust', { settings: payload });
+            return;
+        }
+        const response = await apiFetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!response.ok) throw new Error((await response.text()) || 'not saved');
+    }
+
+    /* The Edit switch and the project folder, offered at the start of the panel whenever
+     * either is missing. Trident: "The option should be given at start please." Until now
+     * the panel opened ready-looking and said no only when asked to change a file, and the
+     * way to say yes was a card deep in Settings.
+     *
+     * Both stay off by default. Nothing here turns anything on by itself: each change is a
+     * button the operator presses, saved through the same path as the Settings page, and
+     * the folder is still checked by code_workspace (one project, never the whole home
+     * folder) when the panel next uses it.
+     *
+     * Returns whether the choices are on screen. */
+    function paintCodeStartChoices(editOn, runOn, root) {
+        const box = document.getElementById('code-start-choices');
+        if (!box) return false;
+        const needed = !editOn || !root;
+        if (!needed || codeStartChoicesSetAside) {
+            box.classList.add('hidden');
+            box.innerHTML = '';
+            return false;
+        }
+        box.innerHTML = '';
+
+        const head = document.createElement('p');
+        head.className = 'text-amber-300 mb-1';
+        /* Run can change the project folder too, from inside its sandbox, so with Run on
+           "cannot change it" would not be true. Said as what each switch does instead. */
+        const editLine = runOn
+            ? 'Editing is off, so AETHER CODE does not write files itself. Run is on, so programs it runs can still change the project folder.'
+            : 'AETHER CODE can read your code but not change it. Editing is off.';
+        head.textContent = editOn
+            ? 'AETHER CODE may change files, but has no project folder to change them in.'
+            : root ? editLine : `${editLine} No project folder is set.`;
+        box.appendChild(head);
+
+        const row = document.createElement('div');
+        row.className = 'flex flex-wrap items-center gap-2';
+        box.appendChild(row);
+
+        const status = document.createElement('p');
+        status.className = 'hidden mt-1 text-slate-400';
+        const say = (words, warn) => {
+            status.textContent = words;
+            status.classList.toggle('text-amber-300', !!warn);
+            status.classList.remove('hidden');
+        };
+
+        if (!editOn) {
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.className = 'cyber-btn text-[10px] py-1 px-2';
+            edit.textContent = 'Let it change files';
+            edit.title = 'Turns on Edit: changes only inside the project folder you name, and nowhere else';
+            edit.addEventListener('click', async () => {
+                voiceEngine.playSFX('click');
+                edit.disabled = true;
+                try {
+                    await saveCodeStartSetting({ code_perm_edit: true });
+                    refreshCodeWorkspaceNote();
+                } catch (e) {
+                    edit.disabled = false;
+                    say(`Edit was not turned on: ${e.message || e}`, true);
+                }
+            });
+            row.appendChild(edit);
+        }
+
+        const folderLabel = document.createElement('span');
+        folderLabel.className = 'text-slate-400 truncate max-w-[16rem]';
+        folderLabel.textContent = root ? `Project folder: ${root}` : 'No project folder';
+        folderLabel.title = root || '';
+        row.appendChild(folderLabel);
+
+        const found = document.createElement('div');
+        found.className = 'hidden mt-1 max-h-48 overflow-y-auto border border-cyan-500/20 rounded bg-slate-950/90';
+
+        const choose = document.createElement('button');
+        choose.type = 'button';
+        choose.className = 'cyber-btn text-[10px] py-1 px-2';
+        choose.textContent = root ? 'Change folder...' : 'Choose folder...';
+        choose.title = 'Pick the one project AETHER CODE may work in';
+        choose.addEventListener('click', async () => {
+            voiceEngine.playSFX('click');
+            /* In a browser the projects on this machine are the server's, not the reader's
+               (see initCodeWorkspaceBrowse), so the folder is typed where Settings has it. */
+            if (!IS_TAURI) {
+                document.getElementById('btn-code-workspace')?.click();
+                return;
+            }
+            if (!found.classList.contains('hidden')) {
+                found.classList.add('hidden');
+                return;
+            }
+            found.innerHTML = '';
+            found.classList.remove('hidden');
+            const line = (words) => {
+                const p = document.createElement('p');
+                p.className = 'p-2 text-slate-400';
+                p.textContent = words;
+                found.appendChild(p);
+            };
+            line('looking for projects...');
+            let projects = [];
+            try {
+                projects = await tauriInvoke('graft_detect_projects_rust') || [];
+            } catch (e) {
+                found.innerHTML = '';
+                line(`could not look: ${e.message || e}`);
+                return;
+            }
+            found.innerHTML = '';
+            if (!projects.length) {
+                line('No git projects found under your home folder, Projects, code, src, dev or workspace. Type the path in Settings instead.');
+                return;
+            }
+            projects.forEach((project) => {
+                const pick = document.createElement('button');
+                pick.type = 'button';
+                pick.className = 'w-full text-left p-2 hover:bg-cyan-500/10';
+                const name = document.createElement('div');
+                name.className = 'text-cyan-300 truncate';
+                name.textContent = project.name;
+                const path = document.createElement('div');
+                path.className = 'text-[9px] text-slate-500 break-all';
+                path.textContent = project.path;
+                pick.appendChild(name);
+                pick.appendChild(path);
+                pick.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    try {
+                        await saveCodeStartSetting({ code_workspace_root: project.path });
+                        refreshCodeWorkspaceNote();
+                    } catch (e) {
+                        say(`The folder was not saved: ${e.message || e}`, true);
+                    }
+                });
+                found.appendChild(pick);
+            });
+        });
+        row.appendChild(choose);
+
+        const typed = document.createElement('button');
+        typed.type = 'button';
+        typed.className = 'text-slate-500 hover:text-cyan-300 text-[10px]';
+        typed.textContent = 'Settings';
+        typed.title = 'Open the AETHER CODE permissions in Settings';
+        typed.addEventListener('click', () => document.getElementById('btn-code-workspace')?.click());
+        row.appendChild(typed);
+
+        const later = document.createElement('button');
+        later.type = 'button';
+        later.className = 'text-slate-500 hover:text-cyan-300 text-[10px] ml-auto';
+        later.textContent = 'Not now';
+        later.title = 'Hide this until the app next starts. Nothing is changed.';
+        later.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            codeStartChoicesSetAside = true;
+            refreshCodeWorkspaceNote();
+        });
+        row.appendChild(later);
+
+        box.appendChild(found);
+        box.appendChild(status);
+        box.classList.remove('hidden');
+        return true;
     }
 
     /* Opens Settings where the folder is named, with the field focused: the point of the
