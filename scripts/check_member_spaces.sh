@@ -26,7 +26,7 @@ test -f "$SERVER" || { echo "check_member_spaces: $SERVER is not there"; exit 1;
 test -f "$SPACES" || { echo "check_member_spaces: $SPACES is not there"; exit 1; }
 
 # Commands that read or write somebody's conversations or notes.
-TOUCHES='commands::(generate_response_streamed_with_media|get_messages|clear_messages|list_sessions|rename_session|delete_session|vault_[a-z_]+|open_vault_folder|approve_action|resume_after_action)\(|vault::save_note\('
+TOUCHES='commands::(generate_response_streamed_with_media|get_messages|clear_messages|list_sessions|rename_session|delete_session|vault_[a-z_]+|open_vault_folder|approve_action|resume_after_action)[(]|vault::save_note[(]'
 
 fail=0
 

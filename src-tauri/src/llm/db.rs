@@ -442,6 +442,9 @@ impl MemoryDb {
     /// source of truth and sessions only supplies a title, because a title is the one
     /// thing that can't be recovered from the transcript. A session row without messages
     /// is not a conversation yet and deliberately doesn't appear.
+    /// The owner's conversations. What the tests written before spaces existed read; the
+    /// program itself always asks `list_sessions_in` for the space it is in.
+    #[cfg(test)]
     pub fn list_sessions(&self, limit: u32) -> rusqlite::Result<Vec<SessionSummary>> {
         self.list_sessions_in(None, limit)
     }
