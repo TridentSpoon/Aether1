@@ -12,9 +12,21 @@
 // graph. Obsidian, Logseq and the rest already draw that graph better than we ever would,
 // so the mind map comes free -- our job is to write notes such an app is good at reading.
 //
-// The index is the retrieval mechanism. INDEX.md says what is here and which notes matter
-// for which kind of question; the model reads it every turn and reaches for the rest with
-// read_file. There is no ceiling, because only the relevant part is ever loaded.
+// The index is *a* retrieval mechanism. INDEX.md says which notes matter for which kind of
+// question; the model reads it every turn and reaches for the rest with read_file.
+//
+// **This file used to claim there was no ceiling, "because only the relevant part is ever
+// loaded". That was wrong, and the ceiling is twenty lines below:** INDEX.md is in
+// ALWAYS_LOADED, so it is in every prompt, capped at MAX_PRIMED_BYTES and cut when it
+// exceeds it. An index curated as a list of notes crosses that cap at around 155 notes --
+// measured on a real 240-note bank, which ran to 25,374 bytes against a 16,384-byte limit.
+// Past the cap the tail of the index silently stops existing, which is the one failure a
+// memory system must not have.
+//
+// So the index is no longer asked to scale. `dewey.rs` carries a fixed ten-class notation
+// that costs the same whatever the vault holds, and `find_memory` narrows through it; the
+// index keeps the curated judgement that a generated listing could never have -- which
+// notes matter for which question -- and stops trying to be a catalogue.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +34,7 @@ use crate::llm::MemoryDb;
 
 pub mod consulted;
 pub mod curator;
+pub mod dewey;
 pub mod reader;
 pub mod related;
 pub mod search;
@@ -91,14 +104,20 @@ pub fn vault_path(db: &MemoryDb) -> PathBuf {
 
 fn starter_index(agent_name: &str) -> String {
     format!(
-        "# Index\n\n\
+        "---\nclass: 000\ndescription: How this memory is organised, and which note answers which question\n---\n# Index\n\n\
          This is {agent_name}'s memory. It is a folder of plain markdown notes: read them, \
          edit them, delete them, keep them in git. Nothing here is a database.\n\n\
          ## How to use this\n\n\
          {agent_name} reads this file, [[profile]], [[machine]] and [[goals]] at the start of every \
          conversation, and reads anything else listed below when the question calls for it. \
-         Keep this file short -- it is loaded every single turn. Everything else is one read \
-         away.\n\n\
+         Keep this file short -- it is loaded every single turn, and past 16 KB it is cut \
+         off.\n\n\
+         **This is not a catalogue, and should not become one.** A list of every note is \
+         what makes an index outgrow the prompt; the table at the bottom is the part worth \
+         having, because it is judgement about which note answers which kind of question. \
+         To find a note that is not named here, {agent_name} walks the ten memory classes \
+         with find_memory, or searches by keyword with search_memory. Every note carries its \
+         class in a `class:` line in its frontmatter.\n\n\
          ## What is here\n\n\
          - [[profile]] — who the operator is, how they like to work.\n\
          - [[machine]] — what this computer is and what runs on it.\n\
@@ -119,7 +138,7 @@ fn starter_index(agent_name: &str) -> String {
     )
 }
 
-const STARTER_PROFILE: &str = "# Profile\n\n\
+const STARTER_PROFILE: &str = "---\nclass: 100\ndescription: Who the operator is and how they like things done\n---\n# Profile\n\n\
      Who the operator is, and how they like things done. This note is loaded every turn, so \
      keep it to what is durably true rather than to a running log.\n\n\
      ## Preferences\n\n\
@@ -127,7 +146,8 @@ const STARTER_PROFILE: &str = "# Profile\n\n\
      ## Projects\n\n\
      _Nothing recorded yet._\n";
 
-const STARTER_MACHINE: &str = "# Machine\n\n\
+const STARTER_MACHINE: &str =
+    "---\nclass: 200\ndescription: What this computer is and how it behaves\n---\n# Machine\n\n\
      What this computer is, what is installed on it, and anything worth remembering about \
      how it behaves. Live telemetry is in the prompt already -- this is for what telemetry \
      cannot tell you.\n\n\
@@ -153,7 +173,8 @@ const STARTER_MACHINE: &str = "# Machine\n\n\
 /// The placeholders matter. `prime` tells the model to aim at these goals only once the
 /// note says something, and "_Nothing recorded yet._" under every heading is how it knows
 /// the note is still empty -- see `has_operator_content`.
-const STARTER_GOALS: &str = "# Goals\n\n\
+const STARTER_GOALS: &str =
+    "---\nclass: 400\ndescription: What the operator is working toward\n---\n# Goals\n\n\
      What the operator is working toward, so an answer can aim at it rather than at the \
      question alone. Loaded every turn: keep it to what is still true, and move what is \
      finished out.\n\n\
@@ -594,9 +615,12 @@ pub fn prime(db: &MemoryDb) -> String {
     let mut block = format!(
         "\n[MEMORY VAULT: {}]\n\
          These notes are your memory of this operator. Read others with read_file when the \
-         question calls for them, following the index below. The index does not list every \
-         note -- use search_memory when the index has no obvious answer, and prefer what it \
-         returns over guessing. Write with append_note and write_note; both need the \
+         question calls for them, following the index below. **The index does not list every \
+         note, and is not meant to** -- it names what matters for which kind of question. \
+         There are two ways to the rest: find_memory walks the classes below when you want \
+         everything known about a subject, and search_memory looks by keyword when you know \
+         the words to look for. Use one of them rather than concluding you do not know \
+         something about this operator. Write with append_note and write_note; both need the \
          operator's approval, so say what you intend to record and why.\n",
         root.display()
     );
@@ -626,6 +650,12 @@ pub fn prime(db: &MemoryDb) -> String {
         block.push_str(&format!("\n--- {name} ---\n{contents}"));
         consulted::record(name, consulted::How::Primed);
     }
+
+    /* The class table, and the only part of this block whose size does not depend on what
+    the operator has written. It is a compile-time constant on purpose -- see the note at the
+    top of `dewey.rs` about the prompt's stable prefix, which a table generated from the
+    vault's contents would invalidate on every note written. */
+    block.push_str(&dewey::class_table());
 
     block.push_str(&goals_note(&root));
     block.push_str(&consolidation_note(&root));

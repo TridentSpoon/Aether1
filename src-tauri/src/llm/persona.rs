@@ -699,6 +699,17 @@ impl Persona {
         const MINIMUM_TOOLS: &[&str] = &[
             "telemetry_detail",
             "search_memory",
+            // The other two ways into the operator's own notes, in every field for exactly
+            // the reason `search_memory` is: a read of their own memory is the least
+            // dangerous read there is, and a companion that must raise a card to look
+            // something up cannot look anything up. `find_memory` walks the class notation
+            // and `related_notes` follows the links between notes; both only ever return
+            // note names to read. Leaving them out is how retrieval becomes a proposal --
+            // which is what driving this found, and what the comment below records
+            // happening to `search_memory` already. A model told it can look and then told
+            // "proposed, waiting" invents the answer instead.
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             // A program explaining its own failure is not a privilege: every persona
@@ -727,6 +738,17 @@ impl Persona {
             "list_dir",
             "telemetry_detail",
             "search_memory",
+            // The other two ways into the operator's own notes, in every field for exactly
+            // the reason `search_memory` is: a read of their own memory is the least
+            // dangerous read there is, and a companion that must raise a card to look
+            // something up cannot look anything up. `find_memory` walks the class notation
+            // and `related_notes` follows the links between notes; both only ever return
+            // note names to read. Leaving them out is how retrieval becomes a proposal --
+            // which is what driving this found, and what the comment below records
+            // happening to `search_memory` already. A model told it can look and then told
+            // "proposed, waiting" invents the answer instead.
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             "self_check",
@@ -761,6 +783,8 @@ impl Persona {
             // meant the two machine-facing personas fell *below* the minimum, which is not
             // a minimum -- and made "have I told you about this box before?" a proposal.
             "search_memory",
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             "self_check",

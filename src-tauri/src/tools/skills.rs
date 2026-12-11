@@ -95,7 +95,7 @@ pub struct Skill {
 ///
 /// Returns `(frontmatter, body)`. A file with no frontmatter is all body, which is the
 /// forgiving reading: prose with no header is still a usable description of a job.
-fn split_frontmatter(text: &str) -> (&str, &str) {
+pub(crate) fn split_frontmatter(text: &str) -> (&str, &str) {
     // A leading BOM would stop the delimiter matching and the failure would look like a
     // skill with no frontmatter at all -- confusing, and editors on Windows write them.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -122,7 +122,7 @@ fn split_frontmatter(text: &str) -> (&str, &str) {
 /// Only top-level keys, and only the first occurrence. Nested keys are skipped by the
 /// indentation test rather than parsed: a `metadata:` block in a skill written for another
 /// agent must not have its children mistaken for top-level fields.
-fn frontmatter_value(frontmatter: &str, key: &str) -> Option<String> {
+pub(crate) fn frontmatter_value(frontmatter: &str, key: &str) -> Option<String> {
     for line in frontmatter.lines() {
         if line.starts_with(char::is_whitespace) {
             continue;
