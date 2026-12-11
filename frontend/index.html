@@ -753,6 +753,12 @@
                 </div>
                 <div id="code-checkpoint-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <div id="code-journal-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- The two choices that decide whether this panel can change anything: the
+                     Edit switch and the project folder. Both start off, and the operator asked
+                     to be given them at the start rather than finding out by being told no
+                     ("The option should be given at start please"). Drawn by
+                     refreshCodeStartChoices whenever either is missing. -->
+                <div id="code-start-choices" class="hidden px-4 py-2 bg-slate-950/80 border-b border-amber-500/30 text-xs font-mono"></div>
                 <div id="code-chat-messages" class="flex-1 p-4 overflow-y-auto flex flex-col space-y-2"></div>
                 <div class="p-3 bg-slate-950/90 border-t border-cyan-500/30">
                     <div class="flex items-center gap-2">
