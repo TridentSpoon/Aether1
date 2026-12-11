@@ -711,6 +711,18 @@ pub fn ask_in_session(
     // Citations to numbers that were never handed out and addresses no source gave come off,
     // and a line goes under an answer that rests on nothing.
     let text = sources::settled(&visible, &operator_text);
+    /* Each sentence that cites something looked up is read against it by the same model
+    when it is a local one, which is the operator's call: "Model calls are fine on local
+    models." A coding model at an address off this network is not asked; a model found
+    running on this machine is, or the answer says the check did not run. */
+    let checked = crate::tools::support::check(&text, || {
+        crate::tools::support::local_checker(endpoint, api, model)
+            .or_else(crate::tools::support::any_local_checker)
+    });
+    if !checked.is_empty() {
+        sink(&checked);
+    }
+    let text = format!("{text}{checked}").trim_end().to_string();
     let cited = sources::cited_in(&text);
     sources::taken();
 
@@ -1272,8 +1284,10 @@ mod tests {
             LOOK,
             "This machine has plenty of memory and a fast processor, so the build will be fine.",
             "This machine is described in its summary [3].",
+            // The local check of that sentence against what it cites.
+            "1: YES",
         ]);
-        assert_eq!(asked, 3);
+        assert_eq!(asked, 4);
         assert!(!reply.text.contains("fast processor"), "{}", reply.text);
         assert!(!streamed.contains("fast processor"), "{streamed}");
         assert!(
@@ -1290,8 +1304,8 @@ mod tests {
     /// carries them beneath it -- and the returned one does not.
     #[test]
     fn a_cited_answer_is_stored_with_what_it_cites() {
-        let (reply, _, asked, db) = replied(&[LOOK, "It is a Linux machine [1][3]."]);
-        assert_eq!(asked, 2);
+        let (reply, _, asked, db) = replied(&[LOOK, "It is a Linux machine [1][3].", "1: YES"]);
+        assert_eq!(asked, 3);
         assert!(!reply.text.contains("Sources:"), "{}", reply.text);
         let stored = db.get_messages("loop-test", 10).unwrap();
         let answer = &stored.last().unwrap().text;
@@ -1301,6 +1315,21 @@ mod tests {
             "{answer}"
         );
         assert!(answer.contains("[3] machine"), "{answer}");
+    }
+
+    /// A real number after a sentence its source does not say: the same local model reads
+    /// the sentence against the result, and the answer says what it could not find.
+    #[test]
+    fn a_sentence_its_source_does_not_say_is_named_under_the_answer() {
+        let (text, streamed, asked) =
+            asked_of(&[LOOK, "This machine has 512 GB of memory [3].", "1: NO"]);
+        assert_eq!(asked, 3);
+        assert!(text.contains("512 GB of memory [3]."), "{text}");
+        assert!(text.contains("could not find this in [3]"), "{text}");
+        assert!(
+            streamed.contains("could not find this in [3]"),
+            "{streamed}"
+        );
     }
 
     #[test]

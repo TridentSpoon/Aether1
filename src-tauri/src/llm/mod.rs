@@ -1838,8 +1838,20 @@ impl LlmEngine {
         /* Every way out of the loop is audited, the alerts and the provider failures as well
         as the answer: half an answer with an invented link in it still has the link. */
         let done = |text: String, any_reported: bool, total: providers::TokenUsage| {
+            let text = crate::tools::sources::settled(&text, operator_text);
+            /* And each sentence that cites something looked up is read against it by a model
+            on this machine -- the companion's own when it is local, any local one running
+            otherwise, and none at all rather than a cloud one. See `tools::support`. */
+            let checked = crate::tools::support::check(&text, || {
+                crate::tools::support::checker_for(
+                    config.provider,
+                    &config.endpoint,
+                    &config.model_name,
+                )
+                .or_else(crate::tools::support::any_local_checker)
+            });
             providers::Completion {
-                text: crate::tools::sources::settled(&text, operator_text),
+                text: format!("{text}{checked}").trim_end().to_string(),
                 // The reasoning has already gone out on its own sink as it arrived, and
                 // the loop's own value carries only what the conversation keeps.
                 reasoning: String::new(),
@@ -3533,9 +3545,11 @@ mod tests {
                 called("telemetry_detail", serde_json::json!({})),
                 said("Everything is healthy on this machine and the load is nothing to worry about at all."),
                 said("The load is low [1]."),
+                // The local check of that sentence against what it cites.
+                said("1: YES"),
             ],
         );
-        assert_eq!(asked, 3, "{text}");
+        assert_eq!(asked, 4, "{text}");
         assert!(text.contains("write it again with its sources"), "{text}");
         assert!(!text.contains("nothing to worry about"), "{text}");
         assert!(text.ends_with("The load is low [1]."), "{text}");
@@ -3570,9 +3584,10 @@ mod tests {
             vec![
                 called("telemetry_detail", serde_json::json!({})),
                 said("The load is low [1]. There is more at https://cpu-facts.invalid/today."),
+                said("1: YES"),
             ],
         );
-        assert_eq!(asked, 2, "{text}");
+        assert_eq!(asked, 3, "{text}");
         assert!(!text.contains("cpu-facts"), "{text}");
         assert!(!streamed.contains("cpu-facts"), "{streamed}");
         assert!(streamed.contains("The load is low [1]."), "{streamed}");
@@ -3600,6 +3615,28 @@ mod tests {
             text.contains("removed [4] -- there is no source by that number"),
             "{text}"
         );
+    }
+
+    /// A real number after a sentence its source does not say. The audit cannot see it; the
+    /// check on the local model can, and the answer says so beneath it.
+    #[test]
+    fn a_sentence_its_source_does_not_say_is_named_under_the_answer() {
+        use crate::scripted_model::{called, said};
+        let (text, asked) = companion_turn(
+            "native_unsupported",
+            vec![
+                called("telemetry_detail", serde_json::json!({})),
+                said("The machine has 512 GB of memory [1]."),
+                said("1: NO"),
+            ],
+        );
+        assert_eq!(asked, 3, "{text}");
+        // The answer stands as written, after the line naming the tool it called.
+        assert!(
+            text.contains("\nThe machine has 512 GB of memory [1].\n"),
+            "{text}"
+        );
+        assert!(text.contains("could not find this in [1]"), "{text}");
     }
 
     /// Different calls every round is the budget's business, not the repeat check's, and
