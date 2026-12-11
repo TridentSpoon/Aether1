@@ -1526,37 +1526,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     /* The named palettes, built from the preset list rather than from markup.
-       What a swatch *does* depends on the mode, which is the whole of the change here:
-       in Cyberpunk it is the palette, ground included; in Daylight and Midnight it is the
-       two accents, worn on the shell those modes were designed with. The two flat presets
-       are not offered as swatches -- they are what those modes already are, which is what
-       the mode buttons above and the reset button below already say. */
+       What a swatch *does* depends on where it came from:
+
+         - a palette drawn for this shell (Steampunk's brass, pewter, orichalcum, emerald)
+           brings its ground as well as its accents, because the ground is part of the
+           drawing -- pewter wants a cool charcoal and emerald a green-black, and either of
+           them on walnut is the wrong machine;
+         - a palette borrowed from Cyberpunk hands over its two accents only, worn on the
+           shell you are already in.
+
+       In Cyberpunk itself every swatch is the whole palette, which is the same rule: there
+       they are all its own. */
     function renderThemePalette(theme) {
         const grid = document.getElementById('theme-palette-grid');
         if (!grid) return;
         const accentOnly = Aether1Theme.groundIsFixed(theme.mode);
-        const list = Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk');
-        if (accentOnly) {
-            // The mode's own accents belong in the row too, or the palette it ships with is
-            // the one thing you cannot pick.
-            const own = Aether1Theme.preset(theme.mode);
-            if (own) list.unshift(own);
-        }
+        // Its own first, then the borrowable ones. A mode's own palettes are the answer to
+        // "what does this shell look like"; the rest are a question about accents.
+        const list = (accentOnly ? Aether1Theme.presetsFor(theme.mode) : [])
+            .concat(Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk'));
         grid.innerHTML = '';
         list.forEach((p) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'theme-palette-btn';
             btn.dataset.colorTheme = p.id;
-            btn.title = accentOnly
-                ? `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`
-                : `${p.label}: the whole palette, background included`;
+            const isOwn = p.mode === theme.mode;
+            btn.title = (!accentOnly || isOwn)
+                ? `${p.label}: the whole palette, background included`
+                : `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`;
             const bars = document.createElement('span');
             bars.className = 'theme-palette-bars';
             bars.setAttribute('aria-hidden', 'true');
             // In accent mode the ground bar is the mode's own, not the preset's, so the
             // swatch shows what pressing it would actually paint.
-            const ground = accentOnly ? theme.colours.background : p.background;
+            const ground = (!accentOnly || isOwn) ? p.background : theme.colours.background;
             [ground, p.main, p.highlight].forEach((hex) => {
                 const bar = document.createElement('span');
                 bar.className = 'theme-palette-bar';
@@ -1576,7 +1580,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.appendChild(label);
             btn.addEventListener('click', () => {
                 voiceEngine.playSFX('click');
-                paintTheme(accentOnly ? Aether1Theme.setAccents(p.id) : Aether1Theme.setPreset(p.id));
+                paintTheme((!accentOnly || isOwn) ? Aether1Theme.setPreset(p.id) : Aether1Theme.setAccents(p.id));
             });
             grid.appendChild(btn);
         });
@@ -1658,17 +1662,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const groundNote = document.getElementById('theme-ground-note');
         if (groundNote) {
-            groundNote.textContent = accentOnly
-                ? `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`
-                : '';
+            const family = accentOnly ? Aether1Theme.presetsFor(theme.mode).length : 0;
+            groundNote.textContent = !accentOnly
+                ? ''
+                : family > 1
+                    /* A shell with several drawn colourways: the ground still is not a
+                       colour you mix, but it is not one fixed colour either. */
+                    ? `${Aether1Theme.MODE_LABELS[theme.mode]} comes in ${family} colourways, each with the page it was drawn on. The accents are yours on any of them, and Depth below moves how dark that page sits.`
+                    : `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`;
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 
@@ -1684,9 +1693,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // palette is simply untouched, which is worth saying instead.
             themeEntryMeta.textContent = !named
                 ? 'Colours of your own'
-                : named.id === theme.mode
+                : named.id === Aether1Theme.DEFAULT_PRESET[theme.mode]
                     ? 'As it was designed'
-                    : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
+                    /* One of the shell's other drawn colourways: its name is the whole
+                       answer, because it is this shell and not a borrowing. */
+                    : named.mode === theme.mode
+                        ? named.label
+                        : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
         }
         const painted = Aether1Theme.variablesFor(theme.mode, theme.colours);
         [['main', '--neon-cyan'], ['mid', '--neon-blue'], ['highlight', '--neon-purple']].forEach(([name, variable]) => {
@@ -1997,6 +2010,126 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         elAvatarModel.title = `${row.speciality}\nRunning on: ${row.running || 'the general model'}`;
         elAvatarModelRow.classList.remove('hidden');
+    }
+
+    /* Which model does which job -------------------------------------------------
+       One call fills the whole pane, so what is on screen is what the program reads.
+       Deliberately not a form with nine saved fields: each row writes on change, the
+       way the speciality dropdown above does, because a seat is one value and a Save
+       button would invite the question of what happens to the other eight.
+
+       A job set somewhere else is shown and not offered: one value, one control. The
+       backend refuses those too, so this is the pane agreeing with it rather than the
+       pane being the rule. */
+    const elTaskSeats = document.getElementById('task-seats');
+    const elTaskSeatsEmpty = document.getElementById('task-seats-empty');
+    const elTaskSeatsStatus = document.getElementById('task-seats-status');
+
+    function taskSeatsSay(message) {
+        if (!elTaskSeatsStatus) return;
+        elTaskSeatsStatus.textContent = message || '';
+        elTaskSeatsStatus.classList.toggle('hidden', !message);
+    }
+
+    async function setTaskSeat(kind, model) {
+        // An empty value is "no pick", which is a real setting and not the same as picking
+        // nothing -- it is what lets each job's own fallback apply again.
+        const args = { kind, model: model || null };
+        if (IS_TAURI) return tauriInvoke('set_task_model_rust', args);
+        const response = await apiFetch('/api/task/model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(args),
+        });
+        if (!response.ok) throw new Error(await response.text());
+    }
+
+    async function refreshTaskSeats() {
+        if (!elTaskSeats) return;
+        let seats = [];
+        let choices = null;
+        try {
+            [seats, choices] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('task_seats_rust')
+                    : apiFetch('/api/task/models').then(r => (r.ok ? r.json() : [])),
+                // Deliberately not /api/code/models, which lists every local server that
+                // answered. These jobs run against one endpoint, and a name that exists only
+                // on some other server would be stored, offered, and then ignored at the
+                // moment it mattered.
+                (IS_TAURI
+                    ? tauriInvoke('task_seat_choices_rust')
+                    : apiFetch('/api/task/choices').then(r => (r.ok ? r.json() : null)))
+                    .catch(() => null),
+            ]);
+        } catch (e) {
+            taskSeatsSay('Could not read which model does which job.');
+            return;
+        }
+        if (!Array.isArray(seats) || seats.length === 0) return;
+
+        const names = [...new Set(((choices && choices.models) || []).filter(Boolean))].sort();
+        elTaskSeats.innerHTML = '';
+        // A dropdown with nothing in it looks broken and invites a click that cannot do
+        // anything, the same judgment the speciality row makes. The rows still draw, because
+        // what each job is on is worth reading even when nothing can be changed.
+        if (elTaskSeatsEmpty) elTaskSeatsEmpty.classList.toggle('hidden', names.length > 0);
+
+        seats.forEach(seat => {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2 flex-wrap p-2 rounded border border-cyan-500/20 bg-slate-900/60';
+
+            const label = document.createElement('div');
+            label.className = 'text-[11px] font-mono text-cyan-200 min-w-[13rem] flex-1';
+            label.textContent = seat.label;
+            const note = document.createElement('div');
+            note.className = 'text-[10px] font-mono text-slate-500 leading-snug';
+            note.textContent = seat.note;
+            label.appendChild(note);
+            row.appendChild(label);
+
+            if (seat.owned && names.length > 0) {
+                const select = document.createElement('select');
+                select.className = 'cyber-select text-[11px] py-1 px-2 max-w-[16rem]';
+                select.setAttribute('aria-label', seat.label);
+                const blank = document.createElement('option');
+                blank.value = '';
+                blank.textContent = 'whatever the turn is on';
+                select.appendChild(blank);
+                names.forEach(name => {
+                    const option = document.createElement('option');
+                    option.value = name;
+                    option.textContent = name;
+                    select.appendChild(option);
+                });
+                // A stored pick for a model this machine no longer has is shown rather than
+                // silently reset to the blank: "it is set to something missing" and "it is
+                // not set" are different things to see.
+                if (seat.model && !names.includes(seat.model)) {
+                    const gone = document.createElement('option');
+                    gone.value = seat.model;
+                    gone.textContent = `${seat.model} (not installed)`;
+                    select.appendChild(gone);
+                }
+                select.value = seat.model || '';
+                select.addEventListener('change', async () => {
+                    taskSeatsSay('');
+                    try {
+                        await setTaskSeat(seat.kind, select.value);
+                    } catch (e) {
+                        taskSeatsSay(String(e && e.message ? e.message : e));
+                    }
+                    refreshTaskSeats();
+                });
+                row.appendChild(select);
+            } else {
+                const shown = document.createElement('div');
+                shown.className = 'text-[11px] font-mono text-slate-300 text-right';
+                shown.textContent = seat.model || 'not set';
+                row.appendChild(shown);
+            }
+            elTaskSeats.appendChild(row);
+        });
     }
 
     function initSpecialityModel() {
@@ -3055,7 +3188,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const what = `Approving ${tool}`;
         return caller.kind === 'shared'
             ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+            : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
     }
 
     async function toolsApi(path, options) {
@@ -3198,12 +3331,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!card.isConnected) return;
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
-            // The promise is about a tool and only the approver can make it.
+            // The promise is about a tool and belongs to whoever may approve at all, which
+            // is an admin as well as the owner.
             always.classList.toggle('hidden', !allowed);
             notAllowed.classList.toggle('hidden', allowed);
             notAllowed.textContent = allowed
                 ? ''
-                : (callerState && callerState.refusal)
+                : callerState
                     ? members_refusalFor(callerState, action.tool)
                     : 'Working out what this screen may do…';
         };
@@ -6946,6 +7080,11 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
+    /* Who lives here is the owner's alone, and it is the only thing an admin may not do.
+       Read as its own bit rather than from `mayWriteSettings`, which an admin now has: a
+       pane that drew the Household buttons from that would offer an admin four controls
+       that answer 403. Fails closed like the other two. */
+    const mayChangeHousehold = () => !!(callerState && callerState.may_change_household);
 
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
@@ -7010,16 +7149,17 @@ document.addEventListener('DOMContentLoaded', () => {
        reading a list of their own family wants to decipher. */
     function authorityWords(authority, isOwner) {
         if (isOwner) return 'sets this machine up, and approves what it does';
-        // Reachable by a request and by nothing a person can tap, and the list still has
-        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
+        // A second owner is reachable by a request and by nothing a person can tap, and the
+        // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
+        if (authority === 'admin') return 'admin \u2014 approves what the companion asks, and can change this machine';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
     function renderHousehold(members) {
         if (!householdListEl) return;
         householdListEl.replaceChildren();
-        const mayEdit = mayWriteSettings();
+        const mayEdit = mayChangeHousehold();
 
         (members || []).forEach(member => {
             const isOwner = member.id === 'owner';
@@ -7090,6 +7230,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 });
 
+                /* The switch this pane did not have.
+                 *
+                 * One button with two directions rather than a menu of authorities,
+                 * because there are two values a person can be put at from here and the
+                 * third -- a second owner -- is deliberately not among them: it is also a
+                 * second person who can turn the sandbox off. See the comment on
+                 * `set_member_authority` in server.rs.
+                 *
+                 * Three labels and not two, because a second owner that a request has
+                 * made is a row this pane must be able to undo. Drawing nothing there was
+                 * the first attempt and it was a dead end: the one authority the interface
+                 * cannot create would have been the one authority it cannot take back,
+                 * and the owner would have had to send a request to fix a row they could
+                 * see. Every direction this button goes is downward or sideways; none of
+                 * them makes an owner.
+                 */
+                const AUTHORITY_SWITCH = {
+                    owner: { label: 'Make them a member again', to: 'member',
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things, to change this machine's settings, and to decide who lives here.` },
+                    admin: { label: 'Stop them being an admin', to: 'member',
+                        ask: name => `Stop ${name} being an admin? They go back to talking to it and keeping their own conversations; anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Make them an admin', to: 'admin',
+                        // Said as what it does and what it does not, both, because the
+                        // thing people fear about this button is the thing it does not do.
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks and to change this machine's settings, which includes turning the sandbox off. Who lives here stays yours alone.` },
+                };
+                const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
+                const authority = document.createElement('button');
+                authority.type = 'button';
+                authority.className = 'cyber-btn text-[10px] py-1 px-2';
+                authority.dataset.memberAuthority = member.id;
+                authority.textContent = step.label;
+                authority.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(step.ask(member.name))) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/authority', 'member_authority_rust',
+                            { id: member.id, authority: step.to });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(authority);
+
                 buttons.append(rename, remove);
                 row.appendChild(buttons);
             }
@@ -7103,9 +7289,11 @@ document.addEventListener('DOMContentLoaded', () => {
             householdListEl.appendChild(empty);
         }
 
-        // Somebody who cannot write settings cannot add or remove a member either, and the
+        // Somebody who may not decide who lives here cannot add or remove a member, and the
         // honest thing is to say so where the buttons would have been rather than let them
-        // press one and collect a 403. The sentence is the backend's own.
+        // press one and collect a 403. The sentence is the backend's own. Note this now
+        // catches an *admin* too, who may change every setting on the machine and still may
+        // not add somebody to the house.
         const canAdd = mayEdit;
         if (householdAddName) householdAddName.disabled = !canAdd;
         if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
@@ -7115,7 +7303,12 @@ document.addEventListener('DOMContentLoaded', () => {
         // this screen is did not come back -- which fails closed, so the pane has to say
         // that rather than leave an owner looking at a list with no buttons and no reason.
         householdSays(callerState
-            ? (callerState.refusal || '')
+            // An admin has no `refusal` -- nothing about *changing the machine* refuses
+            // them -- so the household refusal is worded here, where the distinction
+            // between running the machine and deciding who runs it lives.
+            ? (callerState.may_write_settings
+                ? 'Who lives here is the owner\u2019s to decide. You can change everything else about this machine.'
+                : (callerState.refusal || ''))
             : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
     }
 
@@ -7134,11 +7327,21 @@ document.addEventListener('DOMContentLoaded', () => {
             : callerState.kind === 'member'
                 ? `This screen is ${name}'s.`
                 : `This screen is ${name}, which belongs to nobody in particular.`;
-        const may = callerState.may_write_settings
+        /* Ordered from the top of the ladder down, and read from the bit that is true of
+           exactly that rung. `may_write_settings` was the first branch while it meant "the
+           owner"; the moment an admin had it too, an admin's screen said "You approve what
+           the machine does", which is the owner's sentence and says nothing about the one
+           thing she is refused. Driven, not reasoned about -- it read correctly in every
+           test and wrongly on her phone. */
+        const may = callerState.may_change_household
             ? 'You approve what the machine does.'
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
-                : 'It can talk, and anything that changes the machine waits for the owner.';
+                : callerState.may_write_settings
+                    // An admin, told what they can do before what they cannot: the first
+                    // half is why they were given the rung.
+                    ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
+                    : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }
 
@@ -9728,7 +9931,12 @@ document.addEventListener('DOMContentLoaded', () => {
        it would go blank the moment the network did. */
 
     const hub = {
-        tab: 'discover',
+        /* One list by default, every source in it. The three tabs it used to open on --
+           Discover, On device, Hugging Face -- are still here as filters, because a list
+           per source cannot answer "what should I run on this machine": the answer may be
+           in any of them and nothing ranks across them. Now it is one ranked list and the
+           source is a badge on the row. */
+        tab: 'all',
         search: '',
         purpose: 'all',
         fit: 'fits',
@@ -9739,6 +9947,11 @@ document.addEventListener('DOMContentLoaded', () => {
         selected: null,
         models: [],
         installed: [],
+        /* Which source the installed rows are badged with. The server reports installed
+           models as bare names, so their provenance is a property of the server rather
+           than of the row, and `setup::Source::of_local_provider` decides it where the
+           provider key is known. */
+        installedSource: 'ollama',
         localModels: [],
         endpoint: '',
         provider: '',
@@ -9853,6 +10066,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Whether it can call a tool at all, which is what decides whether the
                 // companion running it can search the web. See setup::Entry::tools.
                 tools: !!model.tools,
+                // Where the row came from, for the badge. Sent by setup::ModelChoice;
+                // defaulted here only so an older payload cannot draw an empty badge.
+                source: model.source || 'aether1',
             });
         }
 
@@ -9873,6 +10089,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // The coding list's own recommendation, which is a separate decision from
                 // the chat one -- they are different jobs and frequently different models.
                 best_for_code: !!model.recommended,
+                source: model.source || 'aether1',
             });
         }
 
@@ -9925,6 +10142,13 @@ document.addEventListener('DOMContentLoaded', () => {
             purposes: hubLooksLikeCode(name) ? ['chat', 'code'] : [],
             runs_aether1: false,
             unknown: true,
+            /* A name the catalogue does not know, so the only thing that can be said about
+               where it came from is which server is holding it. A model pulled from the
+               Hugging Face tab keeps its `hf.co/` prefix in the name, so that case is
+               recognisable and badged for what it is rather than as the server's. */
+            source: name.toLowerCase().startsWith('hf.co/')
+                ? 'hugging_face'
+                : hub.installedSource,
         });
     }
 
@@ -9951,14 +10175,30 @@ document.addEventListener('DOMContentLoaded', () => {
                         ? (quants.find(q => q.preferred) || quants[0]).label
                         : null);
                 const pull = chosen ? `hf.co/${repo.id}:${chosen}` : null;
+                /* Whether this row knows what it weighs. A Hugging Face listing carries no
+                   size: the figure arrives with the quantisation list, which is a second
+                   request made when the row is opened. Until then `needs_gb` is 0, and on
+                   the All tab, where rows from every source are ranked against each other,
+                   a 0 read as a size makes a 30B repository the smallest model in the
+                   world and puts it above everything that genuinely fits. So the row says
+                   it does not know, and the ranking gives not-knowing a band of its own. */
+                const picked = quants && quants.find(q => q.label === chosen);
+                /* A row is sized once the quantisation in play reports what it needs, not
+                   merely once one is picked: a repository that does not report its file
+                   sizes has a quant and still no figure, and calling that known put a 0 in
+                   front of the ranking all over again. When it is known, the figures are
+                   that quantisation's, so the All tab, the Smallest and Largest sorts and
+                   the fit band all read the size the picker is showing. */
+                const sized = picked && typeof picked.needs_gb === 'number' ? picked : null;
                 return {
                     name: repo.id,
                     label: repo.id.split('/').pop(),
                     blurb: hubHfBlurb(repo),
+                    source: repo.source || 'hugging_face',
                     download: '',
-                    needs_gb: 0,
+                    needs_gb: sized ? sized.needs_gb : 0,
                     needs_vram_gb: 0,
-                    fits_on_gpu: false,
+                    fits_on_gpu: !!sized && sized.fits_on_gpu === true,
                     recommended: false,
                     installed: !!pull && installed.some(have => have.toLowerCase() === pull.toLowerCase()),
                     /* What the repository is for, as `hf::purpose` read it off the
@@ -9973,7 +10213,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     purposes: hubHfPurposes(repo),
                     // Only known once a quantisation is chosen; until then the row makes no
                     // claim about fit rather than claiming it fits.
-                    fits: hubHfFits(repo),
+                    size_unknown: !sized,
+                    fits: sized && typeof sized.fits === 'boolean' ? sized.fits : hubHfFits(repo),
                     runs_aether1: repo.tools !== 'none',
                     /* Three states, not two. `repo.tools` is 'known', 'none' or 'unknown'
                        and the detail panel has always said all three -- but the row
@@ -10077,6 +10318,79 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number(parts[1]) * (parts[2] ? Number(parts[2]) : 1);
     }
 
+    /* How well a model suits this machine, as a band rather than a score.
+
+       Fit leads, because on one list across three sources it has to: a model AETHER1
+       recommends but this card cannot hold must not outrank one that actually runs here,
+       and under the old per-tab sort it did -- `recommended` was weighted four times
+       heavier than `fits`, which was the right call when every row on screen came from the
+       same catalogue and sized against the same machine.
+
+       Three bands, not two. **A size nobody knows is its own band**, between fits and does
+       not fit. A Hugging Face row is a repository holding a dozen GGUFs between half a
+       gigabyte and thirty, so until a quantisation is chosen its memory need is genuinely
+       unknown -- and `needs_gb` is 0 there, which a numeric sort would read as the smallest
+       model in the world and put at the top. Guessing a figure for it is the fault #289 was
+       written against; so it sorts as unknown and says so on the row.
+
+       Within a band the old order still applies -- the pick for this machine, then the
+       coding pick, then what is already downloaded, then smaller first -- because that is
+       the order somebody deciding reads in. */
+    function hubFitBand(model) {
+        if (model.installed) return 0;
+        if (hubSizeUnknown(model)) return 2;
+        return model.fits ? (model.fits_on_gpu ? 0 : 1) : 3;
+    }
+
+    function hubSizeUnknown(model) {
+        /* `size_unknown` is the row saying so itself, which a Hugging Face row does until
+           its quantisation list has been fetched. The second half catches a row that
+           carries neither a size nor a verdict -- `hubHfFits` answers `true` while nothing
+           has been chosen, so the flag is what actually decides a Hugging Face row. */
+        return model.size_unknown === true
+            || (!model.needs_gb && model.fits !== true && model.fits !== false);
+    }
+
+    function hubByFit(a, b) {
+        return hubFitBand(a) - hubFitBand(b)
+            || ((a.recommended ? -3 : 0) + (a.best_for_code ? -2 : 0) + (a.installed ? -1 : 0))
+             - ((b.recommended ? -3 : 0) + (b.best_for_code ? -2 : 0) + (b.installed ? -1 : 0))
+            || (a.needs_gb || 0) - (b.needs_gb || 0)
+            || String(a.label || a.name).localeCompare(String(b.label || b.name));
+    }
+
+    /* Every source in one list.
+
+       The three tabs each answered a different question -- what does Aurora1 suggest, what
+       is already here, what is on Hugging Face -- and none of them answered the one the hub
+       is opened with: *what should I run on this machine*. That answer can be in any of the
+       three, and three lists cannot rank against each other. So this is the union, sorted
+       by fit, with the provenance each tab used to carry by position moved onto the row as a
+       badge.
+
+       `hub.models` already carries the installed flag for anything the catalogue knows, so
+       only the *unknown* installed rows are added from the device list -- taking all of them
+       would duplicate every catalogue model that happens to be downloaded.
+
+       **Hugging Face rows only join once a search has been run**, and that is deliberate
+       rather than a loose end. Those rows arrive over the network, and the tab arrangement
+       meant opening the hub never reached off this machine unless somebody chose to. Firing
+       a request at huggingface.co merely because a panel opened would change that, and this
+       program's whole posture is that egress is something the operator does on purpose. So
+       the search box reaches Hugging Face; opening the hub does not. */
+    function hubUnionRows() {
+        const rows = hub.models.slice();
+        for (const row of hubDeviceRows()) {
+            if (row.unknown) rows.push(row);
+        }
+        if (hub.hfQuery !== null) {
+            for (const row of hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose)) {
+                rows.push(row);
+            }
+        }
+        return rows;
+    }
+
     function hubVisibleRows() {
         /* The purpose filter runs here too now. It did not, and the dropdown above the
            list sat there offering "To talk to" and "To write code" over a list that
@@ -10086,7 +10400,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.tab === 'hf') {
             return hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose);
         }
-        let rows = hub.tab === 'device' ? hubDeviceRows() : hub.models.slice();
+        let rows = hub.tab === 'device'
+            ? hubDeviceRows()
+            : hub.tab === 'all'
+                ? hubUnionRows()
+                : hub.models.slice();
 
         const term = hub.search.trim().toLowerCase();
         if (term) {
@@ -10095,11 +10413,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 || (model.label || '').toLowerCase().includes(term)
                 || (model.blurb || '').toLowerCase().includes(term));
         }
+        /* A Hugging Face row on the All tab has already been through its own purpose and
+           size rules in `hubUnionRows`, and the generic ones below would undo them: the
+           purpose filter wants `'embedding'` in a list that an embedder from Hugging Face
+           leaves empty on purpose, so "Not for talking" hid exactly the rows it exists to
+           show, and the size filter wants a quantisation in a repository name that never
+           has one. So those rows pass the two generic filters untouched. */
         if (hub.purpose !== 'all') {
-            rows = rows.filter(model => (model.purposes || []).includes(hub.purpose));
+            rows = rows.filter(model => model.hf || (model.purposes || []).includes(hub.purpose));
         }
         if (hub.scale !== 'all') {
             rows = rows.filter(model => {
+                if (model.hf) return true;
                 const local = hub.localModels.find(choice => choice.name === model.name);
                 const metadata = local?.parameter_size || model.name;
                 const billions = Number((String(metadata).match(/(\d+(?:\.\d+)?)\s*[bB]/) || [])[1] || 0);
@@ -10118,8 +10443,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (fitting.length) rows = fitting;
         }
 
-        if (hub.sort === 'smallest') rows.sort((a, b) => a.needs_gb - b.needs_gb);
-        else if (hub.sort === 'largest') rows.sort((a, b) => b.needs_gb - a.needs_gb);
+        /* A size nobody knows goes last under both size sorts rather than reading as 0
+           GB, which put an unsized 30B repository at the top of Smallest. */
+        const bySize = (dir) => (a, b) =>
+            (hubSizeUnknown(a) ? 1 : 0) - (hubSizeUnknown(b) ? 1 : 0)
+            || dir * ((a.needs_gb || 0) - (b.needs_gb || 0));
+        if (hub.sort === 'smallest') rows.sort(bySize(1));
+        else if (hub.sort === 'largest') rows.sort(bySize(-1));
+        else if (hub.tab === 'all') rows.sort(hubByFit);
         else {
             // Recommended: the pick for this machine first, then what is downloaded, then
             // the rest by size -- the order somebody deciding actually reads in.
@@ -10166,6 +10497,31 @@ document.addEventListener('DOMContentLoaded', () => {
         if (lastTelemetry?.cpu?.cores) chip(String(lastTelemetry.cpu.cores), 'CPU');
     }
 
+    /* The source badge: a short word beside the name saying where the row came from.
+
+       A word rather than a picture. The hub's rows already carry up to three meta tags and
+       the picker next door documents that "a row cannot carry two badges" -- an icon set
+       would need a legend somewhere to be readable, and three letters need none. The tone
+       attribute is what gives each source its colour, so the stylesheet decides how loud
+       each one is rather than this function. */
+    const HUB_SOURCES = {
+        aether1: { text: 'A1', title: "On Aurora1's own list -- run here and written up" },
+        ollama: { text: 'OLLAMA', title: "From Ollama" },
+        lm_studio: { text: 'LM STUDIO', title: 'From an LM Studio server' },
+        hugging_face: { text: 'HF', title: 'A Hugging Face repository' },
+    };
+
+    function hubSourceBadge(source) {
+        const known = HUB_SOURCES[source];
+        if (!known) return null;
+        const badge = document.createElement('span');
+        badge.className = 'hub-source';
+        badge.dataset.source = source;
+        badge.textContent = known.text;
+        badge.title = known.title;
+        return badge;
+    }
+
     function hubRow(model) {
         const row = document.createElement('button');
         row.type = 'button';
@@ -10183,10 +10539,23 @@ document.addEventListener('DOMContentLoaded', () => {
         const body = document.createElement('span');
         body.className = 'hub-row-body';
 
+        /* Where this row came from. Carried on the row rather than implied by which tab is
+           open, which is the whole point of there being one list.
+
+           The badge is a sibling of the name rather than a child of it: the name truncates
+           with an ellipsis, and a badge inside it is the first thing a long name cuts off
+           -- which lost the badge on exactly the rows that need it, the `hf.co/owner/repo`
+           names long enough to overflow. */
+        const head = document.createElement('span');
+        head.className = 'hub-row-head';
+
         const name = document.createElement('span');
         name.className = 'hub-row-name';
         name.textContent = model.label || model.name;
-        body.appendChild(name);
+        head.appendChild(name);
+        const badge = hubSourceBadge(model.source);
+        if (badge) head.appendChild(badge);
+        body.appendChild(head);
 
         const meta = document.createElement('span');
         meta.className = 'hub-row-meta';
@@ -10239,7 +10608,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const rows = hubVisibleRows();
 
         if (title) {
-            title.textContent = hub.tab === 'device'
+            /* On the All tab a Hugging Face failure leaves a list that looks complete and
+               is not: the local rows are there and the search's half is missing. So the
+               heading says which half is missing rather than giving a plain count. */
+            title.textContent = hub.tab === 'all'
+                ? (hub.hfLoading
+                    ? 'Searching Hugging Face...'
+                    : hub.hfError
+                        ? `${rows.length} shown without Hugging Face, which did not answer`
+                        : `${rows.length} models, best fit first`)
+                : hub.tab === 'device'
                 ? `${rows.length} downloaded on this computer`
                 : hub.tab === 'hf'
                     /* "0 from Hugging Face" over a box explaining that Hugging Face
@@ -10258,7 +10636,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!rows.length) {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
-            empty.textContent = hub.tab === 'device'
+            empty.textContent = hub.tab === 'all'
+                ? (hub.hfError
+                    ? `Nothing here matches, and Hugging Face could not be searched (${hub.hfError.replace(/\.$/, '')}). Check this computer's internet connection, then search again.`
+                    : hub.search.trim()
+                    ? 'Nothing matches that search, here or on Hugging Face.'
+                    : 'No models to show yet. Start a model server on this computer, or '
+                      + 'search to look on Hugging Face.')
+                : hub.tab === 'device'
                 ? 'Nothing is downloaded yet, or no model server answered on this computer. '
                   + 'Pick one under Discover and press Download.'
                 : hub.tab === 'hf'
@@ -10811,6 +11196,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ]);
             hub.models = hubMergeCatalogues(setup, code);
             hub.installed = (setup && setup.installed_models) || [];
+            hub.installedSource = (setup && setup.installed_source) || 'ollama';
             hub.localModels = localModels || [];
             hub.endpoint = (setup && setup.endpoint) || '';
             hub.provider = (setup && setup.provider) || '';
@@ -12118,7 +12504,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // keystroke. Hugging Face is a request, so it waits for the typing to stop --
             // a search per keystroke is a dozen requests for one query and a rate limit
             // for the next person on the address.
-            if (hub.tab === 'hf') {
+            /* On All it is the same request, and typing in the box is the operator
+               choosing to look further afield -- which is the one thing that reaches off
+               this machine here. An empty box does not: clearing the search should not
+               fire a listing request at a site nobody asked about. */
+            if (hub.tab === 'hf' || (hub.tab === 'all' && hub.search.trim())) {
                 clearTimeout(hub.hfSearchTimer);
                 hub.hfSearchTimer = setTimeout(() => hubSearchHf(), 400);
             }
@@ -12132,7 +12522,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 hub.selected = null;
                 document.getElementById('hub-hf-tools-only')
                     ?.closest('label')
-                    ?.classList.toggle('hidden', hub.tab !== 'hf');
+                    ?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
                 renderHubList();
                 renderHubDetail();
                 // The first visit to the tab is the one that needs a request; after that
@@ -12147,7 +12537,8 @@ document.addEventListener('DOMContentLoaded', () => {
             renderHubList();
             renderHubDetail();
         });
-        toolsOnly?.closest('label')?.classList.add('hidden');
+        // All is the opening tab and can hold Hugging Face rows, so this starts shown.
+        toolsOnly?.closest('label')?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
         const bind = (id, key) => {
             const el = document.getElementById(id);
             el?.addEventListener('change', () => {
@@ -17749,6 +18140,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initHologramFloatingNotice();
     initAvatarTapIntroduction();
     initSpecialityModel();
+    refreshTaskSeats();
     initBrainPicker();
     // After initStudio, which is where the sidebar's eight entries get their
     // listeners -- the module switches hide those same entries.

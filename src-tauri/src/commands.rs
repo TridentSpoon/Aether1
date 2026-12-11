@@ -2485,6 +2485,40 @@ pub fn code_local_models() -> Vec<LocalModelChoice> {
     choices
 }
 
+/// Every job a model can be earmarked for, and what each runs on. One read for one pane.
+pub fn task_seats(engine: &LlmEngine) -> Vec<crate::llm::seats::Seat> {
+    crate::llm::seats::listing(engine.db())
+}
+
+/// What a seat may be set to, and where that list came from.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SeatChoices {
+    /// The server these jobs actually run against, so the pane can say so.
+    pub endpoint: String,
+    pub models: Vec<String>,
+}
+
+/// The models a job can be earmarked to, from **the one endpoint these jobs use**.
+///
+/// Not every local server that answers. `eyes::look` probes `models_at(endpoint)` for the
+/// endpoint the turn is on and `auto`'s judge checks its own installed list, so a name that
+/// exists only on some other server would be stored, offered, and then silently ignored at
+/// the moment it mattered -- the job falling back instead, with nothing said. A list that
+/// cannot be honoured is worse than a shorter one.
+pub fn task_seat_choices(engine: &LlmEngine) -> SeatChoices {
+    let endpoint = crate::llm::remembered_endpoint(engine.db(), crate::llm::Provider::Ollama);
+    let models = crate::model_scanner::models_at(&endpoint).unwrap_or_default();
+    SeatChoices { endpoint, models }
+}
+
+/// Earmarks a model for a job, or clears it. Refuses a job whose pick is made elsewhere --
+/// see `llm::seats` for why that is a refusal rather than a second place to store it.
+pub fn set_task_model(engine: &LlmEngine, kind: &str, model: Option<&str>) -> Result<(), String> {
+    let kind =
+        crate::llm::seats::Kind::from_key(kind).ok_or_else(|| format!("no job called {kind:?}"))?;
+    crate::llm::seats::set(engine.db(), kind, model)
+}
+
 /// Selects a coding model only from models the local server currently reports as installed.
 pub fn code_set_model_preference(engine: &LlmEngine, model: &str) -> Result<(), String> {
     let model = model.trim();

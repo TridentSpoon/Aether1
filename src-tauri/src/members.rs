@@ -75,28 +75,65 @@ pub const OWNER_DEFAULT_NAME: &str = "Operator";
 
 /// What a member may do beyond talking to the companion and reading their own things.
 ///
-/// Deliberately two values and not a permission matrix. The question this answers is "may
-/// this person change the machine, or only use it", and every finer distinction anyone has
-/// wanted so far turns out to be about *tools*, which the tool contract already classifies
-/// far better than a role name could. A third value here would be a worse version of
-/// `tools::mutating`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Not a permission matrix: a ladder of three rungs, and every finer distinction anyone has
+/// wanted turns out to be about *tools*, which the tool contract already classifies far
+/// better than a role name could.
+///
+/// This enum carried two values until somebody had to be able to say yes while the owner
+/// was out of the house. The earlier version of this comment said a third value "would be a
+/// worse version of `tools::mutating`", and for a value about *which tools* that is still
+/// true. `Admin` is not that. It splits a question this type had already split: there
+/// have always been **two** permission bits below -- `may_approve` and
+/// `may_write_settings` -- and with two values they were forced to agree, so the only way
+/// to let a second person answer a consent card was to hand them the switch that turns the
+/// sandbox off. The third value is what lets the two bits differ, which is the distinction
+/// the bits were written to make.
+///
+/// The ladder is ordered and the order is load-bearing: each rung can do everything the one
+/// below it can and one thing more. `Ord` is derived so that "at least as much authority
+/// as" is a comparison rather than a `match` somebody has to remember to extend; a rung
+/// added in the middle has to be declared in its place in the ladder, not appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Authority {
     /// Can talk to the companion, and read and write their own conversations and memories.
-    /// Approves nothing: a proposal raised in their conversation waits for the owner.
-    /// The default for a member who has just been added.
+    /// Approves nothing: a proposal raised in their conversation waits for somebody who
+    /// may approve. The default for a member who has just been added.
     Member,
-    /// Everything a member can do, plus approving proposals and writing settings. There is
-    /// always exactly one owner, and it is whoever set the machine up.
+    /// Runs the machine: answers a consent card, writes settings, sets the autonomy level,
+    /// says which hosts the sandbox may reach. The second adult in the house.
+    ///
+    /// Trident's call, after being shown the narrower rung this started as and turning it
+    /// down: *"They should be able to approve as an admin"*, then **Full admin, settings
+    /// too**, with the consequence spelled out on the card as including the sandbox
+    /// switch. So an admin is trusted with the machine, not merely with a card.
+    ///
+    /// One thing is still not theirs: **who lives here**. Adding somebody, removing
+    /// somebody, making somebody else an admin, saying whose a device is and revoking a
+    /// device are the owner's -- see `may_change_the_household`. That is the line between
+    /// running the machine and deciding who may run it, and it is the whole remaining
+    /// difference between this rung and the one above.
+    Admin,
+    /// Everything an admin can do, plus deciding who lives here. There is always exactly
+    /// one owner, it is whoever set the machine up, and their row can be neither demoted
+    /// nor removed -- so a house can never end up with nobody who can let anybody back in.
     Owner,
 }
 
 impl Authority {
+    /// The bottom rung, named rather than written out at the one place that needs it.
+    ///
+    /// `Caller::Shared` has to resolve here however many rungs exist, and "the lowest one"
+    /// is the rule -- `Authority::Member` is merely what the lowest one happens to be
+    /// called today. Naming it means a rung added below `Member` is a change in one place
+    /// rather than a shared screen quietly keeping the authority it used to have.
+    pub const LOWEST: Authority = Authority::Member;
+
     /// The word written in the database and read back from it.
     pub fn key(self) -> &'static str {
         match self {
             Authority::Member => "member",
+            Authority::Admin => "admin",
             Authority::Owner => "owner",
         }
     }
@@ -108,14 +145,19 @@ impl Authority {
     pub fn from_key(key: &str) -> Authority {
         match key {
             "owner" => Authority::Owner,
+            "admin" => Authority::Admin,
             _ => Authority::Member,
         }
     }
 
     /// Whether this authority may approve a proposal raised by the companion -- the
     /// consent card that stands between a conversation and a tool that changes something.
+    ///
+    /// The first bit an `Admin` has and a `Member` does not, and the reason the rung was
+    /// asked for: a card raised at seven in the evening should not have to wait for one
+    /// particular person to walk in.
     pub fn may_approve(self) -> bool {
-        matches!(self, Authority::Owner)
+        matches!(self, Authority::Owner | Authority::Admin)
     }
 
     /// Whether this authority may write settings.
@@ -124,7 +166,28 @@ impl Authority {
     /// `code_run_unconfined`, so a member who can write a setting can take the sandbox away
     /// from the coding agent. The allowlist added in #304 decided *which* keys a request may
     /// write; this decides *who* may write one, and the two are different questions.
+    ///
+    /// An admin has this, by Trident's choice: an admin who could answer a card but not
+    /// change a setting was the first shape of this rung and he turned it down. The two
+    /// bits stay separate predicates because they are separate questions -- a later rung
+    /// could have one and not the other, and the call sites read better for saying which
+    /// one they mean -- but today the same people pass both.
     pub fn may_write_settings(self) -> bool {
+        matches!(self, Authority::Owner | Authority::Admin)
+    }
+
+    /// Whether this authority may decide **who lives here**: add or remove a member, make
+    /// somebody an admin, say whose a device is, revoke a device.
+    ///
+    /// The owner's alone, and the only thing left that an admin cannot do. The line is
+    /// between *running* the machine and deciding *who may run it*. It matters in the two
+    /// directions an admin could otherwise take the house away from the person whose house
+    /// it is: making more admins, and `revoke` with `id: "all"`, which cuts off every
+    /// paired device at once.
+    ///
+    /// It is not a boundary in the sandbox sense -- an admin writes settings, and that
+    /// reaches a great deal. It is a statement about whose household this is.
+    pub fn may_change_the_household(self) -> bool {
         matches!(self, Authority::Owner)
     }
 }
@@ -168,10 +231,15 @@ pub enum Caller {
 impl Caller {
     /// What this caller may do beyond talking. A shared device gets the lowest answer
     /// available, which is the whole rule in one line.
+    ///
+    /// `Authority::Member` is the bottom rung and must stay the answer here however many
+    /// rungs there are: a screen on a wall does not become an admin because the house
+    /// now has admins in it. A test pins that, because this is one `match` arm away
+    /// from being the hole the whole shared-device rule was written to close.
     pub fn authority(&self) -> Authority {
         match self {
             Caller::Member(member) => member.authority,
-            Caller::Shared { .. } => Authority::Member,
+            Caller::Shared { .. } => Authority::LOWEST,
         }
     }
 
@@ -181,6 +249,10 @@ impl Caller {
 
     pub fn may_write_settings(&self) -> bool {
         self.authority().may_write_settings()
+    }
+
+    pub fn may_change_the_household(&self) -> bool {
+        self.authority().may_change_the_household()
     }
 
     /// How to name this caller in a refusal, a log line, or an action record. Never an id:
@@ -211,6 +283,29 @@ pub fn refusal(caller: &Caller, what: &str) -> String {
         ),
         Caller::Member(member) => format!(
             "{what} is the owner's to do; {} can ask, and the owner approves it",
+            member.name
+        ),
+    }
+}
+
+/// Why approving was refused.
+///
+/// A separate sentence from `refusal` because the two gates stopped having the same answer
+/// the moment `Authority::Admin` existed. `refusal` says "the owner's to do", which is
+/// still exactly true of a settings write and is no longer true of a consent card: the
+/// owner may have let somebody else answer those, and telling a member to wait for one
+/// particular person sends them to the wrong room.
+///
+/// The shared-device arm is word for word the same, and should stay that way: what a
+/// kitchen screen needs to be told does not depend on which gate turned it down.
+pub fn refusal_to_approve(caller: &Caller, what: &str) -> String {
+    match caller {
+        Caller::Shared { device } => format!(
+            "{what} has to be done from a device that belongs to one person, and {device} is \
+             not one"
+        ),
+        Caller::Member(member) => format!(
+            "{what} is an admin's to do; {} can ask, and it waits for one of them",
             member.name
         ),
     }
@@ -348,6 +443,11 @@ pub fn whoami(caller: &Caller) -> Value {
         "name": name,
         "may_approve": caller.may_approve(),
         "may_write_settings": caller.may_write_settings(),
+        // The Household pane's own bit. An admin writes settings and still cannot add or
+        // remove anybody, so a pane that drew its buttons from `may_write_settings` -- as
+        // it did while the owner was the only person who had that bit -- would offer an
+        // admin four controls that answer 403.
+        "may_change_household": caller.may_change_the_household(),
         // What a refusal *would* say, built by the one function that words refusals, so
         // the notice a shared screen shows before trying something and the 403 it gets if
         // it tries anyway are the same sentence.
@@ -360,6 +460,15 @@ pub fn whoami(caller: &Caller) -> Value {
             Value::Null
         } else {
             Value::String(refusal(caller, "Changing what this machine will do"))
+        },
+        // The approve gate's own sentence, null for whoever would not be refused by it.
+        // Two refusals rather than one because an admin is refused by one gate and not
+        // the other, so a single field would have to be either wrong on one of them or
+        // vague about both.
+        "approval_refusal": if caller.may_approve() {
+            Value::Null
+        } else {
+            Value::String(refusal_to_approve(caller, "Approving what the companion asks"))
         },
     })
 }
@@ -425,6 +534,118 @@ mod tests {
     }
 
     #[test]
+    fn an_admin_runs_the_machine_and_does_not_decide_who_lives_here() {
+        // The whole rung in one test, and the one line left between it and the owner.
+        let caller = Caller::Member(Member {
+            id: "m1".to_string(),
+            name: "Steph".to_string(),
+            authority: Authority::Admin,
+        });
+        assert!(caller.may_approve());
+        assert!(caller.may_write_settings());
+        // Adding somebody, making another admin, revoking a device: the owner's.
+        assert!(!caller.may_change_the_household());
+    }
+
+    #[test]
+    fn the_rungs_are_a_ladder_and_each_one_can_do_more() {
+        // Ordered, and the order is what "at least as much authority as" is compared
+        // against. If a rung is ever added in the middle, this is what notices that its
+        // place in the ladder and its powers disagree.
+        assert!(Authority::Member < Authority::Admin);
+        assert!(Authority::Admin < Authority::Owner);
+        assert_eq!(Authority::LOWEST, Authority::Member);
+
+        let ladder = [Authority::Member, Authority::Admin, Authority::Owner];
+        for pair in ladder.windows(2) {
+            let (lower, higher) = (pair[0], pair[1]);
+            assert!(higher > lower);
+            // Each bit, once true, stays true all the way up. A rung that can do less than
+            // the one below it is not a rung.
+            assert!(!lower.may_approve() || higher.may_approve());
+            assert!(!lower.may_write_settings() || higher.may_write_settings());
+            assert!(!lower.may_change_the_household() || higher.may_change_the_household());
+        }
+    }
+
+    #[test]
+    fn a_shared_screen_is_the_bottom_rung_even_in_a_house_with_admins() {
+        // One `match` arm away from being the hole the shared-device rule exists to close:
+        // a wall screen must not inherit the new middle rung from anywhere.
+        let caller = Caller::Shared {
+            device: "Kitchen screen".to_string(),
+        };
+        assert_eq!(caller.authority(), Authority::LOWEST);
+        // Not merely equal to the bottom rung: lower than every other one there is.
+        for higher in [Authority::Admin, Authority::Owner] {
+            assert!(caller.authority() < higher);
+        }
+        assert!(!caller.may_approve());
+    }
+
+    #[test]
+    fn being_turned_down_for_approving_does_not_point_at_the_owner_alone() {
+        // `refusal` says "the owner's to do", which is true of settings and stopped being
+        // true of a consent card the moment an admin could answer one. A member told to
+        // wait for the owner when somebody else in the house can say yes is being sent to
+        // the wrong room.
+        let member = Caller::Member(Member {
+            id: "m1".to_string(),
+            name: "Millie".to_string(),
+            authority: Authority::Member,
+        });
+        let said = refusal_to_approve(&member, "Approving this");
+        assert!(said.contains("Millie"), "{said}");
+        assert!(said.contains("an admin's to do"), "{said}");
+        assert!(!said.contains("the owner approves it"), "{said}");
+
+        // The shared-device arm is the same sentence whichever gate refused: what a kitchen
+        // screen needs to be told does not depend on that.
+        let shared = Caller::Shared {
+            device: "Kitchen screen".to_string(),
+        };
+        assert_eq!(
+            refusal_to_approve(&shared, "Approving this"),
+            refusal(&shared, "Approving this")
+        );
+    }
+
+    #[test]
+    fn whoami_tells_an_admin_what_each_gate_will_say() {
+        // Two refusals, because an admin is refused by one gate and not the other. One
+        // field would have to be wrong about one of them.
+        let approver = whoami(&Caller::Member(Member {
+            id: "m1".to_string(),
+            name: "Steph".to_string(),
+            authority: Authority::Admin,
+        }));
+        assert_eq!(approver["kind"], "member");
+        assert_eq!(approver["may_approve"], true);
+        assert_eq!(approver["may_write_settings"], true);
+        // The one thing an admin is still refused, and the pane reads this bit for it.
+        assert_eq!(approver["may_change_household"], false);
+        // Refused by neither gate that words a refusal, so there is no sentence for either.
+        assert_eq!(approver["approval_refusal"], serde_json::Value::Null);
+        assert_eq!(approver["refusal"], serde_json::Value::Null);
+
+        // And a plain member gets both.
+        let member = whoami(&Caller::Member(Member {
+            id: "m2".to_string(),
+            name: "Millie".to_string(),
+            authority: Authority::Member,
+        }));
+        assert!(member["approval_refusal"]
+            .as_str()
+            .unwrap()
+            .contains("Millie"));
+
+        // The owner is refused by neither, so there is no sentence for either.
+        let owner = whoami(&Caller::Member(Member::owner("Trident")));
+        assert_eq!(owner["approval_refusal"], serde_json::Value::Null);
+        assert_eq!(owner["may_change_household"], true);
+    }
+
+    #[test]
     fn the_owner_approves_and_writes_settings() {
         let caller = Caller::Member(Member::owner("Trident"));
         assert!(caller.may_approve());
@@ -448,6 +669,10 @@ mod tests {
         // A row written by a later build must not read as more authority than this build
         // can reason about.
         assert_eq!(Authority::from_key("archmage"), Authority::Member);
+        assert_eq!(Authority::from_key("admin"), Authority::Admin);
+        // Near misses read as the weakest, not as the thing they nearly spell.
+        assert_eq!(Authority::from_key("Admin"), Authority::Member);
+        assert_eq!(Authority::from_key("admin "), Authority::Member);
         assert_eq!(Authority::from_key(""), Authority::Member);
         assert_eq!(Authority::from_key("owner"), Authority::Owner);
         assert_eq!(Authority::from_key("member"), Authority::Member);
@@ -455,7 +680,7 @@ mod tests {
 
     #[test]
     fn every_authority_round_trips_through_its_key() {
-        for authority in [Authority::Member, Authority::Owner] {
+        for authority in [Authority::Member, Authority::Admin, Authority::Owner] {
             assert_eq!(Authority::from_key(authority.key()), authority);
         }
     }

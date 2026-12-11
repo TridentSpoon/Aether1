@@ -171,6 +171,30 @@ fn project_root() -> PathBuf {
     paths::share_dir().unwrap_or(baked_in)
 }
 
+/// The settings database: the one file nearly every control in AETHER CODE is a row in.
+///
+/// Factored out of `open_llm_engine` because the sandbox has to know it too. At the
+/// Developer level the workspace root is bind-mounted writable, and a build run out of the
+/// checkout keeps this file *inside* the checkout (see `project_root` above) -- so a
+/// workspace pointed at the checkout, which is the first thing anyone working on AETHER1
+/// does, would put the four levels, the approved policy, the permission switches, the API
+/// keys and the pairing token inside that writable mount. `code_sandbox::bwrap_args` masks
+/// it; this is the one place that says where it is, so the mask and the database cannot
+/// drift apart.
+pub fn settings_db_path() -> PathBuf {
+    // The evaluation override comes first for the same reason it does in `open_llm_engine`:
+    // when it is set, that file *is* the settings database, and it is the one to protect.
+    if let Some(path) = std::env::var_os("AETHER1_CODE_EVAL_DB") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute(),
+            "AETHER1_CODE_EVAL_DB must be an absolute path"
+        );
+        return path;
+    }
+    project_root().join("backend").join("aether1_memory.db")
+}
+
 #[derive(Deserialize)]
 struct GhCommit {
     sha: String,
@@ -630,6 +654,29 @@ fn member_rename_rust(
         .db()
         .rename_member(&id, &name)
         .map_err(|e| e.to_string())
+}
+
+/// Changes what a member may do, from the window.
+///
+/// The window is always the owner (see `whoami_rust`), so there is no gate here -- the
+/// check lives on the door in `server.rs`. The authority arrives as the word the database
+/// stores and is read through `Authority::from_key`, which reads anything it does not know
+/// as the value that can do least: a page sending a typo raises nobody.
+#[tauri::command(async)]
+fn member_authority_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    authority: String,
+) -> Result<(), String> {
+    let authority = members::Authority::from_key(&authority);
+    match engine
+        .db()
+        .set_member_authority(&id, authority)
+        .map_err(|e| e.to_string())?
+    {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner's own row".to_string()),
+    }
 }
 
 #[tauri::command(async)]
@@ -1782,6 +1829,28 @@ fn code_agents_ask_rust(
 #[tauri::command(async)]
 fn code_local_models_rust() -> Vec<commands::LocalModelChoice> {
     commands::code_local_models()
+}
+
+/// Every job and what it runs on, for the pane that lists them.
+#[tauri::command(async)]
+fn task_seats_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::seats::Seat> {
+    commands::task_seats(&engine)
+}
+
+/// What a seat may be set to, from the endpoint these jobs run against.
+#[tauri::command(async)]
+fn task_seat_choices_rust(engine: tauri::State<LlmEngine>) -> commands::SeatChoices {
+    commands::task_seat_choices(&engine)
+}
+
+/// Earmarks a model for a job, or clears it when `model` is None.
+#[tauri::command(async)]
+fn set_task_model_rust(
+    engine: tauri::State<LlmEngine>,
+    kind: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    commands::set_task_model(&engine, &kind, model.as_deref())
 }
 
 #[tauri::command(async)]
@@ -3819,16 +3888,9 @@ fn open_llm_engine() -> LlmEngine {
     // Evaluation runs use a separate database. A bad override must fail rather than
     // silently falling back to the operator's real conversations and settings.
     let eval_db = std::env::var_os("AETHER1_CODE_EVAL_DB");
-    let db_path = if let Some(path) = eval_db.as_ref() {
-        let path = PathBuf::from(path);
-        assert!(
-            path.is_absolute(),
-            "AETHER1_CODE_EVAL_DB must be an absolute path"
-        );
-        path
-    } else {
-        project_root().join("backend").join("aether1_memory.db")
-    };
+    // One place decides where this is, because the sandbox masks the same path. See
+    // `settings_db_path`.
+    let db_path = settings_db_path();
     // The native path creates backend/ as a side effect of setting up the audio cache in
     // setup(), but a headless run (--serve, or a CLI subcommand) reaches this first. Without
     // this, sqlite can't create the file in a directory that doesn't exist yet, and every
@@ -4096,6 +4158,9 @@ fn main() {
             code_agents_ask_rust,
             code_local_models_rust,
             code_set_model_preference_rust,
+            task_seats_rust,
+            task_seat_choices_rust,
+            set_task_model_rust,
             code_run_approved_rust,
             code_engine_run_rust,
             code_chat_history_rust,
@@ -4131,6 +4196,7 @@ fn main() {
             members_list_rust,
             member_add_rust,
             member_rename_rust,
+            member_authority_rust,
             member_remove_rust,
             device_owner_rust,
             lan_status_rust,

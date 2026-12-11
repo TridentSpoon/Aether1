@@ -29,6 +29,16 @@
      accents unchanged. */
   --text-accent: #00f0ff;
   --text-highlight: #bc47ff;
+  /* The ink for a label reversed out of the accent. Only read under [data-theme], which is
+     only set once theme.js has run, so this is belt and braces -- but an unresolved custom
+     property makes the whole declaration invalid, which would be a label with no colour at
+     all rather than a label in the wrong one. */
+  --text-on-accent: #000000;
+  /* Read only under [data-chrome="flat"], which theme.js sets at the same moment it sets
+     these -- fallbacks for the same reason as the line above, not because anything paints
+     without them. */
+  --radius-panel: 8px;
+  --radius-control: 4px;
   /* Something wrong, in every theme. theme.js overwrites it per theme through the same
      readability pass the accents go through; this is the value before any theme paints. */
   --text-danger: #ff4d6d;
@@ -45,40 +55,45 @@
 }
 
 /* ---------------------------------------------------------------------------------------
-   The two flat modes.
+   The flat modes.
 
-   Cyberpunk needs no rules of its own -- it is what the stylesheet already does. Solar and
-   Eclipse are the departure: no CRT scanline overlay, no vignette darkening the edges, no HUD
+   Cyberpunk needs no rules of its own -- it is what the stylesheet already does. Every other
+   mode is the departure: no CRT scanline overlay, no vignette darkening the edges, no HUD
    corner brackets, no neon grid backdrop, and headings in a plain sans-serif rather than the
    sci-fi display font. Everything below is that subtraction, plus the Windows-shell details
    that replace it -- rounded corners, hairline borders, shallow shadows, labels that are
    neither uppercase nor letter-spaced.
 
-   The two are listed by hand throughout because they share no prefix to match on, and they
-   are separate values rather than one "flat" mode because the picker offers three choices and
-   each remembers its own colours.
+   These used to name solar and eclipse by hand, twice per rule, because the two share no
+   prefix to match on. They are now keyed on **data-chrome="flat"**, which theme.js writes
+   beside data-theme: the rule says what it means, and adding a mode does not mean finding
+   thirty-six selectors and adding it to the right nineteen of them. Goth, Steampunk and
+   Retro are flat shells, so all of this is theirs; what makes each of them itself is the
+   character block further down, which puts some of it back deliberately.
+
+   Specificity is unchanged -- one attribute selector for one attribute selector -- so
+   nothing below this reorders.
+
+   The rules that are really about the lightness of the page rather than about the chrome are
+   keyed on **data-ground**, which is read off the background actually being painted. That is
+   the difference between "Daylight does this" and "a light page needs this", and only the
+   second is true of Retro, which nobody had drawn when those rules were written.
    --------------------------------------------------------------------------------------- */
-[data-theme="solar"] .scanlines,
-[data-theme="solar"] .vignette,
-[data-theme="eclipse"] .scanlines,
-[data-theme="eclipse"] .vignette {
+[data-chrome="flat"] .scanlines,
+[data-chrome="flat"] .vignette {
   display: none;
 }
 
-[data-theme="solar"] body,
-[data-theme="eclipse"] body {
+[data-chrome="flat"] body {
   background-image: none;
 }
 
-[data-theme="solar"] .hud-panel::before,
-[data-theme="solar"] .hud-panel::after,
-[data-theme="eclipse"] .hud-panel::before,
-[data-theme="eclipse"] .hud-panel::after {
+[data-chrome="flat"] .hud-panel::before,
+[data-chrome="flat"] .hud-panel::after {
   display: none;
 }
 
-[data-theme="solar"] .font-orbitron,
-[data-theme="eclipse"] .font-orbitron {
+[data-chrome="flat"] .font-orbitron {
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
   letter-spacing: normal;
 }
@@ -86,19 +101,30 @@
 /* Windows rounds its corners and keeps its shadows shallow; the HUD's default is a hard-edged
    panel sitting under a deep 32px drop shadow, which reads as a floating card rather than a
    window. */
-[data-theme="solar"] .hud-panel,
-[data-theme="eclipse"] .hud-panel {
-  border-radius: 8px;
+[data-chrome="flat"] .hud-panel {
+  border-radius: var(--radius-panel);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+/* How round the window furniture is, decided once per shell rather than per surface.
+   It used to be written into each rule, which is how a mode could end up square in its
+   panels and still rounded in its buttons, chips, fields and slide-outs -- the radius is
+   one decision about a shell and it was being made thirty times.
+
+   Scoped to the flat family on purpose: Cyberpunk's chrome is the stylesheet's own and is
+   not up for a vote. Each of these beats the single-class rule that set its radius, by the
+   one attribute selector in front of it. */
+[data-chrome="flat"] :is(.cyber-btn, .hud-chip, .hud-slideout, .hud-slideout-action,
+  .avatar-pill, .settings-nav-item, .chin-cmd, .theme-palette-btn, .studio-nav,
+  input:not([type='range']), select, textarea) {
+  border-radius: var(--radius-control);
 }
 
 /* Nothing in the Windows shell is uppercase-with-letter-spacing. Buttons keep their labels
    as written, get the same soft corner, and lose the lift-on-hover. */
-[data-theme="solar"] .cyber-btn,
-[data-theme="eclipse"] .cyber-btn {
+[data-chrome="flat"] .cyber-btn {
   text-transform: none;
   letter-spacing: normal;
-  border-radius: 4px;
   background: var(--bg-panel);
   color: var(--text-main);
   border-color: var(--border-neon);
@@ -108,8 +134,7 @@
    for a neon HUD, wrong for a window: hovering a Windows button lightens it slightly and
    leaves the label alone. The !important on the colour is only there to beat the equally
    !important black in the shared rule. */
-[data-theme="solar"] .cyber-btn:hover,
-[data-theme="eclipse"] .cyber-btn:hover {
+[data-chrome="flat"] .cyber-btn:hover {
   transform: none;
   background: var(--bg-panel-hover);
   border-color: var(--border-neon-bright);
@@ -118,27 +143,19 @@
 }
 
 /* The selected button is the accent colour with the label reversed out of it. Which ink
-   reads depends on the accent: Solar's #0067c0 is dark and needs white on it, Eclipse's
-   #60cdff is pale and needs near-black -- the shared default of black text would leave
-   Solar's selected button unreadable. */
-[data-theme="solar"] .cyber-btn-active,
-[data-theme="eclipse"] .cyber-btn-active {
+   reads depends on the accent and not on the mode: Daylight's #0067c0 is dark and needs
+   white on it, Midnight's #60cdff is pale and needs near-black, Steampunk's brass is pale
+   and Goth's oxblood is not -- and a colour mixed in the pickers can be either. So the ink
+   is --text-on-accent, which theme.js decides from the accent's own lightness; the pair of
+   hand-written cases this replaces were right about those two modes and wrong about a
+   custom accent in them. */
+[data-chrome="flat"] .cyber-btn-active {
   background: var(--neon-cyan) !important;
   border-color: var(--neon-cyan) !important;
+  color: var(--text-on-accent) !important;
 }
 
-[data-theme="solar"] .cyber-btn-active {
-  color: #ffffff !important;
-}
-
-[data-theme="eclipse"] .cyber-btn-active {
-  color: #1b1b1b !important;
-}
-
-/* .gauge-bar-track is a near-black slot, which is invisible on Eclipse's dark ground and a
-   black bar on Solar's white one. Both want the track to read as a recess in the surface
-   it sits on. */
-[data-theme="solar"] /* ---------------------------------------------------------------------------------------
+/* ---------------------------------------------------------------------------------------
    The top bar's chips and slide-outs.
 
    A chip is one selected thing plus the way to change it. The bar used to lay every choice
@@ -301,24 +318,163 @@
   border: 0;
 }
 
-.gauge-bar-track {
+/* .gauge-bar-track is a near-black slot -- correct in Cyberpunk, invisible on a dark flat
+   ground and a black bar on a light one. Both want the track to read as a recess in the
+   surface it sits on.
+   (The light half of this was lost for a while: an unterminated comment above swallowed the
+   selector, leaving the rule unscoped and therefore beaten by the near-black default further
+   down the file, and leaving .hud-chip's own styling scoped to Daylight alone.) */
+[data-chrome="flat"][data-ground="light"] .gauge-bar-track {
   background: rgba(0, 0, 0, 0.08);
 }
 
-[data-theme="eclipse"] .gauge-bar-track {
+[data-chrome="flat"][data-ground="dark"] .gauge-bar-track {
   background: rgba(255, 255, 255, 0.08);
 }
 
 /* Chat bubbles: .msg-user is a near-invisible white-on-white fill by design for the dark
    cyberpunk themes (it reads as a bright highlight against their near-black backgrounds).
-   Solar is the light one, so it needs its own ink-on-paper version instead of inheriting
-   a white fill on a white page. */
-[data-theme="solar"] .msg-user {
+   A light page needs its own ink-on-paper version instead of inheriting a white fill on a
+   white page -- Daylight and Retro both, which is why this asks about the ground. */
+[data-ground="light"] .msg-user {
   background: rgba(0, 0, 0, 0.04);
   border: 1px solid rgba(0, 0, 0, 0.12);
   border-left: 3px solid #1b1b1b;
 }
 
+
+
+/* ---------------------------------------------------------------------------------------
+   The character of the three later shells.
+
+   Everything above has already turned these three into flat window shells, because that is
+   what data-chrome="flat" means and all three wear it. This is what makes each of them
+   itself: the typeface, the corner, the shadow, and in two cases one piece of the lit chrome
+   deliberately put back.
+
+   Colours are not here. Every colour these three wear is derived in theme.js from one
+   background and two accents, the same as every other mode -- see CHARACTER there. What is
+   here is only what cannot be expressed as a colour: a shape, a font, a shadow's geometry.
+   Keeping the split that way is why somebody can take Goth and put Night City's accents on
+   it and still have Goth.
+   --------------------------------------------------------------------------------------- */
+
+/* Goth: a serif with some height to it, and corners that come to a point. Nothing is
+   rounded and nothing is lit; the only light in the room is the pale hairline on a panel
+   edge, which theme.js draws from the bone-coloured companion. */
+[data-theme="goth"] .font-orbitron {
+  font-family: 'Hoefler Text', 'Didot', Garamond, 'Times New Roman', serif;
+  letter-spacing: 0.06em;
+}
+
+[data-theme="goth"] .hud-panel {
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+
+/* The vignette is the one piece of the lit chrome Goth wants back: the edges of the window
+   going dark is most of why a near-black page reads as a room rather than as a blank. Softer
+   than Cyberpunk's, which is drawn to suggest a CRT's curvature rather than low light. */
+[data-theme="goth"] .vignette {
+  display: block;
+  box-shadow: inset 0 0 160px rgba(0, 0, 0, 0.75);
+}
+
+/* ...and the lace over it. A pseudo-element rather than a border on .vignette itself,
+   because an inset box-shadow is drawn inside the padding box: putting a 56px border on the
+   element that carries the vignette would start the darkening 56px in from the glass.
+
+   The picture is generated in theme.js (laceImage) and arrives as --lace-image, so the
+   thread follows the theme's companion accent. `round` rather than `repeat` is what keeps a
+   whole number of scallops along each edge -- `repeat` would cut the last one in half at
+   whatever width the window happens to be. */
+[data-theme="goth"] .vignette::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 30px solid transparent;
+  border-image: var(--lace-image) 72 round;
+  pointer-events: none;
+}
+
+/* The window's content is inset by exactly the depth of the lace, so the lace lies on bare
+   ground rather than over the top bar's chips and the chin's readings. A trim is something
+   the page sits inside; overlapping it was the lace covering the window rather than framing
+   it.
+
+   The padding is on <body>, which is the flex column everything else is a child of, so the
+   header, the shell row and the chin all come in together and no inner layout has to know.
+   body is already height:100vh/width:100vw and the sheet sets box-sizing: border-box
+   globally, so this takes the padding out of the window rather than adding to it.
+
+   The one thing it costs: the top bar is the title bar, and the strip above it is now bare
+   ground, which is not draggable. The bar itself still is, and resizing is unaffected --
+   #window-resize-grips are position: fixed at the window's real edges, under lace that is
+   pointer-events: none. */
+[data-theme="goth"] body {
+  padding: 30px;
+}
+
+/* A narrow window is mostly edges, and lace at full depth on one closes in. */
+@media (max-width: 900px) {
+  [data-theme="goth"] .vignette::before {
+    border-width: 26px;
+  }
+
+  [data-theme="goth"] body {
+    padding: 26px;
+  }
+}
+
+/* Steampunk: a book serif, a gentler corner than the flat shells', and brass rivets where
+   Cyberpunk has corner brackets -- the same two pseudo-elements, turned from a bracket into
+   a dot. They take the accent, so swapping brass for copper or gunmetal moves them too. */
+[data-theme="steampunk"] .font-orbitron {
+  font-family: 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+  letter-spacing: 0.02em;
+}
+
+[data-theme="steampunk"] .hud-panel::before,
+[data-theme="steampunk"] .hud-panel::after {
+  display: block;
+  width: 5px;
+  height: 5px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--neon-cyan);
+  opacity: 0.55;
+}
+
+[data-theme="steampunk"] .hud-panel::before {
+  top: 5px; left: 5px;
+}
+
+[data-theme="steampunk"] .hud-panel::after {
+  bottom: 5px; right: 5px;
+}
+
+/* Retro: a typewriter face, square corners, a heavier border and a shadow that is a hard
+   offset block rather than a blur. The border weight is the detail that does the most work
+   -- a 1px hairline is what every modern shell uses, and 2px of flat ink is what a printed
+   manual and an early GUI have in common. */
+[data-theme="retro"] .font-orbitron {
+  font-family: 'Courier New', 'Lucida Console', ui-monospace, monospace;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+[data-theme="retro"] .hud-panel {
+  border-width: 2px;
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.18);
+}
+
+[data-theme="retro"] .cyber-btn {
+  border-width: 2px;
+}
+
+[data-theme="retro"] .hud-slideout {
+  border-width: 2px;
+  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.22);
+}
 
 /* ---------------------------------------------------------------------------------------
    Bringing the hardcoded utility classes along.
@@ -340,10 +496,20 @@
    the thing they select, so a green "Nexus" and an amber "A.R.X.LIMES" are the point.
    --------------------------------------------------------------------------------------- */
 
-/* Surfaces: every panel, bar and well collapses onto the two theme surfaces. */
-[data-theme] :is(.bg-black\/40, .bg-black\/60, .bg-black\/80,
-  .bg-slate-900, .bg-slate-900\/60, .bg-slate-900\/80,
-  .bg-slate-950\/60, .bg-slate-950\/80, .bg-slate-950\/90,
+/* Surfaces: every panel, bar and well collapses onto the two theme surfaces.
+   The neutral list is every dark slab actually used in frontend/*.html *and* frontend/js/*.js
+   -- the rows this stylesheet never reached were the ones built in JavaScript, which is where
+   the Memories list is built. A row carrying .bg-slate-900/50 came out as near-black text on
+   a dark navy slab on any light page: the filename just about legible, the "1 KB, 7m ago"
+   under it not. check_theme_remap.sh does not catch these (it reads only the HTML, and only
+   text-*), so the list is kept by hand until it does. */
+[data-theme] :is(.bg-black\/30, .bg-black\/40, .bg-black\/50, .bg-black\/60,
+  .bg-black\/80, .bg-black\/85,
+  .bg-slate-800, .bg-slate-800\/60,
+  .bg-slate-900, .bg-slate-900\/40, .bg-slate-900\/50, .bg-slate-900\/60,
+  .bg-slate-900\/70, .bg-slate-900\/80,
+  .bg-slate-950, .bg-slate-950\/40, .bg-slate-950\/50, .bg-slate-950\/60,
+  .bg-slate-950\/70, .bg-slate-950\/80, .bg-slate-950\/90,
   .bg-cyan-950\/20, .bg-cyan-950\/30, .bg-cyan-950\/40, .bg-cyan-950\/80,
   .bg-purple-950\/30) {
   background-color: var(--bg-panel);
@@ -413,6 +579,16 @@
   background-color: var(--neon-cyan);
 }
 
+/* accent-cyan-400 sets `accent-color`, which is how a browser paints the parts of a native
+   control it draws itself: a range's thumb and the filled half of its track, a checkbox's
+   tick and box. Tailwind's value is a fixed cyan, so the two Tone sliders in the theme pane
+   stayed cyan in every theme -- cyan on Retro's cream page and on Steampunk's walnut, in the
+   one pane whose whole subject is what colour the app is. Same remap as the colours above,
+   and it reaches the Model hub's checkbox too. */
+[data-theme] .accent-cyan-400 {
+  accent-color: var(--neon-cyan);
+}
+
 /* The whole avatar panel is the stage, not just the canvas inside it. The waveform strip sits
    below #hologram-viewport rather than within it, so colouring only the viewport left a lit
    ledge under a dark bay on the flat shells. One surface reads as a screen; two read as a
@@ -476,8 +652,7 @@
 }
 
 /* Glow helpers: text-shadow is the one thing the flat shells never do. */
-[data-theme="solar"] .glow-cyan,
-[data-theme="eclipse"] .glow-cyan {
+[data-chrome="flat"] .glow-cyan {
   text-shadow: none;
 }
 
@@ -1985,18 +2160,18 @@ select,
    for daylight: a warm pale wash with dark amber ink on it, which measures past 7:1. The
    amber border and the glow stay, so it still reads as the same alarm.
 
-   Only Solar needs this. Eclipse is dark, and the default is already right there. */
-[data-theme="solar"] .no-brain-card {
+   Only a light page needs this. A dark one has the default already right there. */
+[data-ground="light"] .no-brain-card {
     border-color: #b45309;
     background: #fff4e0;
     box-shadow: 0 0 18px rgba(180, 83, 9, 0.18);
 }
 
-[data-theme="solar"] .no-brain-head {
+[data-ground="light"] .no-brain-head {
     color: #7c2d12;
 }
 
-[data-theme="solar"] .no-brain-body {
+[data-ground="light"] .no-brain-body {
     color: #78350f;
 }
 
@@ -2161,11 +2336,11 @@ select,
 }
 
 /* The neon rule disappears on a white page, so the flat modes get a grey one. */
-[data-theme="solar"] .chat-tab-rule {
+[data-ground="light"] .chat-tab-rule {
     background: rgba(15, 23, 42, 0.18);
 }
 
-[data-theme="eclipse"] .chat-tab-rule {
+[data-chrome="flat"][data-ground="dark"] .chat-tab-rule {
     background: rgba(226, 241, 255, 0.18);
 }
 
@@ -2315,15 +2490,12 @@ select,
 }
 
 /* The flat modes drop the neon and the clipped corner with it. */
-[data-theme="solar"] .chin-cmd,
-[data-theme="eclipse"] .chin-cmd {
-    border-radius: 6px;
+[data-chrome="flat"] .chin-cmd {
     text-transform: none;
     letter-spacing: 0;
 }
 
-[data-theme="solar"] .chin-cmd-game,
-[data-theme="eclipse"] .chin-cmd-game {
+[data-chrome="flat"] .chin-cmd-game {
     clip-path: none;
 }
 
@@ -3082,7 +3254,18 @@ select,
 .hub-row-glyph { font-size: 0.85rem; line-height: 1.2; opacity: 0.8; }
 .hub-row-body { min-width: 0; flex: 1 1 auto; }
 
+/* The name and its source badge on one line: the name takes what room there is and
+   truncates, the badge never does. */
+.hub-row-head {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+
+.hub-row-head .hub-source { flex: 0 0 auto; }
+
 .hub-row-name {
+    flex: 0 1 auto;
     font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
     font-size: 0.72rem;
     color: var(--text-main);
@@ -3211,6 +3394,35 @@ select,
 .hub-tag[data-tone="on"] { border-color: rgba(0, 255, 170, 0.5); color: var(--neon-green); }
 .hub-tag[data-tone="off"] { border-color: rgba(255, 51, 102, 0.4); color: rgba(255, 120, 150, 0.9); }
 .hub-tag[data-tone="pick"] { border-color: var(--border-neon-bright); color: var(--text-accent); }
+
+/* The source badge on a model row: where this entry came from.
+
+   Every colour here is a theme variable rather than a literal. A badge drawn in a fixed
+   grey is legible in the dark themes this app is developed in and close to invisible on
+   Solar and Daylight, which is the same fault the Memories list had. Only AETHER1's own
+   list gets the accent colour -- it is the one that carries a promise somebody here has
+   run the model -- and the rest sit dim, because a row already carries up to three meta
+   tags and four loud badges would be noise. */
+.hub-source {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 0.4rem;
+    padding: 0 0.3rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.25rem;
+    background: var(--bg-core);
+    font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+    font-size: 0.55rem;
+    letter-spacing: 0.04em;
+    line-height: 1.5;
+    color: var(--text-dim);
+    vertical-align: middle;
+}
+
+.hub-source[data-source="aether1"] {
+    border-color: var(--border-neon-bright);
+    color: var(--text-accent);
+}
 
 /* The download row, which is the one thing on this panel that spends somebody's
    bandwidth -- so it is a bar of its own with the size in it, not a button in a
@@ -3804,9 +4016,11 @@ select,
     letter-spacing: 0.04em;
     color: var(--text-dim);
     text-align: center;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    /* Two lines rather than an ellipsis. These are names you pick by, and "Pewter & Co..."
+       and "Emerald & G..." are not names -- the swatch above says what the colours are, so
+       the only job the label has is telling you which one you are about to press. */
+    line-height: 1.2;
+    overflow-wrap: break-word;
 }
 .theme-palette-btn.is-selected .theme-palette-name { color: var(--text-accent); }
 /* A switch, for a setting that is plainly one thing being on or off ------------------

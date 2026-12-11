@@ -440,7 +440,9 @@ impl Candidates {
             Some((model, pace))
         };
 
-        let stored = db.get_setting_string(JUDGE_SETTING, "");
+        // Through the seat table, which reads this setting for this job -- one place
+        // answers "what is earmarked for what", and this one still owns the value.
+        let stored = crate::llm::seats::earmarked(db, crate::llm::seats::Kind::Judge);
         if let Some(found) = installed(&stored) {
             return paced(found);
         }
