@@ -63,6 +63,10 @@ static MD_LINK_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap());
 static MD_SYMBOLS_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[#*_~>\u{2501}\u{2500}\u{2550}]").unwrap());
+/// A citation, "[2]" or "[1, 3]". It is a link on screen and noise in the ear -- "bracket two
+/// bracket" read out after every fact. See `tools::sources`.
+static CITATION_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\]").unwrap());
 static WHITESPACE_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s+").unwrap());
 
 /// Strips markdown syntax and formatting characters so speech sounds natural, matching
@@ -71,6 +75,7 @@ fn sanitize_text(text: &str) -> String {
     let text = CODE_BLOCK_RE.replace_all(text, "code block omitted");
     let text = INLINE_CODE_RE.replace_all(&text, "$1");
     let text = MD_LINK_RE.replace_all(&text, "$1");
+    let text = CITATION_RE.replace_all(&text, "");
     let text = MD_SYMBOLS_RE.replace_all(&text, " ");
     WHITESPACE_RE.replace_all(&text, " ").trim().to_string()
 }
@@ -1083,6 +1088,14 @@ mod tests {
             let plausible = dir.starts_with('~') || !cfg!(windows);
             assert!(plausible, "{dir} cannot exist on Windows");
         }
+    }
+
+    #[test]
+    fn citations_are_not_read_out() {
+        assert_eq!(
+            sanitize_text("The load is low [1]. Both agree [2, 3]."),
+            "The load is low. Both agree."
+        );
     }
 
     #[test]

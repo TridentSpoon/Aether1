@@ -2917,6 +2917,114 @@ document.addEventListener('DOMContentLoaded', () => {
         msgDiv.appendChild(row);
     }
 
+    /* The sources an answer cites, under it, and each [n] in its text linked to the one it
+       names. The operator's rule is that an answer is never invented and always cited, and
+       the engine enforces the half it can: numbers it never handed out and links no source
+       gave are taken out before the reply gets here (see tools/sources.rs). This is the half
+       the operator sees -- a fact with a number on it can be checked with one click, and a
+       fact without one visibly has nothing behind it.
+
+       Built from nodes rather than markup, like everything else that carries model output:
+       a label is whatever a page title or a note's name said, and a URL is only ever put in
+       an href after it has been checked to be http or https. */
+    const SOURCE_KIND = {
+        live: { mark: '\u25cf', hint: 'The live readings of this machine, taken for this answer.' },
+        note: { mark: '\u25c6', hint: 'A note in your memory vault.' },
+        link: { mark: '\u2197', hint: 'A result a web search returned.' },
+        page: { mark: '\u2197', hint: 'A web page that was opened and read for this answer.' },
+        tool: { mark: '\u2699', hint: 'What a tool returned while answering this.' }
+    };
+
+    function sourceHref(source) {
+        if (!source || typeof source.url !== 'string') return null;
+        try {
+            const url = new URL(source.url);
+            return (url.protocol === 'https:' || url.protocol === 'http:') ? url.href : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function linkCitations(root, byNumber) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                // Code is left exactly as written, as the engine's audit leaves it: arr[1]
+                // is an index, not a citation.
+                return node.parentElement && node.parentElement.closest('code, pre')
+                    ? NodeFilter.FILTER_REJECT
+                    : NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        const texts = [];
+        while (walker.nextNode()) texts.push(walker.currentNode);
+        const marker = /\[(\d{1,3})\]/g;
+        texts.forEach(node => {
+            const text = node.nodeValue;
+            if (!marker.test(text)) return;
+            marker.lastIndex = 0;
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            let m;
+            while ((m = marker.exec(text)) !== null) {
+                const source = byNumber.get(Number(m[1]));
+                if (!source) continue;
+                frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+                const sup = document.createElement('sup');
+                const href = sourceHref(source);
+                const cite = document.createElement(href ? 'a' : 'span');
+                cite.textContent = `[${source.n}]`;
+                cite.title = source.url || source.label || '';
+                cite.className = 'text-cyan-300';
+                if (href) {
+                    cite.href = href;
+                    cite.target = '_blank';
+                    cite.rel = 'noopener noreferrer';
+                }
+                sup.appendChild(cite);
+                frag.appendChild(sup);
+                last = m.index + m[0].length;
+            }
+            if (last === 0) return;
+            frag.appendChild(document.createTextNode(text.slice(last)));
+            node.parentNode.replaceChild(frag, node);
+        });
+    }
+
+    function attachSources(msgDiv, sources) {
+        if (!Array.isArray(sources) || sources.length === 0) return;
+        const byNumber = new Map();
+        sources.forEach(source => {
+            if (source && Number.isInteger(source.n)) byNumber.set(source.n, source);
+        });
+        if (byNumber.size === 0) return;
+        if (msgDiv.bodyDiv) linkCitations(msgDiv.bodyDiv, byNumber);
+
+        const row = document.createElement('div');
+        row.className = 'mt-2 pt-1 border-t border-cyan-500/10 flex flex-wrap items-center gap-1 text-[10px] font-mono text-slate-400';
+
+        const label = document.createElement('span');
+        label.textContent = 'sources:';
+        label.className = 'text-cyan-400/60';
+        row.appendChild(label);
+
+        byNumber.forEach(source => {
+            const kind = SOURCE_KIND[source.kind] || SOURCE_KIND.tool;
+            const href = sourceHref(source);
+            const chip = document.createElement(href ? 'a' : 'span');
+            chip.className = 'border border-cyan-500/20 rounded px-1.5 py-0.5 bg-cyan-950/30 text-cyan-200/80';
+            chip.textContent = `[${source.n}] ${kind.mark} ${source.label || ''}`;
+            chip.title = href ? `${kind.hint} ${href}` : kind.hint;
+            if (href) {
+                chip.href = href;
+                chip.target = '_blank';
+                chip.rel = 'noopener noreferrer';
+            }
+            row.appendChild(chip);
+        });
+
+        msgDiv.appendChild(row);
+    }
+
     /* What this one reply cost, on a line under it.
        Three figures and no more, because the question it answers is narrow: was that reply
        slow, and which half of it was slow. The split between in and out is the part that
@@ -4035,6 +4143,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 sealReasoning(replyDiv);
             }
             attachConsultedNotes(replyDiv, data.notes);
+            attachSources(replyDiv, data.sources);
             attachTurnStats(replyDiv, data.stats);
             voiceEngine.playSFX('incoming');
 

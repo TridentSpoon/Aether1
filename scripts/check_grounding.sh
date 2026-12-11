@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# The operator's rule for every answer: "I never want an answer invented. It must always be
+# cited facts."
+#
+# A prompt that says so is the weak half, and this repository has the log to prove it: #236
+# was a model writing a web search's results without running one, with every rule in its
+# prompt already telling it not to. The strong half is src-tauri/src/tools/sources.rs, which
+# numbers every source a turn has and audits the answer against them. That only holds while
+# every piece of it is still wired in, and each piece can be dropped by an edit with a good
+# reason that never thought about the rule -- a new way out of the tool loop, a refactor of
+# how results are carried, a second copy of the prompt. This checks that each one still is.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ENGINE="src-tauri/src/llm/mod.rs"
+COMMANDS="src-tauri/src/commands.rs"
+TTS="src-tauri/src/llm/tts.rs"
+APP="frontend/js/app.js"
+status=0
+
+fail() {
+    echo "error: $1"
+    shift
+    for line in "$@"; do
+        echo "       $line"
+    done
+    status=1
+}
+
+# 1. The rule is in the prompt every model is sent.
+grep -q 'crate::tools::sources::CITATION_RULE' "$ENGINE" ||
+    fail "the system prompt no longer carries sources::CITATION_RULE." \
+        "Without it the model is never told to cite, and the audit removes what it never" \
+        "knew it had to write. Put it back in the numbered instructions in system_prompt."
+
+# 2. The turn is opened before anything can answer, and the sources are listed by number.
+grep -q 'crate::tools::sources::begin()' "$ENGINE" ||
+    fail "generate_response_streamed_with_media no longer opens a sources turn." \
+        "Nothing is numbered outside one, so every result passes through uncited and the" \
+        "audit has nothing to check against. Call sources::begin() at the top of it."
+grep -q 'crate::tools::sources::prompt_block()' "$ENGINE" ||
+    fail "the [SOURCES] list is no longer added to the per-turn half of the prompt." \
+        "The model is told to cite by number and handed no numbers. Push" \
+        "sources::prompt_block() onto per_turn after the readings and notes are added."
+
+# 3. Every tool result is numbered on its way back to the model.
+grep -q 'crate::tools::sources::tag_result' "$ENGINE" ||
+    fail "the tool loop no longer numbers tool results with sources::tag_result." \
+        "A result with no number cannot be cited, and the audit will remove every citation" \
+        "to it as invented. Wrap the crate::tools::run(...) call in tool_loop."
+
+# 4. Every way out of the tool loop is audited, and so is the answer without tools.
+grep -q 'text: crate::tools::sources::settled(&text, operator_text)' "$ENGINE" ||
+    fail "the tool loop's done() no longer settles the answer through sources::settled." \
+        "Every return from tool_loop goes through done(); it is the one place the audit" \
+        "covers all of them, the failures included."
+grep -q 'crate::tools::sources::settled(&format!("{vault_trace}{text}")' "$ENGINE" ||
+    fail "the answer from a turn without tools is no longer audited." \
+        "An invented link is invented whether or not a tool ran. Pass the no-tools" \
+        "branch's reply through sources::settled as the tool loop does."
+grep -q 'crate::tools::sources::uncited_notice()' "$ENGINE" ||
+    fail "an answer that cites none of what it looked up is no longer sent back." \
+        "That retry is what turns the rule from a request into a requirement."
+
+# 5. The cited sources reach the HUD and the transcript.
+grep -q '"sources": crate::tools::sources::to_json' "$COMMANDS" ||
+    fail "the chat command no longer returns the cited sources to the HUD." \
+        "Without them the [n] in the text link to nothing."
+grep -q 'crate::tools::sources::for_storage' "$COMMANDS" ||
+    fail "the stored reply no longer carries what its citations were." \
+        "The numbers are per turn, so a bare [2] in the transcript means nothing next turn."
+grep -q 'attachSources(replyDiv, data.sources)' "$APP" ||
+    fail "the HUD no longer draws the sources under a reply." \
+        "Call attachSources(replyDiv, data.sources) where the reply is settled."
+
+# 6. A citation is a link on screen and silence in the ear.
+grep -q 'CITATION_RE.replace_all' "$TTS" ||
+    fail "speech no longer drops citation markers, so every fact is read out with" \
+        "\"bracket two bracket\" after it. Restore CITATION_RE in sanitize_text."
+
+if [ "$status" -eq 0 ]; then
+    echo "Answers are numbered against their sources, audited on every way out, and shown with what they cite."
+fi
+exit "$status"

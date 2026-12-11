@@ -122,13 +122,23 @@ pub fn generate_response_streamed_with_media(
         &mut tapped,
     );
     let notes = crate::vault::consulted::taken();
+    /* What the answer cites, read from the answer as it was returned -- after the audit in
+    the engine took out anything that was not a source -- and then the turn's numbering is
+    closed, so nothing of it is reported under the next answer. */
+    let cited = crate::tools::sources::cited_in(&reply);
+    crate::tools::sources::taken();
     let agent_name = engine.agent_name();
     /* Stored without its trace lines, shown with them. The trace is the machine explaining
     itself beside an answer; it is not part of the answer, and a model handed its own
     previous turn with `⚙ vault notes loaded: ...` in it writes that line itself from then
     on -- which an operator reads as the same line twice. Same lesson as the forged
     [TOOL RESULTS] block: never feed the machine's own envelope back as the model's words. */
-    let stored_reply = crate::tools::protocol::without_trace_lines(&reply);
+    /* And stored with what each citation was. The numbers are this turn's alone, so a bare
+    `[2]` in the transcript would mean nothing next turn -- see `sources::for_storage`. */
+    let stored_reply = crate::tools::sources::for_storage(
+        &crate::tools::protocol::without_trace_lines(&reply),
+        &cited,
+    );
     engine.add_message(&session_id, &agent_name.to_lowercase(), &stored_reply);
 
     // The exchange goes into the vault as well as the database, because the two are for
@@ -149,6 +159,9 @@ pub fn generate_response_streamed_with_media(
         "reasoning": reasoning,
         "agent_name": agent_name,
         "notes": crate::vault::consulted::to_json(&notes),
+        /* The sources the answer cites, by number, so the HUD can link each `[n]` in the
+        text to what it names. Only what was cited: the rest was looked at and not used. */
+        "sources": crate::tools::sources::to_json(&cited),
         "handover": handover.as_ref().map(handover_json),
         /* What this one reply cost, beside the reply itself. The telemetry panel has
         always carried the session totals, and a session total cannot answer "why was
