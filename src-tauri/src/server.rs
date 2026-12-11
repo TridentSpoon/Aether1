@@ -1659,14 +1659,18 @@ struct GenesisRequest {
 /// non-Tauri branch expects audio_url straight back in the response -- so do that here too.
 async fn genesis(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<GenesisRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let mut result =
-        tokio::task::spawn_blocking(move || commands::agent_genesis(&engine, req.purpose))
-            .await
-            .map_err(internal_error)?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // The greeting is stored in the caller's own default conversation, not the owner's.
+    let mut result = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::agent_genesis(&engine, req.purpose)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let greeting = result
         .get("greeting")

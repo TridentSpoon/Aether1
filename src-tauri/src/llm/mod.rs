@@ -24,8 +24,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub use db::{
-    ActionRecord, ActionStatus, DayCount, HouseholdFlag, MemoryDb, Message, ModelBenchmark,
-    SessionSummary, UsageTotals,
+    ActionRecord, ActionStatus, DayCount, MemoryDb, Message, ModelBenchmark, SessionSummary,
+    UsageTotals,
 };
 pub use genesis::Identity;
 // The voices behind a persona, re-exported because speech resolves them per persona at the
