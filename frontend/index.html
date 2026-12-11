@@ -1613,6 +1613,39 @@
                     </p>
                 </div>
 
+                <!-- Children and teens. Trident's design: a child's conversations are
+                     moderated and the owner can read them; a teen's stay private, and a
+                     message that breaks a house rule sends the owner a flag (who, when,
+                     which rule, one line), never the chat. Every child's and teen's message
+                     is checked on a model on this machine, started if none is running, and
+                     held if none can be. See src-tauri/src/moderation.rs. -->
+                <div class="profile-card" id="household-young">
+                    <div class="profile-card-head">
+                        <h4 class="profile-card-title">Children and teens</h4>
+                        <p class="profile-card-hint">
+                            Set somebody above to <strong>child</strong> or <strong>teen</strong>.
+                            Every message they send is checked against the house rules on this
+                            computer before it is answered &mdash; never by a cloud model. A
+                            teen&rsquo;s conversations stay private: a message that breaks a rule
+                            sends you a flag with who, when, which rule and one line on what
+                            happened. A child gets child-safe answers, a message that breaks a
+                            rule is not answered on that subject, and you can read their
+                            conversations and notes. When no local model can check, their
+                            messages are held until one can.
+                        </p>
+                    </div>
+                    <p id="household-checking" class="household-whoami"></p>
+                    <div id="household-flags" class="household-members"></div>
+                    <label for="household-rules" class="profile-card-hint">House rules, one per line</label>
+                    <textarea id="household-rules" rows="6" class="w-full bg-slate-900 border border-cyan-500/40 rounded p-2 text-sm text-cyan-100 font-mono"></textarea>
+                    <div class="household-add">
+                        <button type="button" id="btn-household-rules-save" class="cyber-btn text-[10px] py-1 px-3">Save rules</button>
+                        <button type="button" id="btn-household-rules-default" class="cyber-btn text-[10px] py-1 px-3">Start from the defaults</button>
+                    </div>
+                    <p id="household-rules-error" class="household-error hidden"></p>
+                    <div id="household-child-view" class="household-child-view hidden"></div>
+                </div>
+
                 <div class="profile-card">
                     <div class="profile-card-head">
                         <h4 class="profile-card-title">Devices and who they belong to</h4>

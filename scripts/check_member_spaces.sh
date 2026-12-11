@@ -93,6 +93,23 @@ for handler in undo_action reject_action; do
   fi
 done
 
+# The one way into somebody else's space: the owner reading a child's. Each of those routes
+# is the owner's alone (check_member_authority holds them to the_owner_alone) and goes
+# through the commands that open the space with Speaking::for_child, which refuses a teen's
+# or an adult's. The child check lives in one place, so it is checked there.
+for fn in child_sessions child_messages child_notes child_note; do
+  body=$(awk -v fn="pub fn $fn(" 'index($0, fn){i=1} i{print} i&&/^}/{exit}' src-tauri/src/commands.rs)
+  if ! printf '%s' "$body" | grep -q "Speaking::for_child("; then
+    echo "check_member_spaces: commands::$fn does not open the child's space through Speaking::for_child."
+    fail=1
+  fi
+done
+if ! awk '/pub fn for_child\(/{i=1} i{print} i&&/^    }/{exit}' "$SPACES" | grep -q "AgeGroup::Child"; then
+  echo "check_member_spaces: Speaking::for_child no longer checks that the member is a child."
+  echo "    The owner may read a child's conversations and notes, and nobody else's."
+  fail=1
+fi
+
 # The owner's conversations keep the ids they always had, and nobody can type a member's.
 if ! grep -q "fn storage_key" "$SPACES" || ! grep -q "const SIGIL: char = '@';" "$SPACES"; then
   echo "check_member_spaces: spaces.rs no longer keys member conversations under a prefix no client can send."

@@ -192,6 +192,61 @@ impl Authority {
     }
 }
 
+/// How old somebody is, as far as the companion needs to know -- set by the owner in
+/// Household, and `Adult` for everybody until they do.
+///
+/// Trident's design, in his words: conversations are *"Private to each with moderation for
+/// child accounts and "breaches in rules" be flagged for teenager accounts"*, and checking
+/// *"should always be done for child and teen accounts even if a local model needs to be
+/// spun up"*. So:
+///
+/// - **Child.** The companion follows child-safe rules with them, every message is checked
+///   against the house rules before it is answered, and the owner can read their
+///   conversations and notes.
+/// - **Teen.** Private, like an adult's. Every message is checked against the house rules,
+///   and one that breaks a rule sends the owner a flag -- who, when, which rule and one
+///   line on what happened -- and never the conversation itself.
+/// - **Adult.** Private and unchecked.
+///
+/// Kept off `Member` on purpose: `Member` is built in many places that have no interest in
+/// age, and the one place that does (`moderation`) asks the database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgeGroup {
+    #[default]
+    Adult,
+    Teen,
+    Child,
+}
+
+impl AgeGroup {
+    pub fn key(self) -> &'static str {
+        match self {
+            AgeGroup::Adult => "adult",
+            AgeGroup::Teen => "teen",
+            AgeGroup::Child => "child",
+        }
+    }
+
+    /// Reads what the database holds. Unlike `Authority`, an unknown word does not fall to
+    /// the value that can do least, because here the safe direction is the other way: a
+    /// word a later build wrote that this one does not know is read as `Child`, the group
+    /// that is checked most. Reading it as an adult would switch checking off for somebody
+    /// the owner asked to have checked.
+    pub fn from_key(key: &str) -> AgeGroup {
+        match key {
+            "adult" => AgeGroup::Adult,
+            "teen" => AgeGroup::Teen,
+            _ => AgeGroup::Child,
+        }
+    }
+
+    /// Whether this person's messages are checked against the house rules.
+    pub fn is_checked(self) -> bool {
+        !matches!(self, AgeGroup::Adult)
+    }
+}
+
 /// One member of the household.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {

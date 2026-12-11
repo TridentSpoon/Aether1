@@ -55,6 +55,9 @@ ROUTES=(
   "/api/members/authority|set_member_authority"
   "/api/members/remove|remove_member"
   "/api/devices/owner|set_device_owner"
+  "/api/members/age|set_member_age"
+  "/api/household/rules|save_house_rules"
+  "/api/household/flags/dismiss|dismiss_household_flag"
 )
 
 fail=0
@@ -128,7 +131,9 @@ test -f "$MEMBERS" || { echo "check_member_authority: $MEMBERS is not there"; ex
 
 # `the_owner_alone` is the gate that reads `may_change_the_household`; `owner_only` reads
 # `may_write_settings`. The handlers below must call the first one.
-HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device"
+# Saying how old somebody is, the house rules and the flags are the owner's too: they decide
+# whose messages are checked and who hears about it.
+HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device set_member_age save_house_rules household_flags dismiss_household_flag child_sessions child_messages child_notes child_note"
 
 for handler in $HOUSEHOLD_HANDLERS; do
   body=$(awk -v fn="async fn $handler(" '

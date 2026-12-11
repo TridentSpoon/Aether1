@@ -229,6 +229,23 @@ impl Speaking {
     pub fn for_caller(caller: &Caller, db: &MemoryDb) -> Speaking {
         Speaking::begin(Space::of(caller), db)
     }
+
+    /// Opens a child's space for the owner to read, and refuses anybody who is not a child.
+    ///
+    /// The one way into somebody else's space. Trident's design gives the owner a child's
+    /// conversations and notes and nobody else's -- a teen's stay private, and an adult's
+    /// always were -- so the age group is checked here, at the door, rather than by each
+    /// route that reads. The routes that use this check that the caller is the owner.
+    pub fn for_child(db: &MemoryDb, member_id: &str) -> Result<Speaking, String> {
+        if db.age_group(member_id) != crate::members::AgeGroup::Child {
+            return Err(
+                "Only a child's conversations and notes can be read by the owner. A teen's \
+                 and an adult's are their own."
+                    .to_string(),
+            );
+        }
+        Ok(Speaking::begin(Space::Member(member_id.to_string()), db))
+    }
 }
 
 impl Drop for Speaking {
@@ -260,6 +277,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         MemoryDb::open(dir.join("aether1_memory.db")).unwrap()
+    }
+
+    #[test]
+    fn only_a_childs_space_can_be_opened_for_the_owner() {
+        let db = temp_db("for-child");
+        let child = db.add_member("Leo").unwrap();
+        let teen = db.add_member("Maya").unwrap();
+        let adult = db.add_member("Sam").unwrap();
+        db.set_age_group(&child.id, crate::members::AgeGroup::Child)
+            .unwrap();
+        db.set_age_group(&teen.id, crate::members::AgeGroup::Teen)
+            .unwrap();
+        assert!(Speaking::for_child(&db, &teen.id).is_err());
+        assert!(Speaking::for_child(&db, &adult.id).is_err());
+        assert!(Speaking::for_child(&db, OWNER_ID).is_err());
+        assert!(Speaking::for_child(&db, "m-nobody").is_err());
+        let _speaking = Speaking::for_child(&db, &child.id).expect("a child's space");
+        assert_eq!(current(), Space::Member(child.id.clone()));
     }
 
     #[test]

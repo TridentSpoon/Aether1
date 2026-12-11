@@ -24,8 +24,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub use db::{
-    ActionRecord, ActionStatus, DayCount, MemoryDb, Message, ModelBenchmark, SessionSummary,
-    UsageTotals,
+    ActionRecord, ActionStatus, DayCount, HouseholdFlag, MemoryDb, Message, ModelBenchmark,
+    SessionSummary, UsageTotals,
 };
 pub use genesis::Identity;
 // The voices behind a persona, re-exported because speech resolves them per persona at the
@@ -2482,6 +2482,10 @@ impl LlmEngine {
         );
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
+        /* A child's turn follows child-safe rules (`moderation`). The same text for every
+        turn of the same child, so it sits on the stable part of the prompt and costs the
+        server's attention cache nothing after the first turn. Empty for everybody else. */
+        system_prompt.push_str(crate::moderation::prompt_for_current(&self.db));
         /* Everything that differs from one turn to the next, held back and appended after
         the tool rules rather than pushed onto the prompt where it is worked out. See
         `system_prompt`: the server keeps its attention cache for the longest unchanged
@@ -3039,6 +3043,13 @@ impl LlmEngine {
 
     pub fn add_message(&self, session_id: &str, sender: &str, text: &str) {
         let _ = self.db.add_message(session_id, sender, text);
+    }
+
+    /// The companion's own model as a checker, when it is a local one -- for the checks
+    /// that may only ever ask a model on this machine (`tools::support`, `moderation`).
+    pub fn local_checker(&self) -> Option<crate::tools::support::Checker> {
+        let config = self.load_config();
+        crate::tools::support::checker_for(config.provider, &config.endpoint, &config.model_name)
     }
 
     pub fn agent_name(&self) -> String {

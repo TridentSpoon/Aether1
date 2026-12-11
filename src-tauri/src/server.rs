@@ -450,6 +450,17 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/members/rename", post(rename_member))
         .route("/api/members/authority", post(set_member_authority))
         .route("/api/members/remove", post(remove_member))
+        .route("/api/members/age", post(set_member_age))
+        .route(
+            "/api/household/rules",
+            get(house_rules).post(save_house_rules),
+        )
+        .route("/api/household/flags", get(household_flags))
+        .route("/api/household/flags/dismiss", post(dismiss_household_flag))
+        .route("/api/household/child/sessions", get(child_sessions))
+        .route("/api/household/child/messages", get(child_messages))
+        .route("/api/household/child/notes", get(child_notes))
+        .route("/api/household/child/note", get(child_note))
         .route("/api/devices/owner", post(set_device_owner))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/new", post(new_session))
@@ -2575,8 +2586,20 @@ struct SessionBody {
 ///
 /// Readable by anybody, because the answer is about the caller and tells them nothing they
 /// could not find out by trying.
-async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
-    Json(members::whoami(&caller))
+async fn whoami(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<serde_json::Value> {
+    let mut who = members::whoami(&caller);
+    // A child's or teen's own screen says their messages are checked, so it says so before
+    // they find out from a held message. The age group comes from the database, which
+    // `members::whoami` does not read.
+    let group = match &caller {
+        members::Caller::Member(member) => state.engine.db().age_group(&member.id),
+        members::Caller::Shared { .. } => members::AgeGroup::Adult,
+    };
+    who["age_group"] = serde_json::json!(group);
+    Json(who)
 }
 
 /// Who lives here.
@@ -2584,15 +2607,15 @@ async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
 /// Readable by anybody who got through the door, including a shared screen: a household
 /// list is not a secret from the household, and the kitchen screen has to be able to show
 /// whose turn it is to do something. Nothing here is a credential -- see `members::new_id`.
-async fn list_members(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<members::Member>>, (StatusCode, String)> {
+async fn list_members(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || engine.db().members())
+    // With each member's age group, so Household can draw it. An age group is not a
+    // secret from the household any more than a name is.
+    tokio::task::spawn_blocking(move || commands::household(&engine))
         .await
         .map_err(internal_error)?
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]
@@ -2666,6 +2689,9 @@ async fn set_member_authority(
     Json(req): Json<MemberAuthority>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     the_owner_alone(&caller, "Changing what somebody may do")?;
+    // A child or a teen is never raised to admin; the window refuses the same way.
+    commands::may_take_authority(&state.engine, &req.id, req.authority)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let engine = state.engine.clone();
     let changed = tokio::task::spawn_blocking(move || {
         engine.db().set_member_authority(&req.id, req.authority)
@@ -2778,6 +2804,149 @@ fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, S
 /// An admin runs the machine; the owner decides who may run it. The two directions an admin
 /// could otherwise take the house away from the person whose house it is are making more
 /// admins, and `revoke` with `id: "all"`, which cuts off every paired device at once.
+#[derive(Deserialize)]
+struct MemberAge {
+    id: String,
+    group: members::AgeGroup,
+}
+
+/// Marks a member as an adult, a teen or a child. The owner's call: it decides whose
+/// messages are checked and whose conversations the owner can read.
+async fn set_member_age(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberAge>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying how old somebody is")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_age_group(&engine, &req.id, req.group))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The house rules, and which local model would check against them now. Readable by the
+/// whole household: a teen whose messages are checked can see what they are checked for.
+async fn house_rules(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    // Blocking: looking for a running model probes the machine's ports.
+    tokio::task::spawn_blocking(move || commands::house_rules(&engine))
+        .await
+        .map_err(internal_error)
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct HouseRules {
+    rules: Vec<String>,
+}
+
+async fn save_house_rules(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<HouseRules>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Changing the house rules")?;
+    commands::save_house_rules(&state.engine, req.rules)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// What the house-rule check found. The owner's alone: a teen's flag goes to the owner and
+/// to nobody else in the house.
+async fn household_flags(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading the house-rule flags")?;
+    commands::household_flags(&state.engine)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(Deserialize)]
+struct FlagId {
+    id: i64,
+}
+
+async fn dismiss_household_flag(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<FlagId>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Dismissing a house-rule flag")?;
+    commands::dismiss_flag(&state.engine, req.id)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct ChildQuery {
+    id: String,
+    session: Option<String>,
+    name: Option<String>,
+}
+
+/// A child's conversations and notes, for the owner. The owner check is here, on the door;
+/// the child check is `spaces::Speaking::for_child`, which refuses a teen's or an adult's.
+async fn child_sessions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_sessions(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_messages(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::Message>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_messages(&engine, &q.id, q.session))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_notes(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_notes(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(|notes| Json(serde_json::json!(notes)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_note(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let name = q.name.unwrap_or_default();
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_note(&engine, &q.id, &name))
+        .await
+        .map_err(internal_error)?
+        .map(|note| Json(serde_json::json!(note)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
 fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
     if caller.may_change_the_household() {
         return Ok(());

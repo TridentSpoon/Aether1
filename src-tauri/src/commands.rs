@@ -86,6 +86,25 @@ pub fn generate_response_streamed_with_media(
     };
     engine.add_message(&session_id, "user", &stored_prompt);
 
+    /* A child's or teen's message is read against the house rules before anything answers
+    it, flow mode and instant commands included (`moderation`). Stored above either way, so
+    a held message is still in their conversation and the owner's flag points at something
+    real. When the check says not to answer, the companion says why, and that is the turn. */
+    if let crate::moderation::Screen::Answer(text) = crate::moderation::screen(engine, &prompt) {
+        sink(&text);
+        let agent_name = engine.agent_name();
+        engine.add_message(&session_id, &agent_name.to_lowercase(), &text);
+        return Ok(serde_json::json!({
+            "reply": text,
+            "reasoning": "",
+            "agent_name": agent_name,
+            "notes": crate::vault::consulted::to_json(&[]),
+            "sources": crate::tools::sources::to_json(&[]),
+            "handover": Value::Null,
+            "stats": Value::Null,
+        }));
+    }
+
     // Flow mode, before a word is generated: the question has to reach whoever it belongs
     // to, and the hand-off line belongs to the node on its way out, so it is said first and
     // recorded first. A failure to persist the switch is not a reason to refuse the answer
@@ -565,7 +584,18 @@ pub fn start_local_server_tracked(engine: &LlmEngine) -> (Value, Option<std::pro
             None,
         );
     }
+    spawn_local_server()
+}
 
+/// The start itself, without the local-only question.
+///
+/// Split out for the house-rule check (`moderation`), which starts a local model server
+/// when a child's or teen's message needs checking and nothing is running. Trident asked
+/// for exactly that -- checking *"should always be done for child and teen accounts even if
+/// a local model needs to be spun up"* -- and starting a server on this machine sends
+/// nothing anywhere, so local-only mode, which is about what leaves the machine, has no
+/// reason to stop it there. The manual Start button still asks local-only mode first.
+pub fn spawn_local_server() -> (Value, Option<std::process::Child>) {
     // Ollama if it is installed, LM Studio's `lms` otherwise. Which one is not a
     // preference the operator should have to express: whichever is on the machine is the
     // one to start. See `local_server::startable`.
@@ -4419,4 +4449,140 @@ mod provider_account_tests {
         // `handoff` carries its own blank line, so the heading must not add a second.
         assert!(!prompt.contains("repository):\n\n\n"), "{prompt}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Child and teen accounts (`members::AgeGroup`, `moderation`). Shared by the window's
+// commands and the HTTP routes, so the two cannot drift. Every caller of these checks that
+// the person asking is the owner first; none of them asks that itself, because the window
+// has no caller to ask about.
+// ---------------------------------------------------------------------------------------
+
+/// The household, each member with their age group.
+pub fn household(engine: &LlmEngine) -> Result<Value, String> {
+    let db = engine.db();
+    let members = db.members().map_err(|e| e.to_string())?;
+    let groups = db.age_groups().map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        members
+            .into_iter()
+            .map(|member| {
+                let group = groups.get(&member.id).copied().unwrap_or_default();
+                let mut row = serde_json::json!(member);
+                row["age_group"] = serde_json::json!(group);
+                row
+            })
+            .collect(),
+    ))
+}
+
+/// Sets how old a member is.
+///
+/// A child or a teen cannot also be an admin -- an admin approves what the companion asks
+/// and can turn the sandbox off -- so marking an admin as one is refused with the step that
+/// comes first, rather than quietly taking their rung away.
+pub fn set_age_group(
+    engine: &LlmEngine,
+    id: &str,
+    group: crate::members::AgeGroup,
+) -> Result<(), String> {
+    let db = engine.db();
+    let member = db
+        .member(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is nobody in the household with that id.".to_string())?;
+    if id == crate::members::OWNER_ID {
+        return Err("The owner is the adult in charge here, so their age can't be set.".into());
+    }
+    if group.is_checked() && member.authority != crate::members::Authority::Member {
+        return Err(format!(
+            "{} is an admin. Make them a member first, then mark them as a child or a teen.",
+            member.name
+        ));
+    }
+    db.set_age_group(id, group).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Refuses raising a child or a teen above a member. Called by both doors that change a
+/// member's authority, before they change it.
+pub fn may_take_authority(
+    engine: &LlmEngine,
+    id: &str,
+    authority: crate::members::Authority,
+) -> Result<(), String> {
+    if authority != crate::members::Authority::Member && engine.db().age_group(id).is_checked() {
+        return Err("A child or a teen can't be an admin. Set them to adult first.".to_string());
+    }
+    Ok(())
+}
+
+/// The house rules and whether anything can check against them right now.
+pub fn house_rules(engine: &LlmEngine) -> Value {
+    crate::moderation::status(engine)
+}
+
+/// Saves the house rules and answers with the list as saved.
+pub fn save_house_rules(engine: &LlmEngine, rules: Vec<String>) -> Result<Value, String> {
+    crate::moderation::set_house_rules(engine.db(), &rules).map(|rules| serde_json::json!(rules))
+}
+
+/// The flags the owner has not dismissed, each with the member's name.
+pub fn household_flags(engine: &LlmEngine) -> Result<Value, String> {
+    let db = engine.db();
+    let flags = db.open_flags(200).map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        flags
+            .into_iter()
+            .map(|flag| {
+                let name = crate::spaces::Space::Member(flag.member_id.clone()).describe(db);
+                let mut row = serde_json::json!(flag);
+                row["name"] = serde_json::json!(name);
+                row
+            })
+            .collect(),
+    ))
+}
+
+/// Dismisses one flag.
+pub fn dismiss_flag(engine: &LlmEngine, id: i64) -> Result<(), String> {
+    match engine.db().dismiss_flag(id).map_err(|e| e.to_string())? {
+        true => Ok(()),
+        false => Err("There is no flag with that id.".to_string()),
+    }
+}
+
+/// A child's conversations, for the owner.
+pub fn child_sessions(engine: &LlmEngine, id: &str) -> Result<Vec<llm::SessionSummary>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    list_sessions(engine)
+}
+
+/// One of a child's conversations, for the owner.
+pub fn child_messages(
+    engine: &LlmEngine,
+    id: &str,
+    session_id: Option<String>,
+) -> Result<Vec<llm::Message>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    get_messages(engine, None, session_id)
+}
+
+/// A child's notes, for the owner.
+pub fn child_notes(
+    engine: &LlmEngine,
+    id: &str,
+) -> Result<Vec<crate::vault::reader::NoteSummary>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    Ok(vault_notes(engine))
+}
+
+/// One of a child's notes, for the owner.
+pub fn child_note(
+    engine: &LlmEngine,
+    id: &str,
+    name: &str,
+) -> Result<crate::vault::reader::NoteView, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    vault_note(engine, name)
 }
