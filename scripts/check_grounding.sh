@@ -75,9 +75,22 @@ grep -q 'attachSources(replyDiv, data.sources)' "$APP" ||
         "Call attachSources(replyDiv, data.sources) where the reply is settled."
 
 # 6. A citation is a link on screen and silence in the ear.
-grep -q 'CITATION_RE.replace_all' "$TTS" ||
+grep -q 'let text = without_citations(&text);' "$TTS" ||
     fail "speech no longer drops citation markers, so every fact is read out with" \
-        "\"bracket two bracket\" after it. Restore CITATION_RE in sanitize_text."
+        "\"bracket two bracket\" after it. Restore without_citations in sanitize_text."
+
+# 7. What streams is held to the audit too: the screen and the voice get the answer long
+#    before it is whole, so an invented link or an answer about to be sent back for citing
+#    nothing must not reach them first.
+grep -q 'crate::tools::sources::LinkGate::new(operator_text)' "$ENGINE" ||
+    fail "the tool loop no longer holds unsourced links off the screen while it streams." \
+        "See LinkGate in tools/sources.rs."
+grep -q 'crate::tools::sources::LinkGate::new(&operator_text)' "$ENGINE" ||
+    fail "the answer without tools no longer holds unsourced links off the screen." \
+        "See LinkGate in tools/sources.rs."
+grep -q 'crate::tools::sources::cites_a_source(&held)' "$ENGINE" ||
+    fail "an answer that may be sent back for citing nothing is shown before it is judged." \
+        "Hold the round until it cites a source -- see 'held' in tool_loop."
 
 if [ "$status" -eq 0 ]; then
     echo "Answers are numbered against their sources, audited on every way out, and shown with what they cite."

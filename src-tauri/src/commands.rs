@@ -2059,6 +2059,9 @@ pub fn resume_after_action(
     };
     let session_id = valid_session_id(Some(session_id))?;
 
+    // The answer that follows is grounded in this output, so it is numbered as a source of
+    // that turn like any result the tool loop runs itself -- see `sources::carry`.
+    tools::sources::carry(&record.tool, &record.args, &result);
     let envelope = tools::protocol::format_results(&[(record.tool, Ok(result))]);
     let mut reasoning = String::new();
     let mut tapped = |delta: &str| {
@@ -2072,13 +2075,21 @@ pub fn resume_after_action(
         sink,
         &mut tapped,
     );
+    tools::sources::drop_carried();
+    let cited = tools::sources::cited_in(&reply);
+    tools::sources::taken();
     let agent_name = engine.agent_name();
-    engine.add_message(&session_id, &agent_name.to_lowercase(), &reply);
+    engine.add_message(
+        &session_id,
+        &agent_name.to_lowercase(),
+        &tools::sources::for_storage(&reply, &cited),
+    );
 
     Ok(serde_json::json!({
         "reply": reply,
         "reasoning": reasoning,
         "agent_name": agent_name,
+        "sources": tools::sources::to_json(&cited),
     }))
 }
 

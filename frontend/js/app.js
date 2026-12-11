@@ -2964,8 +2964,17 @@ document.addEventListener('DOMContentLoaded', () => {
             marker.lastIndex = 0;
             const frag = document.createDocumentFragment();
             let last = 0;
+            let lastCitationEnd = -1;
             let m;
             while ((m = marker.exec(text)) !== null) {
+                // The engine's rule (tools/sources.rs, citation_spans): a bracket straight
+                // after a word is an index, "items[1]", and one followed by "(" is a link.
+                const before = text.charAt(m.index - 1);
+                const afterWord = before === ']'
+                    ? lastCitationEnd !== m.index
+                    : /[\p{L}\p{N}_]/u.test(before);
+                if (afterWord || text.charAt(m.index + m[0].length) === '(') continue;
+                lastCitationEnd = m.index + m[0].length;
                 const source = byNumber.get(Number(m[1]));
                 if (!source) continue;
                 frag.appendChild(document.createTextNode(text.slice(last, m.index)));
@@ -3807,6 +3816,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const reply = (data && data.reply) || rendered;
         paintReply(replyDiv, reply);
+        attachSources(replyDiv, data && data.sources);
         answerSettled(reply);
         if (data && data.reasoning) {
             appendReasoning(replyDiv, data.reasoning);

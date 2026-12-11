@@ -201,6 +201,15 @@ pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
     if output.starts_with("PROPOSED (id ") {
         return output.to_string();
     }
+    match register(tool, arguments, output) {
+        Some((n, body)) => format!("Source [{n}] -- cite it as [{n}].\n{body}"),
+        None => output.to_string(),
+    }
+}
+
+/// Numbers a result and the links in it, and returns its number with the output as the model
+/// should see it: each numbered link carrying its own number in front.
+fn register(tool: &str, arguments: &Value, output: &str) -> Option<(usize, String)> {
     let (kind, label, url) = match tool {
         "fetch_url" => {
             let url = string_arg(arguments, "url");
@@ -221,9 +230,7 @@ pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
     } else {
         label
     };
-    let Some(n) = add(kind, &label, url.as_deref()) else {
-        return output.to_string();
-    };
+    let n = add(kind, &label, url.as_deref())?;
 
     let mut body = String::with_capacity(output.len() + 64);
     let mut numbered = 0usize;
@@ -254,7 +261,50 @@ pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
                 .insert(normalize_url(trim_url(found.as_str())));
         }
     });
-    format!("Source [{n}] -- cite it as [{n}].\n{}", body.trim_end())
+    Some((n, body.trim_end().to_string()))
+}
+
+thread_local! {
+    static CARRIED: RefCell<Option<(String, Value, String)>> = const { RefCell::new(None) };
+}
+
+/// Hands the next turn a result it did not run itself: an action the operator approved,
+/// whose output comes back in the operator's message rather than through the tool loop.
+/// The turn opens its own record, so the result waits here until `admit_carried` numbers it.
+pub fn carry(tool: &str, arguments: &Value, output: &str) {
+    CARRIED.with(|carried| {
+        *carried.borrow_mut() = Some((tool.to_string(), arguments.clone(), output.to_string()))
+    });
+}
+
+/// Numbers the carried result, if there is one, as something looked up this turn -- which is
+/// what it is: it was run for this question, only with the operator's approval in between.
+pub fn admit_carried() {
+    if let Some((tool, arguments, output)) = CARRIED.with(|carried| carried.borrow_mut().take()) {
+        register(&tool, &arguments, &output);
+    }
+}
+
+/// Drops a carried result that no turn took, so it cannot turn up in an unrelated one.
+pub fn drop_carried() {
+    CARRIED.with(|carried| carried.borrow_mut().take());
+}
+
+/// What an earlier message in the conversation vouches for, for the link audit.
+///
+/// The operator's own words are theirs to have handed back. An answer vouches only for what
+/// it cited -- the "Sources:" line `for_storage` wrote under it -- because an answer from
+/// before the audit existed may hold a link nobody checked, and passing it as known would
+/// let the same invention through a second time.
+pub fn vouched(sender: &str, text: &str) -> String {
+    if sender == "user" {
+        return text.to_string();
+    }
+    text.lines()
+        .rev()
+        .find(|line| line.starts_with("Sources: "))
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn string_arg(arguments: &Value, key: &str) -> String {
@@ -483,18 +533,24 @@ fn audit_links(text: &str, known: &BTreeSet<String>, invented: &mut Vec<String>)
 /// before the bracket makes it an index, as in "item[2]". Both are left alone here and by
 /// everything that reads citations, so the audit and the HUD agree on what was cited.
 fn citation_spans(text: &str) -> Vec<(std::ops::Range<usize>, Vec<usize>)> {
+    // "[1][2]" is two citations side by side -- the audit writes grouped ones that way -- but
+    // "grid[1][2]" is two indexes. A bracket straight after another counts as whatever the
+    // one before it was.
+    let mut last_citation_end: Option<usize> = None;
     CITE_RE
         .captures_iter(text)
         .filter_map(|caps| {
             let whole = caps.get(0)?;
             let followed_by_paren = text[whole.end()..].starts_with('(');
-            let after_word = text[..whole.start()]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ']');
+            let after_word = match text[..whole.start()].chars().next_back() {
+                Some(']') => last_citation_end != Some(whole.start()),
+                Some(c) => c.is_alphanumeric() || c == '_',
+                None => false,
+            };
             if followed_by_paren || after_word {
                 return None;
             }
+            last_citation_end = Some(whole.end());
             let numbers = caps[1]
                 .split(',')
                 .filter_map(|n| n.trim().parse().ok())
@@ -602,6 +658,112 @@ fn pieces(text: &str) -> Vec<(bool, &str)> {
         out.push((false, &text[prose_start..]));
     }
     out
+}
+
+/// Whether a stretch of an answer cites anything that is numbered this turn.
+///
+/// What decides when an answer held back on its way to the screen can start to show: the
+/// first real citation means it is the kind of answer the audit lets through.
+pub fn cites_a_source(text: &str) -> bool {
+    let numbers = with_ledger(|ledger| ledger.sources.iter().map(|s| s.n).collect::<Vec<_>>())
+        .unwrap_or_default();
+    citations_in(text).iter().any(|n| numbers.contains(n))
+}
+
+/// The link audit, applied as an answer streams.
+///
+/// `settled` takes an invented link out of the answer that is returned, but the answer is
+/// on screen and in the voice long before that: every word is shown and spoken as it comes.
+/// This sits in front of the screen and holds back anything that might be the start of an
+/// address until the address is whole, then lets it through only if a source gave it.
+/// Everything else passes straight on, so the answer still streams.
+///
+/// It is stricter than the audit in one way: it cannot tell a code span from prose while
+/// the answer is still arriving, so an unsourced address inside code is held off the screen
+/// too. The returned text puts that one back, because the audit leaves code as written.
+pub struct LinkGate {
+    pending: String,
+    operator_urls: BTreeSet<String>,
+}
+
+impl LinkGate {
+    /// `operator_text` as `audit` takes it: what the operator wrote, whose links are theirs.
+    pub fn new(operator_text: &str) -> Self {
+        LinkGate {
+            pending: String::new(),
+            operator_urls: URL_RE
+                .find_iter(operator_text)
+                .map(|found| normalize_url(trim_url(found.as_str())))
+                .collect(),
+        }
+    }
+
+    /// What can be shown of the answer so far, given the next piece of it.
+    pub fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        self.release(false)
+    }
+
+    /// Whatever is still held once the answer has ended.
+    pub fn finish(&mut self) -> String {
+        self.release(true)
+    }
+
+    fn release(&mut self, ended: bool) -> String {
+        let mut out = String::new();
+        loop {
+            let Some(found) = URL_RE.find(&self.pending) else {
+                // Hold back a tail that could still grow into an address: "ht", "https:/".
+                let keep = if ended {
+                    0
+                } else {
+                    possible_url_start(&self.pending)
+                };
+                let cut = self.pending.len() - keep;
+                out.push_str(&self.pending[..cut]);
+                self.pending.drain(..cut);
+                return out;
+            };
+            // Not whole until something that cannot be part of it follows.
+            if found.end() == self.pending.len() && !ended {
+                out.push_str(&self.pending[..found.start()]);
+                self.pending.drain(..found.start());
+                return out;
+            }
+            let whole = found.as_str();
+            let url = trim_url(whole);
+            out.push_str(&self.pending[..found.start()]);
+            if self.is_known(url) {
+                out.push_str(whole);
+            } else {
+                out.push_str(removed_link_note());
+                out.push_str(&whole[url.len()..]);
+            }
+            let end = found.end();
+            self.pending.drain(..end);
+        }
+    }
+
+    fn is_known(&self, url: &str) -> bool {
+        let mut known = with_ledger(|ledger| ledger.known_urls.clone()).unwrap_or_default();
+        known.extend(self.operator_urls.iter().cloned());
+        url_is_known(url, &known)
+    }
+}
+
+/// How many bytes at the end of `text` could be the start of "http://" or "https://".
+fn possible_url_start(text: &str) -> usize {
+    const SCHEMES: [&str; 2] = ["https://", "http://"];
+    (1..=8)
+        .rev()
+        .filter(|len| *len <= text.len() && text.is_char_boundary(text.len() - len))
+        .find(|len| {
+            let tail = &text[text.len() - len..];
+            SCHEMES
+                .iter()
+                .any(|scheme| scheme.len() >= *len && scheme.starts_with(tail))
+        })
+        .unwrap_or(0)
 }
 
 /// The answer as it is returned: audited, with what the audit found written under it.
@@ -1038,5 +1200,99 @@ mod tests {
         ] {
             assert!(CITATION_RULE.contains(needed), "{needed}");
         }
+    }
+
+    #[test]
+    fn citations_side_by_side_are_both_read_but_indexes_are_not() {
+        assert_eq!(citations_in("low [1][2] and grid[3][4]"), vec![1, 2]);
+        let audit = on_a_turn(|| {
+            add(Kind::Live, "readings", None);
+            audit("The load is low [1][9].", "")
+        });
+        assert_eq!(audit.text, "The load is low [1].");
+        assert_eq!(audit.unknown, vec![9]);
+    }
+
+    fn gated(pieces: &[&str], known: Option<&'static str>, operator: &str) -> String {
+        let pieces: Vec<String> = pieces.iter().map(|p| p.to_string()).collect();
+        let operator = operator.to_string();
+        on_a_turn(move || {
+            if let Some(url) = known {
+                add(Kind::Page, url, Some(url));
+            }
+            let mut gate = LinkGate::new(&operator);
+            let mut out = String::new();
+            for piece in &pieces {
+                out.push_str(&gate.push(piece));
+            }
+            out.push_str(&gate.finish());
+            out
+        })
+    }
+
+    #[test]
+    fn an_invented_link_never_reaches_the_screen_while_streaming() {
+        let out = gated(&["See htt", "ps://made.up/pa", "ge for more."], None, "");
+        assert_eq!(out, "See (link removed: no source gave it) for more.");
+        assert!(!out.contains("made.up"));
+    }
+
+    #[test]
+    fn a_sourced_or_typed_link_streams_through_whole() {
+        assert_eq!(
+            gated(
+                &["Read https://a.org/x", ". Then"],
+                Some("https://a.org/x"),
+                ""
+            ),
+            "Read https://a.org/x. Then"
+        );
+        assert_eq!(
+            gated(
+                &["As you said, https://you.typed/it"],
+                None,
+                "look at https://you.typed/it"
+            ),
+            "As you said, https://you.typed/it"
+        );
+    }
+
+    #[test]
+    fn the_gate_holds_only_what_could_be_an_address() {
+        let mut gate = on_a_turn(|| LinkGate::new(""));
+        assert_eq!(gate.push("The load is low, h"), "The load is low, ");
+        assert_eq!(gate.push("ere it is."), "here it is.");
+        assert_eq!(gate.push(" https:/"), " ");
+        assert_eq!(gate.finish(), "https:/");
+    }
+
+    #[test]
+    fn a_carried_result_is_numbered_as_looked_up() {
+        let (looked, block) = on_a_turn(|| {
+            carry(
+                "web_search",
+                &json!({"query": "rust"}),
+                "1. Rust\nhttps://www.rust-lang.org/",
+            );
+            add(Kind::Live, "readings", None);
+            mark_baseline();
+            admit_carried();
+            (looked_anything_up(), prompt_block())
+        });
+        assert!(looked);
+        assert!(block.contains("[2] web_search: rust"), "{block}");
+        assert!(block.contains("https://www.rust-lang.org"), "{block}");
+    }
+
+    #[test]
+    fn earlier_answers_vouch_only_for_what_they_cited() {
+        let old = "Try https://invented.example.net/x and more.";
+        assert_eq!(vouched("aurora1", old), "");
+        assert_eq!(vouched("user", old), old);
+        let cited = "It is [1].\n\nSources: [1] Rust <https://www.rust-lang.org>";
+        assert_eq!(
+            vouched("aurora1", cited),
+            "Sources: [1] Rust <https://www.rust-lang.org>"
+        );
     }
 }

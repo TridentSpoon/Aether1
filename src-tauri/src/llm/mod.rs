@@ -1861,6 +1861,9 @@ impl LlmEngine {
         let mut last_asked: Option<String> = None;
         let mut repeats = 0usize;
         let mut uncited_retries = 0usize;
+        // A round's answer held off the screen until it shows it cites something -- see
+        // where the round streams, below.
+        let mut held = String::new();
 
         for round_index in 0..MAX_TOOL_ROUNDS {
             /* Asked again every round, not once a turn. `probe_tool_field` settles this
@@ -1879,6 +1882,17 @@ impl LlmEngine {
             // frontend re-renders from the returned text, so dropping it here drops it
             // there -- see the authoritative-reply note in the send path.
             let visible_before = visible.len();
+            /* The screen and the voice get the answer as it is written, long before the audit
+            sees it whole -- so the audit's two verdicts are applied on the way out as well.
+            An address no source gave is held off until it is whole and then replaced. And a
+            round that could still be sent back for citing nothing is held entirely until it
+            cites a source: an answer that cites from its first sentence streams almost at
+            once, and one that never cites is never shown or spoken before it is judged. */
+            held.clear();
+            let mut holding = crate::tools::sources::looked_anything_up()
+                && uncited_retries < MAX_UNCITED_RETRIES
+                && round_index + 1 < MAX_TOOL_ROUNDS;
+            let mut links = crate::tools::sources::LinkGate::new(operator_text);
             let ctx = ChatContext {
                 system_prompt,
                 history: &history,
@@ -1900,9 +1914,23 @@ impl LlmEngine {
                     } else {
                         filter.push(delta)
                     };
-                    if !shown.is_empty() {
-                        visible.push_str(&shown);
-                        sink(&shown);
+                    if shown.is_empty() {
+                        return;
+                    }
+                    visible.push_str(&shown);
+                    let out = links.push(&shown);
+                    if out.is_empty() {
+                        return;
+                    }
+                    if holding {
+                        held.push_str(&out);
+                        if crate::tools::sources::cites_a_source(&held) {
+                            sink(&held);
+                            held.clear();
+                            holding = false;
+                        }
+                    } else {
+                        sink(&out);
                     }
                 };
                 /* The order of these two is the whole reason reasoning cannot break the
@@ -1917,9 +1945,43 @@ impl LlmEngine {
                 self.call_provider(config, &ctx, &mut relay)
             };
             let tail = filter.finish();
+            let mut released = String::new();
             if !native && !tail.is_empty() {
                 visible.push_str(&tail);
-                sink(&tail);
+                released.push_str(&links.push(&tail));
+            }
+            released.push_str(&links.finish());
+            if holding {
+                held.push_str(&released);
+            } else if !released.is_empty() {
+                sink(&released);
+            }
+            /* What was held is let go now unless this round is an answer that is about to be
+            sent back -- anything else (a round that called a tool, a failure) shows as it
+            always did. */
+            if !held.is_empty() {
+                let may_be_sent_back = match &outcome {
+                    Ok(completion) => {
+                        let no_calls = if native {
+                            completion.calls.is_empty()
+                        } else {
+                            crate::tools::protocol::parse_round(&completion.text)
+                                .calls
+                                .is_empty()
+                        };
+                        no_calls
+                            && crate::tools::sources::audit(
+                                &visible[visible_before..],
+                                operator_text,
+                            )
+                            .worth_retrying()
+                    }
+                    Err(_) => false,
+                };
+                if !may_be_sent_back {
+                    sink(&held);
+                    held.clear();
+                }
             }
 
             let (mut raw, native_calls) = match outcome {
@@ -2151,6 +2213,8 @@ impl LlmEngine {
                     && round_index + 1 < MAX_TOOL_ROUNDS
                 {
                     uncited_retries += 1;
+                    // Never shown or spoken: it was held for exactly this.
+                    held.clear();
                     visible.truncate(visible_before);
                     let trace = crate::tools::sources::uncited_retry_trace();
                     visible.push_str(&trace);
@@ -2175,6 +2239,10 @@ impl LlmEngine {
                         current_prompt = notice;
                     }
                     continue;
+                }
+                if !held.is_empty() {
+                    sink(&held);
+                    held.clear();
                 }
                 return done(visible.trim().to_string(), any_reported, total);
             }
@@ -2603,6 +2671,9 @@ impl LlmEngine {
             );
         }
         crate::tools::sources::mark_baseline();
+        // An approved action's output, handed back for this answer: after the baseline,
+        // because it was looked up for this question.
+        crate::tools::sources::admit_carried();
         per_turn.push_str(&crate::tools::sources::prompt_block());
 
         /* The end of the stable half. Everything from here down differs between turns, so
@@ -2649,13 +2720,13 @@ impl LlmEngine {
             String::new()
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
-        /* Everything the operator has written or been shown in this conversation, for the
-        audit: a link they typed is theirs to be handed back, and a link in an earlier answer
-        passed the same audit on its own turn. */
+        /* What the conversation already vouches for, for the link audit: every link the
+        operator typed, and from each earlier answer only the sources it cited -- see
+        `sources::vouched` for why an answer's other links are not taken on trust. */
         let operator_text = history
             .iter()
-            .map(|m| m.text.as_str())
-            .chain(std::iter::once(prompt))
+            .map(|m| crate::tools::sources::vouched(&m.sender, &m.text))
+            .chain(std::iter::once(prompt.to_string()))
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -2770,8 +2841,25 @@ impl LlmEngine {
                 exchanges: &[],
                 reasoning: config.reasoning,
             };
-            let mut relay = providers::Relay::new(sink, thought, config.reasoning.shown());
-            let text = match self.call_provider(&config, &ctx, &mut relay) {
+            // The answer reaches the screen and the voice as it streams, so an invented
+            // link is held off it here rather than only taken out of the returned text.
+            let mut links = crate::tools::sources::LinkGate::new(&operator_text);
+            let outcome = {
+                let mut gated = |delta: &str| {
+                    let shown = links.push(delta);
+                    if !shown.is_empty() {
+                        sink(&shown);
+                    }
+                };
+                let mut relay =
+                    providers::Relay::new(&mut gated, &mut *thought, config.reasoning.shown());
+                self.call_provider(&config, &ctx, &mut relay)
+            };
+            let held = links.finish();
+            if !held.is_empty() {
+                sink(&held);
+            }
+            let text = match outcome {
                 Ok(completion) => {
                     reported = completion.usage;
                     completion.text
@@ -3342,6 +3430,15 @@ mod tests {
     /// One companion turn put to a scripted model on Ollama's native tool path: what the
     /// operator is left with, and how many times the model was asked.
     fn companion_turn(name: &str, messages: Vec<serde_json::Value>) -> (String, usize) {
+        let (text, asked, _) = companion_turn_streamed(name, messages);
+        (text, asked)
+    }
+
+    /// As `companion_turn`, with what reached the screen and the voice on the way.
+    fn companion_turn_streamed(
+        name: &str,
+        messages: Vec<serde_json::Value>,
+    ) -> (String, usize, String) {
         let engine = temp_engine(name);
         let (endpoint, asked) = crate::scripted_model::serving(messages);
         let config = config_for(Provider::Ollama, &endpoint, "scripted");
@@ -3349,6 +3446,7 @@ mod tests {
         // A turn is open, as it is when the engine runs one, so results are numbered and
         // the answer is audited against them.
         crate::tools::sources::begin();
+        let mut streamed = String::new();
         let completion = engine.tool_loop(
             &config,
             "You are a test.",
@@ -3358,12 +3456,13 @@ mod tests {
             "",
             "loop-test",
             "what does main.py do",
-            &mut |_: &str| {},
+            &mut |delta: &str| streamed.push_str(delta),
             &mut |_: &str| {},
         );
         (
             completion.text,
             asked.load(std::sync::atomic::Ordering::SeqCst),
+            streamed,
         )
     }
 
@@ -3428,7 +3527,7 @@ mod tests {
     #[test]
     fn an_answer_that_cites_nothing_it_looked_up_is_sent_back_once() {
         use crate::scripted_model::{called, said};
-        let (text, asked) = companion_turn(
+        let (text, asked, streamed) = companion_turn_streamed(
             "native_uncited_then_cited",
             vec![
                 called("telemetry_detail", serde_json::json!({})),
@@ -3440,6 +3539,9 @@ mod tests {
         assert!(text.contains("write it again with its sources"), "{text}");
         assert!(!text.contains("nothing to worry about"), "{text}");
         assert!(text.ends_with("The load is low [1]."), "{text}");
+        // Held until it was judged, so the version sent back was never shown or spoken.
+        assert!(!streamed.contains("nothing to worry about"), "{streamed}");
+        assert!(streamed.contains("The load is low [1]."), "{streamed}");
     }
 
     /// Sent back once and still citing nothing: shown, with a line saying it is tied to no
@@ -3463,7 +3565,7 @@ mod tests {
     #[test]
     fn an_invented_link_is_taken_out_of_the_answer() {
         use crate::scripted_model::{called, said};
-        let (text, asked) = companion_turn(
+        let (text, asked, streamed) = companion_turn_streamed(
             "native_invented_link",
             vec![
                 called("telemetry_detail", serde_json::json!({})),
@@ -3472,6 +3574,8 @@ mod tests {
         );
         assert_eq!(asked, 2, "{text}");
         assert!(!text.contains("cpu-facts"), "{text}");
+        assert!(!streamed.contains("cpu-facts"), "{streamed}");
+        assert!(streamed.contains("The load is low [1]."), "{streamed}");
         assert!(text.contains("link removed"), "{text}");
         assert!(text.contains("The load is low [1]."), "{text}");
     }

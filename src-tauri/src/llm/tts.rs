@@ -69,13 +69,39 @@ static CITATION_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\s*\[\d{1,3}(?:\s*,\s*\d{1,3})*\]").unwrap());
 static WHITESPACE_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s+").unwrap());
 
+/// The text with its citations taken out, by the rule `tools::sources` reads them with: a
+/// bracket straight after a word is an index ("items[1]"), and is part of what is said.
+fn without_citations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut last_citation_end: Option<usize> = None;
+    for found in CITATION_RE.find_iter(text) {
+        let bracket = found.start() + (found.as_str().len() - found.as_str().trim_start().len());
+        let spaced = bracket > found.start();
+        let after_word = !spaced
+            && match text[..found.start()].chars().next_back() {
+                Some(']') => last_citation_end != Some(found.start()),
+                Some(c) => c.is_alphanumeric() || c == '_',
+                None => false,
+            };
+        if after_word {
+            continue;
+        }
+        out.push_str(&text[last..found.start()]);
+        last = found.end();
+        last_citation_end = Some(found.end());
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Strips markdown syntax and formatting characters so speech sounds natural, matching
 /// tts_engine.py's _sanitize_text.
 fn sanitize_text(text: &str) -> String {
     let text = CODE_BLOCK_RE.replace_all(text, "code block omitted");
     let text = INLINE_CODE_RE.replace_all(&text, "$1");
     let text = MD_LINK_RE.replace_all(&text, "$1");
-    let text = CITATION_RE.replace_all(&text, "");
+    let text = without_citations(&text);
     let text = MD_SYMBOLS_RE.replace_all(&text, " ");
     WHITESPACE_RE.replace_all(&text, " ").trim().to_string()
 }
@@ -1095,6 +1121,14 @@ mod tests {
         assert_eq!(
             sanitize_text("The load is low [1]. Both agree [2, 3]."),
             "The load is low. Both agree."
+        );
+    }
+
+    #[test]
+    fn an_index_is_read_out_and_only_the_citation_goes() {
+        assert_eq!(
+            sanitize_text("Use `items[1]` and grid[2][3], as the docs say [4][5]."),
+            "Use items[1] and grid[2][3], as the docs say."
         );
     }
 
