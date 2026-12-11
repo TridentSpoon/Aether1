@@ -104,7 +104,7 @@ struct Ledger {
     /// notes. Anything past this was looked up during the turn.
     baseline: usize,
     /// What each looked-up source said, by number, so that a sentence citing it can be
-    /// checked against it (see `claims_in` and `tools::support`). A search's links share
+    /// checked against it (see `claims_and_skipped` and `tools::support`). A search's links share
     /// the text of the search they came from.
     texts: BTreeMap<usize, String>,
 }
@@ -899,11 +899,8 @@ pub struct Claim {
 ///
 /// A sentence citing only what the prompt carried (the readings, a primed note) is not
 /// here: there is no text kept for it to be checked against. Code is never a claim.
-pub fn claims_in(reply: &str) -> Vec<Claim> {
-    claims_and_skipped(reply).0
-}
-
-/// The claims to check, and how many more cited sentences there were past `MAX_CLAIMS`, so
+///
+/// The count beside them is how many more cited sentences there were past `MAX_CLAIMS`, so
 /// the answer can say that those were not checked.
 pub fn claims_and_skipped(reply: &str) -> (Vec<Claim>, usize) {
     let texts = with_ledger(|ledger| ledger.texts.clone()).unwrap_or_default();
@@ -1285,10 +1282,11 @@ mod tests {
                 &json!({"path": "/home/t/app/Cargo.toml"}),
                 "[package]\nname = \"aether1\"\nversion = \"0.4.2\"",
             );
-            claims_in(
+            claims_and_skipped(
                 "The crate is called aether1 [2]. It runs on Linux [1].\n\n\
                  ```toml\nversion = \"9\" [2]\n```\nIts version is 0.4.2. [2]",
             )
+            .0
         });
         assert_eq!(claims.len(), 2, "{claims:?}");
         assert_eq!(claims[0].sentence, "The crate is called aether1.");
@@ -1320,7 +1318,7 @@ mod tests {
         let claims = on_a_turn(|| {
             add(Kind::Live, "Live host telemetry", None);
             mark_baseline();
-            claims_in("It runs on Linux [1].")
+            claims_and_skipped("It runs on Linux [1].").0
         });
         assert!(claims.is_empty());
     }
