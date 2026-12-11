@@ -5407,13 +5407,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const folderLabel = document.createElement('span');
-        folderLabel.className = 'text-slate-400 truncate max-w-[50%]';
+        folderLabel.className = 'text-slate-400 truncate max-w-[16rem]';
         folderLabel.textContent = root ? `Project folder: ${root}` : 'No project folder';
         folderLabel.title = root || '';
         row.appendChild(folderLabel);
 
         const found = document.createElement('div');
-        found.className = 'hidden mt-1 max-h-40 overflow-y-auto border border-cyan-500/20 rounded bg-slate-950/90';
+        found.className = 'hidden mt-1 max-h-48 overflow-y-auto border border-cyan-500/20 rounded bg-slate-950/90';
 
         const choose = document.createElement('button');
         choose.type = 'button';
