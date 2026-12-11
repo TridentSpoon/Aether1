@@ -3108,11 +3108,19 @@ pub fn code_chat_history(
                 } else {
                     crate::code_chat::commands_in(&message.text)
                 };
+                // A reply is stored with what its citations were beneath it; the panel gets
+                // the answer as it was shown and the sources to link, as it did live.
+                let (text, sources) = if message.sender == "user" {
+                    (message.text, serde_json::json!([]))
+                } else {
+                    crate::tools::sources::from_storage(&message.text)
+                };
                 serde_json::json!({
                     "sender": message.sender,
-                    "text": message.text,
+                    "text": text,
                     "timestamp": message.timestamp,
                     "commands": commands,
+                    "sources": sources,
                 })
             })
             .collect(),
