@@ -201,15 +201,39 @@ pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
     if output.starts_with("PROPOSED (id ") {
         return output.to_string();
     }
-    match register(tool, arguments, output) {
+    tagged(register(tool, arguments, output, Reader::Companion), output)
+}
+
+/// `tag_result` for the coding panel. Its `read_file` reads the operator's project, where a
+/// relative `.md` is the repository's README or AGENTS.md rather than a note from the vault,
+/// so every file it reads is listed as the file it is.
+pub fn tag_code_result(tool: &str, arguments: &Value, output: &str) -> String {
+    tagged(register(tool, arguments, output, Reader::Code), output)
+}
+
+fn tagged(registered: Option<(usize, String)>, output: &str) -> String {
+    match registered {
         Some((n, body)) => format!("Source [{n}] -- cite it as [{n}].\n{body}"),
         None => output.to_string(),
     }
 }
 
+/// Whose tool loop a result came from, which is what decides whether a `.md` it read is a
+/// vault note.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Companion,
+    Code,
+}
+
 /// Numbers a result and the links in it, and returns its number with the output as the model
 /// should see it: each numbered link carrying its own number in front.
-fn register(tool: &str, arguments: &Value, output: &str) -> Option<(usize, String)> {
+fn register(
+    tool: &str,
+    arguments: &Value,
+    output: &str,
+    reader: Reader,
+) -> Option<(usize, String)> {
     let (kind, label, url) = match tool {
         "fetch_url" => {
             let url = string_arg(arguments, "url");
@@ -220,7 +244,7 @@ fn register(tool: &str, arguments: &Value, output: &str) -> Option<(usize, Strin
     };
     // read_file on something that is not a vault note is still a file that was read; the
     // kind only changes what the HUD prints in front of it.
-    let kind = if kind == Kind::Note && !looks_like_note(&label) {
+    let kind = if kind == Kind::Note && (reader == Reader::Code || !looks_like_note(&label)) {
         Kind::Tool
     } else {
         kind
@@ -281,7 +305,7 @@ pub fn carry(tool: &str, arguments: &Value, output: &str) {
 /// what it is: it was run for this question, only with the operator's approval in between.
 pub fn admit_carried() {
     if let Some((tool, arguments, output)) = CARRIED.with(|carried| carried.borrow_mut().take()) {
-        register(&tool, &arguments, &output);
+        register(&tool, &arguments, &output, Reader::Companion);
     }
 }
 
@@ -594,7 +618,8 @@ fn audit_citations(
 fn prose_chars(text: &str) -> usize {
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.starts_with("[HUD Alert"))
+        // The coding panel's own notices are the program talking too.
+        .filter(|line| !line.starts_with("[HUD Alert") && !line.starts_with("[AETHER CODE:"))
         .map(|line| line.chars().count())
         .sum()
 }
@@ -847,6 +872,52 @@ pub fn for_storage(reply: &str, cited: &[Source]) -> String {
     format!("{}\n\nSources: {}", reply.trim_end(), legend.join("; "))
 }
 
+/// A stored reply taken apart again: the answer as it was shown, and the sources its
+/// "Sources:" line lists, in the shape `to_json` gives them. For a transcript reopened in a
+/// panel, so each `[n]` links to what it cited rather than the legend showing as text.
+///
+/// What a stored line can say is what `describe` wrote, so that is all that is read back: a
+/// note's "Memory note: " prefix, and an address in angle brackets at the end.
+pub fn from_storage(stored: &str) -> (String, Value) {
+    let Some((reply, legend)) = stored.rsplit_once("\n\nSources: ") else {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    };
+    if legend.contains('\n') {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    }
+    static ENTRY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:^|; )\[(\d+)\] ").expect("valid regex"));
+    let starts: Vec<(usize, usize, usize)> = ENTRY
+        .captures_iter(legend)
+        .filter_map(|c| {
+            let whole = c.get(0)?;
+            Some((whole.start(), whole.end(), c[1].parse().ok()?))
+        })
+        .collect();
+    if starts.first().map(|s| s.0) != Some(0) {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    }
+    let mut sources = Vec::new();
+    for (i, &(_, body_start, n)) in starts.iter().enumerate() {
+        let body_end = starts.get(i + 1).map(|s| s.0).unwrap_or(legend.len());
+        let body = legend[body_start..body_end].trim();
+        let (label, url) = match body.rsplit_once(" <") {
+            Some((label, rest)) if rest.ends_with('>') => (
+                label.to_string(),
+                Some(rest.trim_end_matches('>').to_string()),
+            ),
+            _ => (body.to_string(), None),
+        };
+        let (kind, label) = match label.strip_prefix("Memory note: ") {
+            Some(note) => (Kind::Note, note.to_string()),
+            None if url.is_some() => (Kind::Link, label),
+            None => (Kind::Tool, label),
+        };
+        sources.push(json!({"n": n, "kind": kind.label(), "label": label, "url": url}));
+    }
+    (reply.to_string(), Value::Array(sources))
+}
+
 /// Fed back when an answer looked something up and then cited none of it. Says what to do
 /// rather than what went wrong, for the reason `protocol::after_training_rule` gives.
 pub fn uncited_notice() -> String {
@@ -971,6 +1042,55 @@ mod tests {
         });
         assert_eq!(out, "PROPOSED (id 4): waiting");
         assert!(sources.is_empty(), "a call that has not run found nothing");
+    }
+
+    #[test]
+    fn a_readme_the_code_panel_read_is_a_file_not_a_memory_note() {
+        let (out, sources) = on_a_turn(|| {
+            let out = tag_code_result("read_file", &json!({"path": "README.md"}), "# Aether1");
+            (out, taken())
+        });
+        assert!(out.starts_with("Source [1] -- cite it as [1]."), "{out}");
+        assert_eq!(sources[0].kind, Kind::Tool);
+        assert_eq!(sources[0].label, "File: README.md");
+    }
+
+    #[test]
+    fn a_stored_reply_gives_back_its_answer_and_sources() {
+        let cited = vec![
+            Source {
+                n: 1,
+                kind: Kind::Note,
+                label: "profile.md".to_string(),
+                url: None,
+            },
+            Source {
+                n: 3,
+                kind: Kind::Link,
+                label: "Results; the final race".to_string(),
+                url: Some("https://example.org/r".to_string()),
+            },
+            Source {
+                n: 4,
+                kind: Kind::Tool,
+                label: "File: src/main.rs".to_string(),
+                url: None,
+            },
+        ];
+        let stored = for_storage("It won [3]. See [1] and [4].", &cited);
+        let (reply, sources) = from_storage(&stored);
+        assert_eq!(reply, "It won [3]. See [1] and [4].");
+        assert_eq!(sources[0]["kind"], "note");
+        assert_eq!(sources[0]["label"], "profile.md");
+        assert_eq!(sources[1]["n"], 3);
+        assert_eq!(sources[1]["label"], "Results; the final race");
+        assert_eq!(sources[1]["url"], "https://example.org/r");
+        assert_eq!(sources[2]["label"], "File: src/main.rs");
+        assert!(sources[2]["url"].is_null());
+
+        let (plain, none) = from_storage("No sources here.");
+        assert_eq!(plain, "No sources here.");
+        assert_eq!(none, json!([]));
     }
 
     #[test]

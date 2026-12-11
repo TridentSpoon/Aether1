@@ -92,7 +92,31 @@ grep -q 'crate::tools::sources::cites_a_source(&held)' "$ENGINE" ||
     fail "an answer that may be sent back for citing nothing is shown before it is judged." \
         "Hold the round until it cites a source -- see 'held' in tool_loop."
 
+# 8. The coding panel answers under the same rule: its turn is numbered, its results are
+#    numbered, every answer is audited and sent back once for citing nothing it looked up,
+#    and what it cites reaches the panel and the transcript.
+CODE="src-tauri/src/code_chat.rs"
+for wired in \
+    'sources::CITATION_RULE' \
+    'sources::begin()' \
+    'sources::prompt_block()' \
+    'sources::tag_code_result(&call.tool, &call.arguments, &output)' \
+    'sources::LinkGate::new(&operator_text)' \
+    'sources::cites_a_source(&held)' \
+    'sources::uncited_notice()' \
+    'let text = sources::settled(&visible, &operator_text);' \
+    'sources::for_storage(&text, &cited)' \
+    'sources: sources::to_json(&cited)'; do
+    grep -qF "$wired" "$CODE" ||
+        fail "the coding panel no longer has $wired in code_chat.rs." \
+            "Every piece of the citation rule the companion has, ask_in_session has too;" \
+            "see how tool_loop in llm/mod.rs uses the same call."
+done
+grep -q 'attachSources(replyDiv, reply.sources)' "$APP" ||
+    fail "the coding panel no longer draws the sources under a reply." \
+        "Call attachSources(replyDiv, reply.sources) in sendCodeChat."
+
 if [ "$status" -eq 0 ]; then
-    echo "Answers are numbered against their sources, audited on every way out, and shown with what they cite."
+    echo "Answers in chat and in the coding panel are numbered against their sources, audited on every way out, and shown with what they cite."
 fi
 exit "$status"

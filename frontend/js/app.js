@@ -5922,7 +5922,10 @@ document.addEventListener('DOMContentLoaded', () => {
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
-            (history || []).forEach(m => appendCodeMessage(m.sender, m.text, m.commands));
+            (history || []).forEach(m => {
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands);
+                if (msgDiv) attachSources(msgDiv, m.sources);
+            });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;
             if (saved) {
                 const controls = document.createElement('div');
@@ -5980,6 +5983,9 @@ document.addEventListener('DOMContentLoaded', () => {
                path has no deltas at all, and the command list only exists here. */
             replyDiv.bodyDiv.innerHTML = formatMarkdown(reply.text || rendered);
             renderCodeCommands(replyDiv, reply.commands);
+            /* Each [n] links to what it cites, and the list goes under the reply, as it does
+               under the companion's answers. */
+            attachSources(replyDiv, reply.sources);
         } catch (err) {
             const why = (err && (err.message || err)) || 'the coding model did not answer';
             replyDiv.bodyDiv.innerHTML = formatMarkdown(String(why));
