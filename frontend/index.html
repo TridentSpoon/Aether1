@@ -1346,7 +1346,7 @@
                         <span class="settings-nav-icon">🧱</span>
                         <span class="settings-nav-text">Display</span>
                     </button>
-                    <button type="button" id="settings-nav-brain" class="settings-nav-item" data-settings-section="brain" data-keywords="model hub models endpoint api key apikey server ollama lm studio lmstudio openai anthropic gemini groq gateway cloud local provider connection connections credentials github coding opencode aider download vram" data-hint="which AI does the thinking" title="which AI does the thinking">
+                    <button type="button" id="settings-nav-brain" class="settings-nav-item" data-settings-section="brain" data-keywords="model hub models endpoint api key apikey server ollama lm studio lmstudio openai anthropic gemini groq gateway cloud local provider connection connections credentials github coding opencode aider download vram job jobs task tasks earmark earmarked seat seats which model does which job transcribe transcription judge eyes vision look at an image review plan summarise summarize read code write code" data-hint="which AI does the thinking" title="which AI does the thinking">
                         <span class="settings-nav-icon">🧠</span>
                         <span class="settings-nav-text">The Brain</span>
                     </button>
@@ -2540,6 +2540,37 @@
                                 </div>
                             </div>
                     </div>
+                        </div>
+                    </details>
+
+                    <!-- ------------------- WHICH MODEL DOES WHICH JOB -------------------
+                         Not every job goes to the model you are talking to, and until this
+                         pane there was nowhere to see that. Four jobs already pick their own
+                         model -- transcribing, speaking, looking at an image, and judging
+                         where a question goes -- and two of those four had no control
+                         anywhere in the app: they were reachable only by writing the settings
+                         API by hand.
+
+                         The rows are drawn by refreshTaskSeats in app.js from one call, so
+                         the pane cannot drift from what the program actually reads. A job set
+                         somewhere else shows what it is on and says where to change it,
+                         rather than offering a second control for one value. -->
+                    <details id="settings-group-seats" class="settings-group settings-group-nested">
+                        <summary class="settings-group-summary">
+                            <span class="settings-group-title">&#127919; Which model does which job</span>
+                            <span class="settings-group-hint">a model earmarked for a task, instead of one model for everything</span>
+                        </summary>
+                        <div class="settings-group-body space-y-2">
+                            <div class="text-[11px] font-mono text-slate-400 leading-snug">
+                                Some jobs are small and specific, and a small model is better at them
+                                than the one holding the conversation. Leave a job empty and it uses
+                                whatever the turn is already on.
+                            </div>
+                            <div id="task-seats" class="space-y-1.5"></div>
+                            <div id="task-seats-empty" class="hidden text-[11px] font-mono text-slate-500">
+                                No model server answered, so there is nothing to choose from yet.
+                            </div>
+                            <div id="task-seats-status" class="hidden text-[11px] font-mono text-amber-300"></div>
                         </div>
                     </details>
 

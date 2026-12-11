@@ -377,6 +377,9 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/voice/advice", get(voice_advice))
         .route("/api/code/advice", get(code_advice))
         .route("/api/code/models", get(code_local_models))
+        .route("/api/task/models", get(task_seats))
+        .route("/api/task/choices", get(task_seat_choices))
+        .route("/api/task/model", post(set_task_model))
         .route("/api/code/model", post(code_set_model_preference))
         .route("/api/code/conventions", get(code_conventions))
         .route("/api/code/chat", post(code_chat))
@@ -1649,6 +1652,44 @@ async fn code_local_models() -> Json<Vec<commands::LocalModelChoice>> {
             .await
             .unwrap_or_default(),
     )
+}
+
+/// Every job and the model earmarked for it, so one request answers "which model does this
+/// machine use for which job".
+async fn task_seats(State(state): State<AppState>) -> Json<Vec<crate::llm::seats::Seat>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::task_seats(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+/// What a seat may be set to, from the endpoint these jobs run against.
+async fn task_seat_choices(State(state): State<AppState>) -> Json<Value> {
+    let engine = state.engine.clone();
+    let choices = tokio::task::spawn_blocking(move || commands::task_seat_choices(&engine)).await;
+    Json(match choices {
+        Ok(choices) => serde_json::to_value(choices).unwrap_or_else(|_| serde_json::json!({})),
+        Err(_) => serde_json::json!({"endpoint": "", "models": []}),
+    })
+}
+
+#[derive(Deserialize)]
+struct TaskModelRequest {
+    kind: String,
+    /// Absent or empty clears the pick, which is not the same as picking nothing.
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn set_task_model(
+    State(state): State<AppState>,
+    Json(req): Json<TaskModelRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    commands::set_task_model(&state.engine, &req.kind, req.model.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

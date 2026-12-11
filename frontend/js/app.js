@@ -2012,6 +2012,126 @@ document.addEventListener('DOMContentLoaded', () => {
         elAvatarModelRow.classList.remove('hidden');
     }
 
+    /* Which model does which job -------------------------------------------------
+       One call fills the whole pane, so what is on screen is what the program reads.
+       Deliberately not a form with nine saved fields: each row writes on change, the
+       way the speciality dropdown above does, because a seat is one value and a Save
+       button would invite the question of what happens to the other eight.
+
+       A job set somewhere else is shown and not offered: one value, one control. The
+       backend refuses those too, so this is the pane agreeing with it rather than the
+       pane being the rule. */
+    const elTaskSeats = document.getElementById('task-seats');
+    const elTaskSeatsEmpty = document.getElementById('task-seats-empty');
+    const elTaskSeatsStatus = document.getElementById('task-seats-status');
+
+    function taskSeatsSay(message) {
+        if (!elTaskSeatsStatus) return;
+        elTaskSeatsStatus.textContent = message || '';
+        elTaskSeatsStatus.classList.toggle('hidden', !message);
+    }
+
+    async function setTaskSeat(kind, model) {
+        // An empty value is "no pick", which is a real setting and not the same as picking
+        // nothing -- it is what lets each job's own fallback apply again.
+        const args = { kind, model: model || null };
+        if (IS_TAURI) return tauriInvoke('set_task_model_rust', args);
+        const response = await apiFetch('/api/task/model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(args),
+        });
+        if (!response.ok) throw new Error(await response.text());
+    }
+
+    async function refreshTaskSeats() {
+        if (!elTaskSeats) return;
+        let seats = [];
+        let choices = null;
+        try {
+            [seats, choices] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('task_seats_rust')
+                    : apiFetch('/api/task/models').then(r => (r.ok ? r.json() : [])),
+                // Deliberately not /api/code/models, which lists every local server that
+                // answered. These jobs run against one endpoint, and a name that exists only
+                // on some other server would be stored, offered, and then ignored at the
+                // moment it mattered.
+                (IS_TAURI
+                    ? tauriInvoke('task_seat_choices_rust')
+                    : apiFetch('/api/task/choices').then(r => (r.ok ? r.json() : null)))
+                    .catch(() => null),
+            ]);
+        } catch (e) {
+            taskSeatsSay('Could not read which model does which job.');
+            return;
+        }
+        if (!Array.isArray(seats) || seats.length === 0) return;
+
+        const names = [...new Set(((choices && choices.models) || []).filter(Boolean))].sort();
+        elTaskSeats.innerHTML = '';
+        // A dropdown with nothing in it looks broken and invites a click that cannot do
+        // anything, the same judgment the speciality row makes. The rows still draw, because
+        // what each job is on is worth reading even when nothing can be changed.
+        if (elTaskSeatsEmpty) elTaskSeatsEmpty.classList.toggle('hidden', names.length > 0);
+
+        seats.forEach(seat => {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2 flex-wrap p-2 rounded border border-cyan-500/20 bg-slate-900/60';
+
+            const label = document.createElement('div');
+            label.className = 'text-[11px] font-mono text-cyan-200 min-w-[13rem] flex-1';
+            label.textContent = seat.label;
+            const note = document.createElement('div');
+            note.className = 'text-[10px] font-mono text-slate-500 leading-snug';
+            note.textContent = seat.note;
+            label.appendChild(note);
+            row.appendChild(label);
+
+            if (seat.owned && names.length > 0) {
+                const select = document.createElement('select');
+                select.className = 'cyber-select text-[11px] py-1 px-2 max-w-[16rem]';
+                select.setAttribute('aria-label', seat.label);
+                const blank = document.createElement('option');
+                blank.value = '';
+                blank.textContent = 'whatever the turn is on';
+                select.appendChild(blank);
+                names.forEach(name => {
+                    const option = document.createElement('option');
+                    option.value = name;
+                    option.textContent = name;
+                    select.appendChild(option);
+                });
+                // A stored pick for a model this machine no longer has is shown rather than
+                // silently reset to the blank: "it is set to something missing" and "it is
+                // not set" are different things to see.
+                if (seat.model && !names.includes(seat.model)) {
+                    const gone = document.createElement('option');
+                    gone.value = seat.model;
+                    gone.textContent = `${seat.model} (not installed)`;
+                    select.appendChild(gone);
+                }
+                select.value = seat.model || '';
+                select.addEventListener('change', async () => {
+                    taskSeatsSay('');
+                    try {
+                        await setTaskSeat(seat.kind, select.value);
+                    } catch (e) {
+                        taskSeatsSay(String(e && e.message ? e.message : e));
+                    }
+                    refreshTaskSeats();
+                });
+                row.appendChild(select);
+            } else {
+                const shown = document.createElement('div');
+                shown.className = 'text-[11px] font-mono text-slate-300 text-right';
+                shown.textContent = seat.model || 'not set';
+                row.appendChild(shown);
+            }
+            elTaskSeats.appendChild(row);
+        });
+    }
+
     function initSpecialityModel() {
         if (!elAvatarModel) return;
         elAvatarModel.addEventListener('change', async () => {
@@ -17832,6 +17952,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initHologramFloatingNotice();
     initAvatarTapIntroduction();
     initSpecialityModel();
+    refreshTaskSeats();
     initBrainPicker();
     // After initStudio, which is where the sidebar's eight entries get their
     // listeners -- the module switches hide those same entries.
