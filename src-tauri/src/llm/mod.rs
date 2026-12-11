@@ -50,6 +50,11 @@ pub use tts::{
 /// enough that a model stuck in a loop stops costing time and tokens.
 const MAX_TOOL_ROUNDS: usize = 6;
 
+/// How many times one turn's answer is sent back for citing none of what it looked up. One:
+/// a model that will not cite after being told exactly how is not going to on the third
+/// asking, and the answer it gave is then shown with a line saying it cites nothing.
+const MAX_UNCITED_RETRIES: usize = 1;
+
 /// How many times a round may ask for a tool in a form that cannot be read before the turn
 /// gives up on tools entirely. Counted separately from MAX_TOOL_ROUNDS because the two
 /// failures are different: rounds are progress, and a malformed block is not.
@@ -1162,8 +1167,15 @@ impl LlmEngine {
              answer as current.\n\
              3. Persona is light flavor, not a requirement -- always prioritize a clear, accurate, directly \
              useful answer over staying in character.\n\
-             4. Refer to yourself as {agent_name}.{operator_instruction}",
+             4. Refer to yourself as {agent_name}.\n\
+             5. {citation_rule}{operator_instruction}",
             agent_name = config.agent_name,
+            /* The operator's own rule, and the one this whole prompt is held to: "I never
+            want an answer invented. It must always be cited facts." In the stable half, so
+            it costs nothing per turn; what it is checked against is numbered in the per-turn
+            half, by `tools::sources`, and the answer is audited against that list at the end
+            of the turn whatever the model makes of this sentence. */
+            citation_rule = crate::tools::sources::CITATION_RULE,
             // The name was stated as a fact among the telemetry and never used, so an
             // operator who had filled in their name in Profile -- and watched the vault
             // load a note containing it -- was still addressed as nobody, and reasonably
@@ -1173,7 +1185,7 @@ impl LlmEngine {
                 String::new()
             } else {
                 format!(
-                    "\n             5. The person you are talking to is called {}. Address them by \
+                    "\n             6. The person you are talking to is called {}. Address them by \
                      name when it is natural to -- greeting them, answering something they asked \
                      about themselves, or telling them something they need to act on. Not in every \
                      sentence.",
@@ -1789,6 +1801,7 @@ impl LlmEngine {
         images: &[providers::MediaAttachment],
         preamble: &str,
         session_id: &str,
+        operator_text: &str,
         sink: providers::Sink,
         thought: providers::Sink,
     ) -> providers::Completion {
@@ -1822,9 +1835,11 @@ impl LlmEngine {
                 }
             }
         };
+        /* Every way out of the loop is audited, the alerts and the provider failures as well
+        as the answer: half an answer with an invented link in it still has the link. */
         let done = |text: String, any_reported: bool, total: providers::TokenUsage| {
             providers::Completion {
-                text,
+                text: crate::tools::sources::settled(&text, operator_text),
                 // The reasoning has already gone out on its own sink as it arrived, and
                 // the loop's own value carries only what the conversation keeps.
                 reasoning: String::new(),
@@ -1845,8 +1860,12 @@ impl LlmEngine {
         let mut exchanges: Vec<providers::Exchange> = Vec::new();
         let mut last_asked: Option<String> = None;
         let mut repeats = 0usize;
+        let mut uncited_retries = 0usize;
+        // A round's answer held off the screen until it shows it cites something -- see
+        // where the round streams, below.
+        let mut held = String::new();
 
-        for _round in 0..MAX_TOOL_ROUNDS {
+        for round_index in 0..MAX_TOOL_ROUNDS {
             /* Asked again every round, not once a turn. `probe_tool_field` settles this
             before the prompt is written, so by here the answer is normally already known;
             this is for the server that changes its mind mid-turn, or whose probe went
@@ -1863,6 +1882,17 @@ impl LlmEngine {
             // frontend re-renders from the returned text, so dropping it here drops it
             // there -- see the authoritative-reply note in the send path.
             let visible_before = visible.len();
+            /* The screen and the voice get the answer as it is written, long before the audit
+            sees it whole -- so the audit's two verdicts are applied on the way out as well.
+            An address no source gave is held off until it is whole and then replaced. And a
+            round that could still be sent back for citing nothing is held entirely until it
+            cites a source: an answer that cites from its first sentence streams almost at
+            once, and one that never cites is never shown or spoken before it is judged. */
+            held.clear();
+            let mut holding = crate::tools::sources::looked_anything_up()
+                && uncited_retries < MAX_UNCITED_RETRIES
+                && round_index + 1 < MAX_TOOL_ROUNDS;
+            let mut links = crate::tools::sources::LinkGate::new(operator_text);
             let ctx = ChatContext {
                 system_prompt,
                 history: &history,
@@ -1884,9 +1914,23 @@ impl LlmEngine {
                     } else {
                         filter.push(delta)
                     };
-                    if !shown.is_empty() {
-                        visible.push_str(&shown);
-                        sink(&shown);
+                    if shown.is_empty() {
+                        return;
+                    }
+                    visible.push_str(&shown);
+                    let out = links.push(&shown);
+                    if out.is_empty() {
+                        return;
+                    }
+                    if holding {
+                        held.push_str(&out);
+                        if crate::tools::sources::cites_a_source(&held) {
+                            sink(&held);
+                            held.clear();
+                            holding = false;
+                        }
+                    } else {
+                        sink(&out);
                     }
                 };
                 /* The order of these two is the whole reason reasoning cannot break the
@@ -1901,9 +1945,43 @@ impl LlmEngine {
                 self.call_provider(config, &ctx, &mut relay)
             };
             let tail = filter.finish();
+            let mut released = String::new();
             if !native && !tail.is_empty() {
                 visible.push_str(&tail);
-                sink(&tail);
+                released.push_str(&links.push(&tail));
+            }
+            released.push_str(&links.finish());
+            if holding {
+                held.push_str(&released);
+            } else if !released.is_empty() {
+                sink(&released);
+            }
+            /* What was held is let go now unless this round is an answer that is about to be
+            sent back -- anything else (a round that called a tool, a failure) shows as it
+            always did. */
+            if !held.is_empty() {
+                let may_be_sent_back = match &outcome {
+                    Ok(completion) => {
+                        let no_calls = if native {
+                            completion.calls.is_empty()
+                        } else {
+                            crate::tools::protocol::parse_round(&completion.text)
+                                .calls
+                                .is_empty()
+                        };
+                        no_calls
+                            && crate::tools::sources::audit(
+                                &visible[visible_before..],
+                                operator_text,
+                            )
+                            .worth_retrying()
+                    }
+                    Err(_) => false,
+                };
+                if !may_be_sent_back {
+                    sink(&held);
+                    held.clear();
+                }
             }
 
             let (mut raw, native_calls) = match outcome {
@@ -2117,6 +2195,55 @@ impl LlmEngine {
             }
 
             if calls.is_empty() {
+                /* The answer. If it looked something up and cites none of it, nobody
+                reading it can tell which part came from the lookup and which from the
+                model -- which is the operator's whole complaint, in their words: "I never
+                want an answer invented. It must always be cited facts." So it is sent back
+                once with the reason, and the uncited version comes off the screen the way a
+                forged result does. Only this round's words are judged: an earlier round's
+                "let me look that up" is not an answer and cites nothing by nature.
+
+                Not on the last round, because a retry there would end the turn on the
+                round-budget alert instead of on an answer. */
+                let answer =
+                    crate::tools::sources::audit(&visible[visible_before..], operator_text);
+                if crate::tools::sources::looked_anything_up()
+                    && answer.worth_retrying()
+                    && uncited_retries < MAX_UNCITED_RETRIES
+                    && round_index + 1 < MAX_TOOL_ROUNDS
+                {
+                    uncited_retries += 1;
+                    // Never shown or spoken: it was held for exactly this.
+                    held.clear();
+                    visible.truncate(visible_before);
+                    let trace = crate::tools::sources::uncited_retry_trace();
+                    visible.push_str(&trace);
+                    sink(&trace);
+                    let notice = crate::tools::sources::uncited_notice();
+                    if native {
+                        exchanges.push(providers::Exchange::Retold {
+                            answer: raw,
+                            notice,
+                        });
+                    } else {
+                        history.push(Message {
+                            sender: "user".to_string(),
+                            text: current_prompt,
+                            timestamp: String::new(),
+                        });
+                        history.push(Message {
+                            sender: "assistant".to_string(),
+                            text: raw,
+                            timestamp: String::new(),
+                        });
+                        current_prompt = notice;
+                    }
+                    continue;
+                }
+                if !held.is_empty() {
+                    sink(&held);
+                    held.clear();
+                }
                 return done(visible.trim().to_string(), any_reported, total);
             }
 
@@ -2192,10 +2319,14 @@ impl LlmEngine {
                 };
                 visible.push_str(&trace);
                 sink(&trace);
-                results.push((
-                    call.tool.clone(),
-                    crate::tools::run(registry, &tool_ctx, &call.tool, &call.arguments),
-                ));
+                /* Numbered on the way back, so the model is handed each result with the
+                number it is to cite it by -- and the audit at the end of the turn knows what
+                exists to be cited. A failure is not numbered: an error is not a source. */
+                let outcome = crate::tools::run(registry, &tool_ctx, &call.tool, &call.arguments)
+                    .map(|output| {
+                        crate::tools::sources::tag_result(&call.tool, &call.arguments, &output)
+                    });
+                results.push((call.tool.clone(), outcome));
             }
 
             if native {
@@ -2259,6 +2390,9 @@ impl LlmEngine {
     ) -> String {
         let config = self.load_config();
         let start = Instant::now();
+        /* Opened first, before anything can return, so that whatever the caller drains
+        afterwards belongs to this turn even when it was answered without a model. */
+        crate::tools::sources::begin();
 
         // Instant commands and offline mode produce their whole reply locally, with no
         // stream to follow -- they arrive as one delta.
@@ -2516,6 +2650,32 @@ impl LlmEngine {
             });
         }
 
+        /* What this turn's answer may cite, numbered before a word is generated. The
+        readings at the end of the prompt are always one; each note the vault put in front of
+        the model is another; and the code-graph hits, when there are any, are a third kind.
+        Everything a tool returns during the turn is numbered after these, as it arrives --
+        see `tools::sources::tag_result`. */
+        crate::tools::sources::add(
+            crate::tools::sources::Kind::Live,
+            "Live host telemetry and today's date (the end of this prompt)",
+            None,
+        );
+        for note in crate::vault::primed_notes(&self.db) {
+            crate::tools::sources::add(crate::tools::sources::Kind::Note, &note, None);
+        }
+        if !graft_context.trim().is_empty() {
+            crate::tools::sources::add(
+                crate::tools::sources::Kind::Tool,
+                "Code graph results for this question (above)",
+                None,
+            );
+        }
+        crate::tools::sources::mark_baseline();
+        // An approved action's output, handed back for this answer: after the baseline,
+        // because it was looked up for this question.
+        crate::tools::sources::admit_carried();
+        per_turn.push_str(&crate::tools::sources::prompt_block());
+
         /* The end of the stable half. Everything from here down differs between turns, so
         everything from here down is the only part the server has to read again. */
         system_prompt.push_str(&per_turn);
@@ -2560,6 +2720,15 @@ impl LlmEngine {
             String::new()
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
+        /* What the conversation already vouches for, for the link audit: every link the
+        operator typed, and from each earlier answer only the sources it cited -- see
+        `sources::vouched` for why an answer's other links are not taken on trust. */
+        let operator_text = history
+            .iter()
+            .map(|m| crate::tools::sources::vouched(&m.sender, &m.text))
+            .chain(std::iter::once(prompt.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         /* Thinking on paper, before anything is said. Guarded by the same two conditions
         as the branches below that actually reach a model: there is nothing to deliberate
@@ -2647,6 +2816,7 @@ impl LlmEngine {
                     cannot_call_tools.unwrap_or_default()
                 ),
                 session_id,
+                &operator_text,
                 sink,
                 thought,
             );
@@ -2671,8 +2841,25 @@ impl LlmEngine {
                 exchanges: &[],
                 reasoning: config.reasoning,
             };
-            let mut relay = providers::Relay::new(sink, thought, config.reasoning.shown());
-            let text = match self.call_provider(&config, &ctx, &mut relay) {
+            // The answer reaches the screen and the voice as it streams, so an invented
+            // link is held off it here rather than only taken out of the returned text.
+            let mut links = crate::tools::sources::LinkGate::new(&operator_text);
+            let outcome = {
+                let mut gated = |delta: &str| {
+                    let shown = links.push(delta);
+                    if !shown.is_empty() {
+                        sink(&shown);
+                    }
+                };
+                let mut relay =
+                    providers::Relay::new(&mut gated, &mut *thought, config.reasoning.shown());
+                self.call_provider(&config, &ctx, &mut relay)
+            };
+            let held = links.finish();
+            if !held.is_empty() {
+                sink(&held);
+            }
+            let text = match outcome {
                 Ok(completion) => {
                     reported = completion.usage;
                     completion.text
@@ -2715,7 +2902,11 @@ impl LlmEngine {
                     }
                 }
             };
-            format!("{vault_trace}{text}")
+            /* No tools on this path, so nothing was looked up and nothing can be sent back
+            to be cited -- but an invented link or a citation to nothing is taken out here
+            exactly as it is after a tool turn, and a long answer that rests on nothing says
+            so. */
+            crate::tools::sources::settled(&format!("{vault_trace}{text}"), &operator_text)
         };
 
         // The scratchpad's tokens were spent on this answer as surely as the answering
@@ -3239,10 +3430,23 @@ mod tests {
     /// One companion turn put to a scripted model on Ollama's native tool path: what the
     /// operator is left with, and how many times the model was asked.
     fn companion_turn(name: &str, messages: Vec<serde_json::Value>) -> (String, usize) {
+        let (text, asked, _) = companion_turn_streamed(name, messages);
+        (text, asked)
+    }
+
+    /// As `companion_turn`, with what reached the screen and the voice on the way.
+    fn companion_turn_streamed(
+        name: &str,
+        messages: Vec<serde_json::Value>,
+    ) -> (String, usize, String) {
         let engine = temp_engine(name);
         let (endpoint, asked) = crate::scripted_model::serving(messages);
         let config = config_for(Provider::Ollama, &endpoint, "scripted");
         assert!(native_tools_for(&config), "these are native-path tests");
+        // A turn is open, as it is when the engine runs one, so results are numbered and
+        // the answer is audited against them.
+        crate::tools::sources::begin();
+        let mut streamed = String::new();
         let completion = engine.tool_loop(
             &config,
             "You are a test.",
@@ -3251,12 +3455,14 @@ mod tests {
             &[],
             "",
             "loop-test",
-            &mut |_: &str| {},
+            "what does main.py do",
+            &mut |delta: &str| streamed.push_str(delta),
             &mut |_: &str| {},
         );
         (
             completion.text,
             asked.load(std::sync::atomic::Ordering::SeqCst),
+            streamed,
         )
     }
 
@@ -3314,6 +3520,86 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("stopped after"), "{text}");
+    }
+
+    /// The operator's rule, enforced rather than requested: an answer that looked something
+    /// up and cites none of it goes back once, and only the cited rewrite reaches the screen.
+    #[test]
+    fn an_answer_that_cites_nothing_it_looked_up_is_sent_back_once() {
+        use crate::scripted_model::{called, said};
+        let (text, asked, streamed) = companion_turn_streamed(
+            "native_uncited_then_cited",
+            vec![
+                called("telemetry_detail", serde_json::json!({})),
+                said("Everything is healthy on this machine and the load is nothing to worry about at all."),
+                said("The load is low [1]."),
+            ],
+        );
+        assert_eq!(asked, 3, "{text}");
+        assert!(text.contains("write it again with its sources"), "{text}");
+        assert!(!text.contains("nothing to worry about"), "{text}");
+        assert!(text.ends_with("The load is low [1]."), "{text}");
+        // Held until it was judged, so the version sent back was never shown or spoken.
+        assert!(!streamed.contains("nothing to worry about"), "{streamed}");
+        assert!(streamed.contains("The load is low [1]."), "{streamed}");
+    }
+
+    /// Sent back once and still citing nothing: shown, with a line saying it is tied to no
+    /// source, rather than asked a third time.
+    #[test]
+    fn an_answer_that_still_cites_nothing_says_so() {
+        use crate::scripted_model::{called, said};
+        let (text, asked) = companion_turn(
+            "native_uncited_twice",
+            vec![
+                called("telemetry_detail", serde_json::json!({})),
+                said("Everything is healthy on this machine and the load is nothing to worry about at all."),
+                said("Everything is still healthy on this machine and the load is nothing to worry about."),
+            ],
+        );
+        assert_eq!(asked, 3, "{text}");
+        assert!(text.contains("cites none of what was looked up"), "{text}");
+    }
+
+    /// A link no source contained is invented however plausible it reads, and it comes out.
+    #[test]
+    fn an_invented_link_is_taken_out_of_the_answer() {
+        use crate::scripted_model::{called, said};
+        let (text, asked, streamed) = companion_turn_streamed(
+            "native_invented_link",
+            vec![
+                called("telemetry_detail", serde_json::json!({})),
+                said("The load is low [1]. There is more at https://cpu-facts.invalid/today."),
+            ],
+        );
+        assert_eq!(asked, 2, "{text}");
+        assert!(!text.contains("cpu-facts"), "{text}");
+        assert!(!streamed.contains("cpu-facts"), "{streamed}");
+        assert!(streamed.contains("The load is low [1]."), "{streamed}");
+        assert!(text.contains("link removed"), "{text}");
+        assert!(text.contains("The load is low [1]."), "{text}");
+    }
+
+    /// The citation numbers are the program's, not the model's: one that was never handed
+    /// out is removed rather than left looking like evidence.
+    #[test]
+    fn a_citation_to_a_source_that_does_not_exist_is_removed() {
+        use crate::scripted_model::{called, said};
+        let (text, _) = companion_turn(
+            "native_unknown_citation",
+            vec![
+                called("telemetry_detail", serde_json::json!({})),
+                said("The load is low [1], and the fan was replaced last week [4]."),
+            ],
+        );
+        // The trace line names the number it took out; the answer itself keeps none of it.
+        assert!(text.contains("replaced last week."), "{text}");
+        assert!(!text.contains("last week [4]"), "{text}");
+        assert!(text.contains("The load is low [1]"), "{text}");
+        assert!(
+            text.contains("removed [4] -- there is no source by that number"),
+            "{text}"
+        );
     }
 
     /// Different calls every round is the budget's business, not the repeat check's, and

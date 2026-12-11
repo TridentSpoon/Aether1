@@ -257,6 +257,12 @@ pub enum Exchange {
     },
     /// What those calls returned, in the same order.
     Returned(Vec<CallResult>),
+    /// An answer the program sent back, and why: the model's own words as one assistant
+    /// turn, then the program's reason as one user turn. This is how a native turn that has
+    /// already been round a tool can be asked to try again -- the reason cannot go where the
+    /// text protocol puts it, in the prompt, because the prompt sits *before* the tool
+    /// rounds it would be about. See `tools::sources::uncited_notice`.
+    Retold { answer: String, notice: String },
 }
 
 fn role_for(sender: &str, model_role: &str) -> String {
@@ -1030,6 +1036,10 @@ fn ollama_payload(
                         tool_name: Some(result.tool.clone()),
                     });
                 }
+            }
+            Exchange::Retold { answer, notice } => {
+                messages.push(OllamaMessage::plain("assistant", answer.clone()));
+                messages.push(OllamaMessage::plain("user", notice.clone()));
             }
         }
     }
@@ -1909,6 +1919,10 @@ fn openai_payload(
                     });
                 }
             }
+            Exchange::Retold { answer, notice } => {
+                messages.push(OpenAiMessage::plain("assistant", answer.clone()));
+                messages.push(OpenAiMessage::plain("user", notice.clone()));
+            }
         }
     }
 
@@ -2613,6 +2627,16 @@ fn gemini_payload(ctx: &ChatContext) -> GeminiRequest {
                     })
                     .collect(),
             }),
+            Exchange::Retold { answer, notice } => {
+                contents.push(GeminiContent {
+                    role: "model".to_string(),
+                    parts: vec![GeminiPart::text(answer.clone())],
+                });
+                contents.push(GeminiContent {
+                    role: "user".to_string(),
+                    parts: vec![GeminiPart::text(notice.clone())],
+                });
+            }
         }
     }
 
@@ -3047,6 +3071,18 @@ fn anthropic_payload(model: &str, ctx: &ChatContext, stream: bool) -> AnthropicR
                 messages.push(AnthropicMessage {
                     role: "user".to_string(),
                     content: Value::Array(blocks),
+                });
+            }
+            // Follows a `Returned`, which is a user turn, so assistant then user keeps the
+            // alternation Anthropic insists on.
+            Exchange::Retold { answer, notice } => {
+                messages.push(AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: json!([{"type": "text", "text": answer}]),
+                });
+                messages.push(AnthropicMessage {
+                    role: "user".to_string(),
+                    content: json!([{"type": "text", "text": notice}]),
                 });
             }
         }
@@ -4431,6 +4467,62 @@ mod failure_tests {
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "call_1");
         assert_eq!(blocks[0]["content"], "aether");
+    }
+
+    /// An answer sent back to be cited goes after the round it is about, as the model's
+    /// words and then the reason -- and on every provider the turns still alternate, which
+    /// Anthropic and Gemini refuse a request for breaking.
+    #[test]
+    fn an_answer_sent_back_follows_the_round_on_every_provider() {
+        let tools = vec![a_tool()];
+        let mut exchanges = one_round();
+        exchanges.push(Exchange::Retold {
+            answer: "It is aether.".to_string(),
+            notice: "[CITE YOUR SOURCES]".to_string(),
+        });
+        let ctx = with_tools(&tools, &exchanges);
+
+        let anthropic = serde_json::to_value(anthropic_payload("m", &ctx, true)).unwrap();
+        let messages = anthropic["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "user", "assistant", "user"],
+            "{anthropic}"
+        );
+        assert_eq!(messages[3]["content"][0]["text"], "It is aether.");
+        assert_eq!(messages[4]["content"][0]["text"], "[CITE YOUR SOURCES]");
+
+        let (_, openai) = openai_payload(Provider::OpenAi, "", "", &ctx, true);
+        let openai = serde_json::to_value(openai).unwrap();
+        let tail: Vec<(&str, &str)> = openai["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(2)
+            .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("user", "[CITE YOUR SOURCES]"),
+                ("assistant", "It is aether.")
+            ],
+            "{openai}"
+        );
+
+        let gemini = serde_json::to_value(gemini_payload(&ctx)).unwrap();
+        let contents = gemini["contents"].as_array().unwrap();
+        let last = &contents[contents.len() - 1];
+        let before = &contents[contents.len() - 2];
+        assert_eq!(before["role"], "model");
+        assert_eq!(before["parts"][0]["text"], "It is aether.");
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["parts"][0]["text"], "[CITE YOUR SOURCES]");
     }
 
     /// OpenAI is the other arrangement: the call rides on the assistant message and each
