@@ -5312,10 +5312,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const grafted = typeof s.graft_selected_project === 'string' ? s.graft_selected_project.trim() : '';
             const root = named || grafted;
             const mayAct = s.code_perm_edit === true || s.code_perm_run === true;
-            const choicesShown = paintCodeStartChoices(s.code_perm_edit === true, root);
+            const choicesShown = paintCodeStartChoices(s.code_perm_edit === true, s.code_perm_run === true, root);
             /* The choices above the conversation already say there is no folder; the strip
-               saying it as well is the same line twice. */
-            note.classList.toggle('hidden', !!root || !mayAct || choicesShown);
+               saying it as well is the same line twice. After Not now it stays quiet too,
+               because Not now promised quiet until the next start. */
+            note.classList.toggle('hidden', !!root || !mayAct || choicesShown || codeStartChoicesSetAside);
         } catch (e) {
             /* The strip already says when the model cannot be reached. A second amber line
                about settings that could not be read says the same thing twice. */
@@ -5354,7 +5355,7 @@ document.addEventListener('DOMContentLoaded', () => {
      * folder) when the panel next uses it.
      *
      * Returns whether the choices are on screen. */
-    function paintCodeStartChoices(editOn, root) {
+    function paintCodeStartChoices(editOn, runOn, root) {
         const box = document.getElementById('code-start-choices');
         if (!box) return false;
         const needed = !editOn || !root;
@@ -5367,11 +5368,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const head = document.createElement('p');
         head.className = 'text-amber-300 mb-1';
+        /* Run can change the project folder too, from inside its sandbox, so with Run on
+           "cannot change it" would not be true. Said as what each switch does instead. */
+        const editLine = runOn
+            ? 'Editing is off, so AETHER CODE does not write files itself. Run is on, so programs it runs can still change the project folder.'
+            : 'AETHER CODE can read your code but not change it. Editing is off.';
         head.textContent = editOn
             ? 'AETHER CODE may change files, but has no project folder to change them in.'
-            : root
-                ? 'AETHER CODE can read your code but not change it. Editing is off.'
-                : 'AETHER CODE can read your code but not change it. Editing is off and no project folder is set.';
+            : root ? editLine : `${editLine} No project folder is set.`;
         box.appendChild(head);
 
         const row = document.createElement('div');
