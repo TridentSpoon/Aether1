@@ -3488,8 +3488,11 @@ mod tests {
                 said("The load is low [1], and the fan was replaced last week [4]."),
             ],
         );
-        assert!(!text.contains("[4]"), "{text}");
-        assert!(text.contains("no source by that number"), "{text}");
+        // The trace line names the number it took out; the answer itself keeps none of it.
+        assert!(text.contains("replaced last week."), "{text}");
+        assert!(!text.contains("last week [4]"), "{text}");
+        assert!(text.contains("The load is low [1]"), "{text}");
+        assert!(text.contains("removed [4] -- there is no source by that number"), "{text}");
     }
 
     /// Different calls every round is the budget's business, not the repeat check's, and
