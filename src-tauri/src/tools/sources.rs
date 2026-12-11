@@ -201,15 +201,39 @@ pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
     if output.starts_with("PROPOSED (id ") {
         return output.to_string();
     }
-    match register(tool, arguments, output) {
+    tagged(register(tool, arguments, output, Reader::Companion), output)
+}
+
+/// `tag_result` for the coding panel. Its `read_file` reads the operator's project, where a
+/// relative `.md` is the repository's README or AGENTS.md rather than a note from the vault,
+/// so every file it reads is listed as the file it is.
+pub fn tag_code_result(tool: &str, arguments: &Value, output: &str) -> String {
+    tagged(register(tool, arguments, output, Reader::Code), output)
+}
+
+fn tagged(registered: Option<(usize, String)>, output: &str) -> String {
+    match registered {
         Some((n, body)) => format!("Source [{n}] -- cite it as [{n}].\n{body}"),
         None => output.to_string(),
     }
 }
 
+/// Whose tool loop a result came from, which is what decides whether a `.md` it read is a
+/// vault note.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Companion,
+    Code,
+}
+
 /// Numbers a result and the links in it, and returns its number with the output as the model
 /// should see it: each numbered link carrying its own number in front.
-fn register(tool: &str, arguments: &Value, output: &str) -> Option<(usize, String)> {
+fn register(
+    tool: &str,
+    arguments: &Value,
+    output: &str,
+    reader: Reader,
+) -> Option<(usize, String)> {
     let (kind, label, url) = match tool {
         "fetch_url" => {
             let url = string_arg(arguments, "url");
@@ -220,7 +244,7 @@ fn register(tool: &str, arguments: &Value, output: &str) -> Option<(usize, Strin
     };
     // read_file on something that is not a vault note is still a file that was read; the
     // kind only changes what the HUD prints in front of it.
-    let kind = if kind == Kind::Note && !looks_like_note(&label) {
+    let kind = if kind == Kind::Note && (reader == Reader::Code || !looks_like_note(&label)) {
         Kind::Tool
     } else {
         kind
@@ -281,7 +305,7 @@ pub fn carry(tool: &str, arguments: &Value, output: &str) {
 /// what it is: it was run for this question, only with the operator's approval in between.
 pub fn admit_carried() {
     if let Some((tool, arguments, output)) = CARRIED.with(|carried| carried.borrow_mut().take()) {
-        register(&tool, &arguments, &output);
+        register(&tool, &arguments, &output, Reader::Companion);
     }
 }
 
@@ -594,7 +618,8 @@ fn audit_citations(
 fn prose_chars(text: &str) -> usize {
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.starts_with("[HUD Alert"))
+        // The coding panel's own notices are the program talking too.
+        .filter(|line| !line.starts_with("[HUD Alert") && !line.starts_with("[AETHER CODE:"))
         .map(|line| line.chars().count())
         .sum()
 }
@@ -971,6 +996,17 @@ mod tests {
         });
         assert_eq!(out, "PROPOSED (id 4): waiting");
         assert!(sources.is_empty(), "a call that has not run found nothing");
+    }
+
+    #[test]
+    fn a_readme_the_code_panel_read_is_a_file_not_a_memory_note() {
+        let (out, sources) = on_a_turn(|| {
+            let out = tag_code_result("read_file", &json!({"path": "README.md"}), "# Aether1");
+            (out, taken())
+        });
+        assert!(out.starts_with("Source [1] -- cite it as [1]."), "{out}");
+        assert_eq!(sources[0].kind, Kind::Tool);
+        assert_eq!(sources[0].label, "File: README.md");
     }
 
     #[test]

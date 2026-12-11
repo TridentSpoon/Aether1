@@ -18,7 +18,7 @@ use crate::code_tools;
 use crate::llm::providers::{self, ChatContext, Sink};
 use crate::llm::{MemoryDb, Message};
 use crate::model_scanner::LocalApi;
-use crate::tools::protocol;
+use crate::tools::{protocol, sources};
 
 /// The conversation this panel keeps, apart from the companion's own sessions.
 ///
@@ -64,6 +64,25 @@ const ACTING_TOOL_ROUNDS: usize = 25;
 /// here is a round of somebody waiting on their own graphics card.
 const MAX_MALFORMED_RETRIES: usize = 2;
 
+/// How many times an answer that looked something up and cited none of it is sent back to
+/// be written again with its sources. Once, as the companion does (`llm::MAX_UNCITED_RETRIES`):
+/// a model that leaves its sources out twice will not put them in on the third try, and the
+/// second answer is shown with a line under it saying what it rests on.
+const MAX_UNCITED_RETRIES: usize = 1;
+
+/// What the citation rule means in this panel, on top of the companion's own wording of it.
+///
+/// The rule is the operator's: "I never want an answer invented. It must always be cited
+/// facts." Here the facts are what a file says, what a command printed and what GitHub
+/// returned, and the part that is not a claim is the code being written -- which the audit
+/// leaves alone anyway, because code is never read for citations.
+const CODE_CITATION_NOTE: &str = "In this panel your sources are the files you read, what \
+     commands printed, what GitHub returned and the house rules below. When you say what a \
+     file contains, what a build or test did, or what a repository has, put the number of \
+     the result that showed it straight after, like [3]. Code you write and the changes you \
+     suggest are not claims and need no number; what you say the existing code does is a \
+     claim and does.";
+
 /// A language tag on a fenced block that means "this is for a shell".
 ///
 /// `console` and `shell-session` are included because that is what a model trained on
@@ -87,6 +106,9 @@ pub struct CodeReply {
     /// The shell commands in it, in the order they were written, each one a single line
     /// that the terminal button types verbatim.
     pub commands: Vec<String>,
+    /// What the reply cites, by number, in the shape the companion's answers carry them
+    /// (`sources::to_json`), so the panel can link each `[n]` to what it was.
+    pub sources: serde_json::Value,
 }
 
 /// What the coding model is told it is, before anything the operator says.
@@ -134,7 +156,8 @@ pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
     };
 
     format!(
-        "{base}{capabilities}\n\nThe house rules of the codebase you are helping with:\n\n{conventions}",
+        "{base}{capabilities}\n\n{rule} {CODE_CITATION_NOTE}\n\nThe house rules of the codebase you are helping with:\n\n{conventions}",
+        rule = sources::CITATION_RULE,
         conventions = crate::code_setup::conventions()
     )
 }
@@ -346,7 +369,37 @@ pub fn ask_in_session(
     let mut history = db
         .get_messages(session_id, HISTORY_TURNS)
         .unwrap_or_default();
-    let system = system_prompt(db, os, model);
+
+    /* The citation record for this turn: what the prompt itself carries is numbered first,
+    and every result a tool returns is numbered as it comes back. The same record, audit and
+    rule as the companion's answers (#337), because the operator's rule was about Aether1's
+    answers, not one panel's: "I never want an answer invented. It must always be cited
+    facts." */
+    sources::begin();
+    sources::add(
+        sources::Kind::Live,
+        &format!("This machine runs {os}, and the coding model answering is {model}"),
+        None,
+    );
+    sources::add(
+        sources::Kind::Tool,
+        "The house rules of the codebase, in your instructions",
+        None,
+    );
+    sources::mark_baseline();
+    let system = format!(
+        "{}{}",
+        system_prompt(db, os, model),
+        sources::prompt_block()
+    );
+    /* What the conversation already vouches for, for the link audit: every link the operator
+    typed, and from each earlier answer only what it cited. See `sources::vouched`. */
+    let operator_text = history
+        .iter()
+        .map(|m| sources::vouched(&m.sender, &m.text))
+        .chain(std::iter::once(prompt.to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     // What the operator sees and what is stored: the reply with the tool calls taken out,
     // and a trace line where each one happened.
@@ -366,8 +419,9 @@ pub fn ask_in_session(
     let mut retries = 0usize;
     let mut last_asked: Option<String> = None;
     let mut repeats = 0usize;
+    let mut uncited_retries = 0usize;
 
-    for _round in 0..rounds {
+    for round_index in 0..rounds {
         // Where this round's text starts, so a round that forged a result can come back off
         // the end. The panel paints from the returned text, so dropping it here drops it
         // there; `aether1 code ask` has already printed it and says so instead.
@@ -390,13 +444,37 @@ pub fn ask_in_session(
             reasoning: providers::Reasoning::Off,
         };
 
+        /* The audit's verdicts, applied on the way to the screen as well as to the returned
+        text. An address no source gave is held until it is whole and then replaced. And a
+        round that could still be sent back for citing nothing it looked up is held
+        entirely until it cites a source, so an answer that never cites is not shown
+        before it is judged. */
+        let mut holding = sources::looked_anything_up()
+            && uncited_retries < MAX_UNCITED_RETRIES
+            && round_index + 1 < rounds;
+        let mut held = String::new();
+        let mut links = sources::LinkGate::new(&operator_text);
         let mut filter = ToolFenceFilter::new();
         let completion = {
             let mut round_sink = |delta: &str| {
                 let shown = filter.push(delta);
-                if !shown.is_empty() {
-                    visible.push_str(&shown);
-                    sink(&shown);
+                if shown.is_empty() {
+                    return;
+                }
+                visible.push_str(&shown);
+                let out = links.push(&shown);
+                if out.is_empty() {
+                    return;
+                }
+                if holding {
+                    held.push_str(&out);
+                    if sources::cites_a_source(&held) {
+                        sink(&held);
+                        held.clear();
+                        holding = false;
+                    }
+                } else {
+                    sink(&out);
                 }
             };
             let mut discard = |_: &str| {};
@@ -414,15 +492,36 @@ pub fn ask_in_session(
             }
         }?;
         let tail = filter.finish();
+        let mut released = String::new();
         if !tail.is_empty() {
             visible.push_str(&tail);
-            sink(&tail);
+            released.push_str(&links.push(&tail));
+        }
+        released.push_str(&links.finish());
+        if holding {
+            held.push_str(&released);
+        } else if !released.is_empty() {
+            sink(&released);
         }
 
         let raw = completion.text;
         let round = protocol::parse_round(&raw);
         let calls = round.calls;
         let malformed = round.malformed;
+
+        /* What was held goes out now, unless this round is about to come back off the
+        screen: an answer that is going to be sent back for citing nothing, or one that
+        wrote tool results it never asked for. */
+        if !held.is_empty() {
+            let coming_off = calls.is_empty()
+                && malformed.is_empty()
+                && (protocol::forged_results(&raw)
+                    || sources::audit(&visible[visible_before..], &operator_text).worth_retrying());
+            if !coming_off {
+                sink(&held);
+            }
+            held.clear();
+        }
 
         // The same two messages every way of going round again needs: what was asked, and
         // what the model said to it.
@@ -498,6 +597,29 @@ pub fn ask_in_session(
         }
 
         if calls.is_empty() {
+            /* The answer. If it looked something up and cites none of it, nobody reading it
+            can tell which part came from a file and which from the model, so it goes back
+            once with the reason and comes off the screen. Only this round's words are
+            judged. Not on the last round, which would end the turn on the round-budget
+            notice instead of on an answer. */
+            let answer = sources::audit(&visible[visible_before..], &operator_text);
+            if sources::looked_anything_up()
+                && answer.worth_retrying()
+                && uncited_retries < MAX_UNCITED_RETRIES
+                && round_index + 1 < rounds
+            {
+                uncited_retries += 1;
+                visible.truncate(visible_before);
+                let trace = sources::uncited_retry_trace();
+                visible.push_str(&trace);
+                sink(&trace);
+                carry(
+                    &mut history,
+                    std::mem::replace(&mut current_prompt, sources::uncited_notice()),
+                    raw,
+                );
+                continue;
+            }
             settled = true;
             break;
         }
@@ -555,10 +677,11 @@ pub fn ask_in_session(
             let trace = protocol::trace_line(call);
             visible.push_str(&trace);
             sink(&trace);
-            results.push((
-                call.tool.clone(),
-                code_tools::call(db, &call.tool, &call.arguments),
-            ));
+            // Numbered as it comes back, so the answer can say which result a fact came
+            // from. A failure is not a source: nothing was found.
+            let outcome = code_tools::call(db, &call.tool, &call.arguments)
+                .map(|output| sources::tag_code_result(&call.tool, &call.arguments, &output));
+            results.push((call.tool.clone(), outcome));
         }
 
         // The round goes into the history so the next one can see what it asked for and
@@ -585,15 +708,24 @@ pub fn ask_in_session(
         sink(&notice);
     }
 
-    let text = visible.trim().to_string();
+    // Citations to numbers that were never handed out and addresses no source gave come off,
+    // and a line goes under an answer that rests on nothing.
+    let text = sources::settled(&visible, &operator_text);
+    let cited = sources::cited_in(&text);
+    sources::taken();
 
     // Written down only once it arrived. A turn that failed halfway is not history the next
-    // question should be answered against.
+    // question should be answered against. The stored answer keeps its markers with what
+    // each one was beneath, because the numbers mean nothing next turn without them.
     let _ = db.add_message(session_id, "user", prompt);
-    let _ = db.add_message(session_id, "agent", &text);
+    let _ = db.add_message(session_id, "agent", &sources::for_storage(&text, &cited));
 
     let commands = commands_in(&text);
-    Ok(CodeReply { text, commands })
+    Ok(CodeReply {
+        text,
+        commands,
+        sources: sources::to_json(&cited),
+    })
 }
 
 /// Holds back `tool` blocks while they stream, and lets every other fenced block through.
@@ -952,6 +1084,13 @@ mod tests {
     /// One question put to a scripted model: what the operator is left with, what was
     /// streamed to them on the way, and how many times the model was asked.
     fn asked_of(replies: &[&str]) -> (String, String, usize) {
+        let (reply, streamed, asked, _) = replied(replies);
+        (reply.text, streamed, asked)
+    }
+
+    /// The whole reply, what streamed, how many rounds it took, and the database it was
+    /// stored in.
+    fn replied(replies: &[&str]) -> (CodeReply, String, usize, MemoryDb) {
         let db = db();
         let (endpoint, asked) = crate::scripted_model::saying(replies);
         let mut streamed = String::new();
@@ -967,11 +1106,17 @@ mod tests {
         )
         .expect("the scripted model answers");
         (
-            reply.text,
+            reply,
             streamed,
             asked.load(std::sync::atomic::Ordering::SeqCst),
+            db,
         )
     }
+
+    /// A look that finds something. `machine` takes no path and is on by default, so the
+    /// result is real without a file to put anywhere. With the two sources the prompt
+    /// carries ([1] this machine, [2] the house rules), its result is [3].
+    const LOOK: &str = "Looking.\n```tool\n{\"tool\": \"machine\", \"arguments\": {}}\n```";
 
     fn call(tool: &str, path: &str) -> String {
         format!(
@@ -993,6 +1138,84 @@ mod tests {
         assert!(text.contains("⚙ read_file"), "{text}");
         assert!(text.ends_with("It prints hello."), "{text}");
         assert!(!text.contains("[AETHER CODE:"), "{text}");
+    }
+
+    /// The operator's rule, here: "I never want an answer invented. It must always be cited
+    /// facts." An answer that looked something up and cites none of it goes back once, is
+    /// never shown, and the answer that cites is the one kept.
+    #[test]
+    fn an_answer_that_cites_nothing_it_looked_up_is_sent_back() {
+        let (reply, streamed, asked, _) = replied(&[
+            LOOK,
+            "This machine has plenty of memory and a fast processor, so the build will be fine.",
+            "This machine is described in its summary [3].",
+        ]);
+        assert_eq!(asked, 3);
+        assert!(!reply.text.contains("fast processor"), "{}", reply.text);
+        assert!(!streamed.contains("fast processor"), "{streamed}");
+        assert!(
+            reply.text.contains("asked to write it again"),
+            "{}",
+            reply.text
+        );
+        assert!(reply.text.contains("summary [3]."), "{}", reply.text);
+        assert_eq!(reply.sources[0]["n"], 3);
+        assert_eq!(reply.sources[0]["label"], "machine");
+    }
+
+    /// The numbers mean nothing next turn without what they were, so the stored answer
+    /// carries them beneath it -- and the returned one does not.
+    #[test]
+    fn a_cited_answer_is_stored_with_what_it_cites() {
+        let (reply, _, asked, db) = replied(&[LOOK, "It is a Linux machine [1][3]."]);
+        assert_eq!(asked, 2);
+        assert!(!reply.text.contains("Sources:"), "{}", reply.text);
+        let stored = db.get_messages("loop-test", 10).unwrap();
+        let answer = &stored.last().unwrap().text;
+        assert!(answer.contains("It is a Linux machine [1][3]."), "{answer}");
+        assert!(
+            answer.contains("Sources: [1] This machine runs Linux"),
+            "{answer}"
+        );
+        assert!(answer.contains("[3] machine"), "{answer}");
+    }
+
+    #[test]
+    fn a_citation_to_a_source_that_does_not_exist_comes_off() {
+        let (text, _, _) = asked_of(&["It prints hello [9]."]);
+        assert!(text.starts_with("It prints hello."), "{text}");
+        assert!(text.contains("removed [9]"), "{text}");
+    }
+
+    /// An address no source gave is invented however plausible it is, and it never reaches
+    /// the screen: held until it is whole, then replaced.
+    #[test]
+    fn a_link_no_source_gave_is_removed_before_it_is_shown() {
+        let (text, streamed, _) =
+            asked_of(&["The docs are at https://docs.made-up.dev/guide for this."]);
+        assert!(!text.contains("made-up.dev"), "{text}");
+        assert!(!streamed.contains("made-up.dev"), "{streamed}");
+        assert!(text.contains("link removed"), "{text}");
+    }
+
+    /// An answer that looked nothing up and is long enough to be a claim says so beneath.
+    #[test]
+    fn a_long_answer_resting_on_nothing_says_so() {
+        let long = "main.py reads its arguments, opens the configuration file it is given, \
+                    checks every key against the schema, and then writes a summary of what \
+                    it found to standard output before exiting with a status code. It takes no other input and keeps nothing.";
+        let (text, _, _) = asked_of(&[long]);
+        assert!(
+            text.contains("nothing in this answer was looked up or cited"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_carries_the_citation_rule() {
+        let prompt = system_prompt(&db(), "Linux", "m");
+        assert!(prompt.contains(sources::CITATION_RULE), "{prompt}");
+        assert!(prompt.contains(CODE_CITATION_NOTE), "{prompt}");
     }
 
     /// Out of rounds with the model still asking used to be a reply that stopped after
