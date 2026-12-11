@@ -5922,7 +5922,10 @@ document.addEventListener('DOMContentLoaded', () => {
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
-            (history || []).forEach(m => appendCodeMessage(m.sender, m.text, m.commands));
+            (history || []).forEach(m => {
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands);
+                if (msgDiv) attachSources(msgDiv, m.sources);
+            });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;
             if (saved) {
                 const controls = document.createElement('div');

@@ -1084,6 +1084,52 @@ pub fn for_storage(reply: &str, cited: &[Source]) -> String {
     format!("{}\n\nSources: {}", reply.trim_end(), legend.join("; "))
 }
 
+/// A stored reply taken apart again: the answer as it was shown, and the sources its
+/// "Sources:" line lists, in the shape `to_json` gives them. For a transcript reopened in a
+/// panel, so each `[n]` links to what it cited rather than the legend showing as text.
+///
+/// What a stored line can say is what `describe` wrote, so that is all that is read back: a
+/// note's "Memory note: " prefix, and an address in angle brackets at the end.
+pub fn from_storage(stored: &str) -> (String, Value) {
+    let Some((reply, legend)) = stored.rsplit_once("\n\nSources: ") else {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    };
+    if legend.contains('\n') {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    }
+    static ENTRY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:^|; )\[(\d+)\] ").expect("valid regex"));
+    let starts: Vec<(usize, usize, usize)> = ENTRY
+        .captures_iter(legend)
+        .filter_map(|c| {
+            let whole = c.get(0)?;
+            Some((whole.start(), whole.end(), c[1].parse().ok()?))
+        })
+        .collect();
+    if starts.first().map(|s| s.0) != Some(0) {
+        return (stored.to_string(), Value::Array(Vec::new()));
+    }
+    let mut sources = Vec::new();
+    for (i, &(_, body_start, n)) in starts.iter().enumerate() {
+        let body_end = starts.get(i + 1).map(|s| s.0).unwrap_or(legend.len());
+        let body = legend[body_start..body_end].trim();
+        let (label, url) = match body.rsplit_once(" <") {
+            Some((label, rest)) if rest.ends_with('>') => (
+                label.to_string(),
+                Some(rest.trim_end_matches('>').to_string()),
+            ),
+            _ => (body.to_string(), None),
+        };
+        let (kind, label) = match label.strip_prefix("Memory note: ") {
+            Some(note) => (Kind::Note, note.to_string()),
+            None if url.is_some() => (Kind::Link, label),
+            None => (Kind::Tool, label),
+        };
+        sources.push(json!({"n": n, "kind": kind.label(), "label": label, "url": url}));
+    }
+    (reply.to_string(), Value::Array(sources))
+}
+
 /// Fed back when an answer looked something up and then cited none of it. Says what to do
 /// rather than what went wrong, for the reason `protocol::after_training_rule` gives.
 pub fn uncited_notice() -> String {
@@ -1267,6 +1313,44 @@ mod tests {
         let cut = excerpt(&text, "The checkpoint interval is 300 seconds.", 1800);
         assert!(cut.contains("checkpoint_interval"), "{cut}");
         assert!(cut.chars().count() <= 1800 + 20, "{}", cut.chars().count());
+    }
+
+    #[test]
+    fn a_stored_reply_gives_back_its_answer_and_sources() {
+        let cited = vec![
+            Source {
+                n: 1,
+                kind: Kind::Note,
+                label: "profile.md".to_string(),
+                url: None,
+            },
+            Source {
+                n: 3,
+                kind: Kind::Link,
+                label: "Results; the final race".to_string(),
+                url: Some("https://example.org/r".to_string()),
+            },
+            Source {
+                n: 4,
+                kind: Kind::Tool,
+                label: "File: src/main.rs".to_string(),
+                url: None,
+            },
+        ];
+        let stored = for_storage("It won [3]. See [1] and [4].", &cited);
+        let (reply, sources) = from_storage(&stored);
+        assert_eq!(reply, "It won [3]. See [1] and [4].");
+        assert_eq!(sources[0]["kind"], "note");
+        assert_eq!(sources[0]["label"], "profile.md");
+        assert_eq!(sources[1]["n"], 3);
+        assert_eq!(sources[1]["label"], "Results; the final race");
+        assert_eq!(sources[1]["url"], "https://example.org/r");
+        assert_eq!(sources[2]["label"], "File: src/main.rs");
+        assert!(sources[2]["url"].is_null());
+
+        let (plain, none) = from_storage("No sources here.");
+        assert_eq!(plain, "No sources here.");
+        assert_eq!(none, json!([]));
     }
 
     #[test]
