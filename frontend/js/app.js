@@ -9931,7 +9931,12 @@ document.addEventListener('DOMContentLoaded', () => {
        it would go blank the moment the network did. */
 
     const hub = {
-        tab: 'discover',
+        /* One list by default, every source in it. The three tabs it used to open on --
+           Discover, On device, Hugging Face -- are still here as filters, because a list
+           per source cannot answer "what should I run on this machine": the answer may be
+           in any of them and nothing ranks across them. Now it is one ranked list and the
+           source is a badge on the row. */
+        tab: 'all',
         search: '',
         purpose: 'all',
         fit: 'fits',
@@ -9942,6 +9947,11 @@ document.addEventListener('DOMContentLoaded', () => {
         selected: null,
         models: [],
         installed: [],
+        /* Which source the installed rows are badged with. The server reports installed
+           models as bare names, so their provenance is a property of the server rather
+           than of the row, and `setup::Source::of_local_provider` decides it where the
+           provider key is known. */
+        installedSource: 'ollama',
         localModels: [],
         endpoint: '',
         provider: '',
@@ -10056,6 +10066,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Whether it can call a tool at all, which is what decides whether the
                 // companion running it can search the web. See setup::Entry::tools.
                 tools: !!model.tools,
+                // Where the row came from, for the badge. Sent by setup::ModelChoice;
+                // defaulted here only so an older payload cannot draw an empty badge.
+                source: model.source || 'aether1',
             });
         }
 
@@ -10076,6 +10089,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // The coding list's own recommendation, which is a separate decision from
                 // the chat one -- they are different jobs and frequently different models.
                 best_for_code: !!model.recommended,
+                source: model.source || 'aether1',
             });
         }
 
@@ -10128,6 +10142,13 @@ document.addEventListener('DOMContentLoaded', () => {
             purposes: hubLooksLikeCode(name) ? ['chat', 'code'] : [],
             runs_aether1: false,
             unknown: true,
+            /* A name the catalogue does not know, so the only thing that can be said about
+               where it came from is which server is holding it. A model pulled from the
+               Hugging Face tab keeps its `hf.co/` prefix in the name, so that case is
+               recognisable and badged for what it is rather than as the server's. */
+            source: name.toLowerCase().startsWith('hf.co/')
+                ? 'hugging_face'
+                : hub.installedSource,
         });
     }
 
@@ -10154,14 +10175,30 @@ document.addEventListener('DOMContentLoaded', () => {
                         ? (quants.find(q => q.preferred) || quants[0]).label
                         : null);
                 const pull = chosen ? `hf.co/${repo.id}:${chosen}` : null;
+                /* Whether this row knows what it weighs. A Hugging Face listing carries no
+                   size: the figure arrives with the quantisation list, which is a second
+                   request made when the row is opened. Until then `needs_gb` is 0, and on
+                   the All tab, where rows from every source are ranked against each other,
+                   a 0 read as a size makes a 30B repository the smallest model in the
+                   world and puts it above everything that genuinely fits. So the row says
+                   it does not know, and the ranking gives not-knowing a band of its own. */
+                const picked = quants && quants.find(q => q.label === chosen);
+                /* A row is sized once the quantisation in play reports what it needs, not
+                   merely once one is picked: a repository that does not report its file
+                   sizes has a quant and still no figure, and calling that known put a 0 in
+                   front of the ranking all over again. When it is known, the figures are
+                   that quantisation's, so the All tab, the Smallest and Largest sorts and
+                   the fit band all read the size the picker is showing. */
+                const sized = picked && typeof picked.needs_gb === 'number' ? picked : null;
                 return {
                     name: repo.id,
                     label: repo.id.split('/').pop(),
                     blurb: hubHfBlurb(repo),
+                    source: repo.source || 'hugging_face',
                     download: '',
-                    needs_gb: 0,
+                    needs_gb: sized ? sized.needs_gb : 0,
                     needs_vram_gb: 0,
-                    fits_on_gpu: false,
+                    fits_on_gpu: !!sized && sized.fits_on_gpu === true,
                     recommended: false,
                     installed: !!pull && installed.some(have => have.toLowerCase() === pull.toLowerCase()),
                     /* What the repository is for, as `hf::purpose` read it off the
@@ -10176,7 +10213,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     purposes: hubHfPurposes(repo),
                     // Only known once a quantisation is chosen; until then the row makes no
                     // claim about fit rather than claiming it fits.
-                    fits: hubHfFits(repo),
+                    size_unknown: !sized,
+                    fits: sized && typeof sized.fits === 'boolean' ? sized.fits : hubHfFits(repo),
                     runs_aether1: repo.tools !== 'none',
                     /* Three states, not two. `repo.tools` is 'known', 'none' or 'unknown'
                        and the detail panel has always said all three -- but the row
@@ -10280,6 +10318,79 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number(parts[1]) * (parts[2] ? Number(parts[2]) : 1);
     }
 
+    /* How well a model suits this machine, as a band rather than a score.
+
+       Fit leads, because on one list across three sources it has to: a model AETHER1
+       recommends but this card cannot hold must not outrank one that actually runs here,
+       and under the old per-tab sort it did -- `recommended` was weighted four times
+       heavier than `fits`, which was the right call when every row on screen came from the
+       same catalogue and sized against the same machine.
+
+       Three bands, not two. **A size nobody knows is its own band**, between fits and does
+       not fit. A Hugging Face row is a repository holding a dozen GGUFs between half a
+       gigabyte and thirty, so until a quantisation is chosen its memory need is genuinely
+       unknown -- and `needs_gb` is 0 there, which a numeric sort would read as the smallest
+       model in the world and put at the top. Guessing a figure for it is the fault #289 was
+       written against; so it sorts as unknown and says so on the row.
+
+       Within a band the old order still applies -- the pick for this machine, then the
+       coding pick, then what is already downloaded, then smaller first -- because that is
+       the order somebody deciding reads in. */
+    function hubFitBand(model) {
+        if (model.installed) return 0;
+        if (hubSizeUnknown(model)) return 2;
+        return model.fits ? (model.fits_on_gpu ? 0 : 1) : 3;
+    }
+
+    function hubSizeUnknown(model) {
+        /* `size_unknown` is the row saying so itself, which a Hugging Face row does until
+           its quantisation list has been fetched. The second half catches a row that
+           carries neither a size nor a verdict -- `hubHfFits` answers `true` while nothing
+           has been chosen, so the flag is what actually decides a Hugging Face row. */
+        return model.size_unknown === true
+            || (!model.needs_gb && model.fits !== true && model.fits !== false);
+    }
+
+    function hubByFit(a, b) {
+        return hubFitBand(a) - hubFitBand(b)
+            || ((a.recommended ? -3 : 0) + (a.best_for_code ? -2 : 0) + (a.installed ? -1 : 0))
+             - ((b.recommended ? -3 : 0) + (b.best_for_code ? -2 : 0) + (b.installed ? -1 : 0))
+            || (a.needs_gb || 0) - (b.needs_gb || 0)
+            || String(a.label || a.name).localeCompare(String(b.label || b.name));
+    }
+
+    /* Every source in one list.
+
+       The three tabs each answered a different question -- what does Aurora1 suggest, what
+       is already here, what is on Hugging Face -- and none of them answered the one the hub
+       is opened with: *what should I run on this machine*. That answer can be in any of the
+       three, and three lists cannot rank against each other. So this is the union, sorted
+       by fit, with the provenance each tab used to carry by position moved onto the row as a
+       badge.
+
+       `hub.models` already carries the installed flag for anything the catalogue knows, so
+       only the *unknown* installed rows are added from the device list -- taking all of them
+       would duplicate every catalogue model that happens to be downloaded.
+
+       **Hugging Face rows only join once a search has been run**, and that is deliberate
+       rather than a loose end. Those rows arrive over the network, and the tab arrangement
+       meant opening the hub never reached off this machine unless somebody chose to. Firing
+       a request at huggingface.co merely because a panel opened would change that, and this
+       program's whole posture is that egress is something the operator does on purpose. So
+       the search box reaches Hugging Face; opening the hub does not. */
+    function hubUnionRows() {
+        const rows = hub.models.slice();
+        for (const row of hubDeviceRows()) {
+            if (row.unknown) rows.push(row);
+        }
+        if (hub.hfQuery !== null) {
+            for (const row of hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose)) {
+                rows.push(row);
+            }
+        }
+        return rows;
+    }
+
     function hubVisibleRows() {
         /* The purpose filter runs here too now. It did not, and the dropdown above the
            list sat there offering "To talk to" and "To write code" over a list that
@@ -10289,7 +10400,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.tab === 'hf') {
             return hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose);
         }
-        let rows = hub.tab === 'device' ? hubDeviceRows() : hub.models.slice();
+        let rows = hub.tab === 'device'
+            ? hubDeviceRows()
+            : hub.tab === 'all'
+                ? hubUnionRows()
+                : hub.models.slice();
 
         const term = hub.search.trim().toLowerCase();
         if (term) {
@@ -10298,11 +10413,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 || (model.label || '').toLowerCase().includes(term)
                 || (model.blurb || '').toLowerCase().includes(term));
         }
+        /* A Hugging Face row on the All tab has already been through its own purpose and
+           size rules in `hubUnionRows`, and the generic ones below would undo them: the
+           purpose filter wants `'embedding'` in a list that an embedder from Hugging Face
+           leaves empty on purpose, so "Not for talking" hid exactly the rows it exists to
+           show, and the size filter wants a quantisation in a repository name that never
+           has one. So those rows pass the two generic filters untouched. */
         if (hub.purpose !== 'all') {
-            rows = rows.filter(model => (model.purposes || []).includes(hub.purpose));
+            rows = rows.filter(model => model.hf || (model.purposes || []).includes(hub.purpose));
         }
         if (hub.scale !== 'all') {
             rows = rows.filter(model => {
+                if (model.hf) return true;
                 const local = hub.localModels.find(choice => choice.name === model.name);
                 const metadata = local?.parameter_size || model.name;
                 const billions = Number((String(metadata).match(/(\d+(?:\.\d+)?)\s*[bB]/) || [])[1] || 0);
@@ -10321,8 +10443,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (fitting.length) rows = fitting;
         }
 
-        if (hub.sort === 'smallest') rows.sort((a, b) => a.needs_gb - b.needs_gb);
-        else if (hub.sort === 'largest') rows.sort((a, b) => b.needs_gb - a.needs_gb);
+        /* A size nobody knows goes last under both size sorts rather than reading as 0
+           GB, which put an unsized 30B repository at the top of Smallest. */
+        const bySize = (dir) => (a, b) =>
+            (hubSizeUnknown(a) ? 1 : 0) - (hubSizeUnknown(b) ? 1 : 0)
+            || dir * ((a.needs_gb || 0) - (b.needs_gb || 0));
+        if (hub.sort === 'smallest') rows.sort(bySize(1));
+        else if (hub.sort === 'largest') rows.sort(bySize(-1));
+        else if (hub.tab === 'all') rows.sort(hubByFit);
         else {
             // Recommended: the pick for this machine first, then what is downloaded, then
             // the rest by size -- the order somebody deciding actually reads in.
@@ -10369,6 +10497,31 @@ document.addEventListener('DOMContentLoaded', () => {
         if (lastTelemetry?.cpu?.cores) chip(String(lastTelemetry.cpu.cores), 'CPU');
     }
 
+    /* The source badge: a short word beside the name saying where the row came from.
+
+       A word rather than a picture. The hub's rows already carry up to three meta tags and
+       the picker next door documents that "a row cannot carry two badges" -- an icon set
+       would need a legend somewhere to be readable, and three letters need none. The tone
+       attribute is what gives each source its colour, so the stylesheet decides how loud
+       each one is rather than this function. */
+    const HUB_SOURCES = {
+        aether1: { text: 'A1', title: "On Aurora1's own list -- run here and written up" },
+        ollama: { text: 'OLLAMA', title: "From Ollama" },
+        lm_studio: { text: 'LM STUDIO', title: 'From an LM Studio server' },
+        hugging_face: { text: 'HF', title: 'A Hugging Face repository' },
+    };
+
+    function hubSourceBadge(source) {
+        const known = HUB_SOURCES[source];
+        if (!known) return null;
+        const badge = document.createElement('span');
+        badge.className = 'hub-source';
+        badge.dataset.source = source;
+        badge.textContent = known.text;
+        badge.title = known.title;
+        return badge;
+    }
+
     function hubRow(model) {
         const row = document.createElement('button');
         row.type = 'button';
@@ -10386,10 +10539,23 @@ document.addEventListener('DOMContentLoaded', () => {
         const body = document.createElement('span');
         body.className = 'hub-row-body';
 
+        /* Where this row came from. Carried on the row rather than implied by which tab is
+           open, which is the whole point of there being one list.
+
+           The badge is a sibling of the name rather than a child of it: the name truncates
+           with an ellipsis, and a badge inside it is the first thing a long name cuts off
+           -- which lost the badge on exactly the rows that need it, the `hf.co/owner/repo`
+           names long enough to overflow. */
+        const head = document.createElement('span');
+        head.className = 'hub-row-head';
+
         const name = document.createElement('span');
         name.className = 'hub-row-name';
         name.textContent = model.label || model.name;
-        body.appendChild(name);
+        head.appendChild(name);
+        const badge = hubSourceBadge(model.source);
+        if (badge) head.appendChild(badge);
+        body.appendChild(head);
 
         const meta = document.createElement('span');
         meta.className = 'hub-row-meta';
@@ -10442,7 +10608,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const rows = hubVisibleRows();
 
         if (title) {
-            title.textContent = hub.tab === 'device'
+            /* On the All tab a Hugging Face failure leaves a list that looks complete and
+               is not: the local rows are there and the search's half is missing. So the
+               heading says which half is missing rather than giving a plain count. */
+            title.textContent = hub.tab === 'all'
+                ? (hub.hfLoading
+                    ? 'Searching Hugging Face...'
+                    : hub.hfError
+                        ? `${rows.length} shown without Hugging Face, which did not answer`
+                        : `${rows.length} models, best fit first`)
+                : hub.tab === 'device'
                 ? `${rows.length} downloaded on this computer`
                 : hub.tab === 'hf'
                     /* "0 from Hugging Face" over a box explaining that Hugging Face
@@ -10461,7 +10636,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!rows.length) {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
-            empty.textContent = hub.tab === 'device'
+            empty.textContent = hub.tab === 'all'
+                ? (hub.hfError
+                    ? `Nothing here matches, and Hugging Face could not be searched (${hub.hfError.replace(/\.$/, '')}). Check this computer's internet connection, then search again.`
+                    : hub.search.trim()
+                    ? 'Nothing matches that search, here or on Hugging Face.'
+                    : 'No models to show yet. Start a model server on this computer, or '
+                      + 'search to look on Hugging Face.')
+                : hub.tab === 'device'
                 ? 'Nothing is downloaded yet, or no model server answered on this computer. '
                   + 'Pick one under Discover and press Download.'
                 : hub.tab === 'hf'
@@ -11014,6 +11196,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ]);
             hub.models = hubMergeCatalogues(setup, code);
             hub.installed = (setup && setup.installed_models) || [];
+            hub.installedSource = (setup && setup.installed_source) || 'ollama';
             hub.localModels = localModels || [];
             hub.endpoint = (setup && setup.endpoint) || '';
             hub.provider = (setup && setup.provider) || '';
@@ -12321,7 +12504,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // keystroke. Hugging Face is a request, so it waits for the typing to stop --
             // a search per keystroke is a dozen requests for one query and a rate limit
             // for the next person on the address.
-            if (hub.tab === 'hf') {
+            /* On All it is the same request, and typing in the box is the operator
+               choosing to look further afield -- which is the one thing that reaches off
+               this machine here. An empty box does not: clearing the search should not
+               fire a listing request at a site nobody asked about. */
+            if (hub.tab === 'hf' || (hub.tab === 'all' && hub.search.trim())) {
                 clearTimeout(hub.hfSearchTimer);
                 hub.hfSearchTimer = setTimeout(() => hubSearchHf(), 400);
             }
@@ -12335,7 +12522,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 hub.selected = null;
                 document.getElementById('hub-hf-tools-only')
                     ?.closest('label')
-                    ?.classList.toggle('hidden', hub.tab !== 'hf');
+                    ?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
                 renderHubList();
                 renderHubDetail();
                 // The first visit to the tab is the one that needs a request; after that
@@ -12350,7 +12537,8 @@ document.addEventListener('DOMContentLoaded', () => {
             renderHubList();
             renderHubDetail();
         });
-        toolsOnly?.closest('label')?.classList.add('hidden');
+        // All is the opening tab and can hold Hugging Face rows, so this starts shown.
+        toolsOnly?.closest('label')?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
         const bind = (id, key) => {
             const el = document.getElementById(id);
             el?.addEventListener('change', () => {

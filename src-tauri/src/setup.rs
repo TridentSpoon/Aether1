@@ -135,6 +135,57 @@ impl Step {
     }
 }
 
+/// Where a row in the model list came from.
+///
+/// The hub used to answer this with a tab: Discover, On device, Hugging Face. Three tabs
+/// meant three lists, and a list per source is the one arrangement that cannot answer the
+/// question somebody actually opens the hub with -- *what should I run on this machine* --
+/// because the answer may be in any of the three and nothing ranks them against each other.
+///
+/// So the tabs become one list, and the provenance each tab used to carry by position moves
+/// here, onto the row, where a badge can show it. It is a fact about a model, not a place to
+/// look for one.
+///
+/// Deliberately about **where the entry came from**, not about what will fetch it. Most of
+/// the vetted catalogue pulls through Ollama, and that does not make those rows `Ollama`
+/// ones: they are here because AETHER1 vouches for them, which is a different and stronger
+/// claim than "the registry has it". `Ollama` is for what a live look at the registry turns
+/// up *beyond* the vetted list -- which is the whole reason the badge is worth showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// On AETHER1's own shipped list: a model somebody here has run and written a blurb for.
+    Aether1,
+    /// From Ollama -- its library, or already pulled into the local server.
+    Ollama,
+    /// From an LM Studio server. Only ever reached by looking at what is installed: there is
+    /// no catalogue to browse behind it, which is why it is not a source you can discover
+    /// from.
+    LmStudio,
+    /// A Hugging Face repository, pulled with `hf.co/<repo>:<QUANT>`.
+    HuggingFace,
+}
+
+impl Source {
+    /// Which source an already-installed model should be badged with, from the key of the
+    /// server holding it.
+    ///
+    /// The installed list arrives as bare names -- the server reports nothing else -- so the
+    /// provenance of those rows is a property of the *server*, and this is the one place
+    /// that knows it. Deciding it in the panel instead would mean the browser matching
+    /// provider strings, which is how `lmstudio` ends up wearing an Ollama badge.
+    ///
+    /// Anything unrecognised is `Ollama`, because that is what `can_install_from_here` and
+    /// the whole pull path already assume about a local server, and an unfamiliar key is far
+    /// more likely to be an Ollama-compatible endpoint than a fourth kind of thing.
+    pub fn of_local_provider(provider_key: &str) -> Source {
+        match provider_key {
+            "lmstudio" => Source::LmStudio,
+            _ => Source::Ollama,
+        }
+    }
+}
+
 /// A model this machine has the memory to run, with what it is good for in plain words.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelChoice {
@@ -181,6 +232,12 @@ pub struct ModelChoice {
     /// that cannot search the web, read a file or look at the machine, however good its
     /// answers are when it is only talking.
     pub tools: bool,
+    /// Where this row came from, for the badge beside its name. See `Source`.
+    ///
+    /// Always `Aether1` for anything built from `CATALOGUE`, and not a parameter: a row
+    /// that came off the shipped list is on the shipped list, and letting a caller say
+    /// otherwise would only let the badge lie.
+    pub source: Source,
 }
 
 /// Every model the guided install offers, grouped by the memory a machine needs for it
@@ -500,6 +557,7 @@ pub fn models_for(ram_total_gb: f64, vram_gb: Option<f64>) -> Vec<ModelChoice> {
             fits_on_gpu: usable_vram.is_some_and(|room| entry.needs_vram_gb <= room),
             recommended: false,
             tools: entry.tools,
+            source: Source::Aether1,
         })
         .collect();
 
@@ -544,6 +602,10 @@ pub struct Advice {
     pub provider: Option<String>,
     /// Models that server already has.
     pub installed_models: Vec<String>,
+    /// The source to badge those with -- which server is holding them. See
+    /// `Source::of_local_provider`. `Ollama` when no server answered, where the list is
+    /// empty and the badge is moot.
+    pub installed_source: Source,
     /// True when a cloud key was found in the environment -- an alternative route, offered
     /// but never taken automatically.
     pub cloud_key_found: bool,
@@ -622,6 +684,7 @@ pub fn advise(
             crate::gpu::dedicated(gpus).and_then(|gpu| gpu.vram_gb),
         ),
         endpoint,
+        installed_source: Source::of_local_provider(provider.as_deref().unwrap_or("")),
         provider,
         installed_models,
         cloud_key_found: scan.has_cloud_key,
@@ -959,6 +1022,51 @@ mod tests {
     ///
     /// Unlike the coding catalogue there is deliberately no ordering rule here. Nothing
     /// picks by this column, so each entry states its own need.
+    /// Where a row says it came from, which is what the badge beside its name draws.
+    ///
+    /// Every catalogue row is `Aether1` and not a parameter: these are the models somebody
+    /// here has run and written a blurb for, which is a stronger claim than "the registry
+    /// has it". Most of them pull through Ollama, and that does not make them Ollama rows.
+    #[test]
+    fn a_catalogue_row_is_badged_as_aether1s_own() {
+        let choices = models_for(32.0, Some(16.0));
+        assert!(!choices.is_empty());
+        assert!(
+            choices
+                .iter()
+                .all(|choice| choice.source == Source::Aether1),
+            "the shipped list is AETHER1's own, whatever fetches it"
+        );
+    }
+
+    /// An installed model arrives as a bare name, so its provenance is the server's.
+    #[test]
+    fn an_installed_model_is_badged_with_the_server_holding_it() {
+        assert_eq!(Source::of_local_provider("ollama"), Source::Ollama);
+        assert_eq!(Source::of_local_provider("lmstudio"), Source::LmStudio);
+        assert_eq!(
+            Source::of_local_provider(""),
+            Source::Ollama,
+            "no server answered: the list is empty and the badge is moot"
+        );
+        assert_eq!(
+            Source::of_local_provider("something-else"),
+            Source::Ollama,
+            "an unfamiliar key is far likelier to be an Ollama-compatible endpoint than a \
+             fourth kind of thing, and the whole pull path already assumes so"
+        );
+    }
+
+    /// The badge is on the wire under a name the panel reads, in snake case like the rest.
+    #[test]
+    fn the_source_serialises_as_the_panel_spells_it() {
+        let json = |source| serde_json::to_string(&source).unwrap();
+        assert_eq!(json(Source::Aether1), "\"aether1\"");
+        assert_eq!(json(Source::Ollama), "\"ollama\"");
+        assert_eq!(json(Source::LmStudio), "\"lm_studio\"");
+        assert_eq!(json(Source::HuggingFace), "\"hugging_face\"");
+    }
+
     #[test]
     fn no_model_wants_more_video_memory_than_memory() {
         for Entry {
