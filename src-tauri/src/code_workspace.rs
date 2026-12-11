@@ -199,16 +199,20 @@ pub fn resolve(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
 
     // The parent is canonicalized rather than the file, so a file that does not exist yet
     // can still be judged -- and so a symlinked directory is resolved to where it really
-    // points before containment is decided.
+    // points before containment is decided. Folders that do not exist yet are what
+    // `create_file` is for, so the deepest one that does exist is what gets canonicalized,
+    // and the new ones are named on top of it.
     let Some(parent) = joined.parent() else {
         return Err(format!("{} has no parent directory", joined.display()));
     };
     let Some(name) = joined.file_name() else {
         return Err(format!("{} does not name a file", joined.display()));
     };
-    let parent = parent
-        .canonicalize()
-        .map_err(|e| format!("cannot reach {}: {e}", parent.display()))?;
+    let (existing, missing) = existing_ancestor(parent)?;
+    let mut parent = existing.clone();
+    for folder in &missing {
+        parent.push(folder);
+    }
     let resolved = parent.join(name);
 
     if !resolved.starts_with(&root) {
@@ -243,9 +247,67 @@ pub fn resolve(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
 
     // And the companion's own guard on top: the denied names and the home-directory rule
     // are answered in one place for the whole program, and a workspace does not overrule
-    // them.
-    crate::tools::fs_guard::resolve_writable(&resolved.to_string_lossy())?;
+    // them. For a path through new folders it is asked about the first new folder, whose
+    // parent exists, and then every step below it is checked against the denied names.
+    match missing.first() {
+        None => {
+            crate::tools::fs_guard::resolve_writable(&resolved.to_string_lossy())?;
+        }
+        Some(first) => {
+            crate::tools::fs_guard::resolve_writable(&existing.join(first).to_string_lossy())?;
+            let mut step = existing;
+            for part in missing
+                .iter()
+                .map(|m| m.as_os_str())
+                .chain(std::iter::once(name))
+            {
+                step.push(part);
+                if crate::tools::fs_guard::off_limits(&step) {
+                    return Err(format!(
+                        "{} is off limits: it matches Aether1's list of paths that are never touched",
+                        step.display()
+                    ));
+                }
+            }
+        }
+    }
     Ok(resolved)
+}
+
+/// The deepest folder on `path` that exists, canonicalized, and the names of the folders
+/// below it that do not exist yet, top first.
+///
+/// Only plain names may be missing: "new/../../elsewhere" cannot be judged until "new"
+/// exists, so it is refused rather than guessed at.
+fn existing_ancestor(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let mut probe = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match probe.canonicalize() {
+            Ok(dir) => {
+                if !dir.is_dir() {
+                    return Err(format!("{} is not a folder", dir.display()));
+                }
+                missing.reverse();
+                return Ok((dir, missing));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A link that points nowhere also reads as "not found". It is not a folder
+                // that can be made, and where it would lead cannot be judged.
+                if probe.symlink_metadata().is_ok() {
+                    return Err(format!("{} is a link that points nowhere", probe.display()));
+                }
+                match probe.components().next_back() {
+                    Some(std::path::Component::Normal(name)) => missing.push(name.to_owned()),
+                    _ => return Err(format!("cannot reach {}: {e}", path.display())),
+                }
+                if !probe.pop() {
+                    return Err(format!("cannot reach {}: {e}", path.display()));
+                }
+            }
+            Err(e) => return Err(format!("cannot reach {}: {e}", path.display())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------- editing
@@ -953,6 +1015,58 @@ mod tests {
             )
             .unwrap();
             assert!(again.contains("overwritten"), "{again}");
+        });
+    }
+
+    #[test]
+    fn a_new_file_can_go_in_folders_that_do_not_exist_yet() {
+        let (db, project, home) = workspace("newdirs");
+        with_home(&home, || {
+            let said = create_file(
+                &db,
+                &serde_json::json!({"path": "docs/guide/intro.md", "content": "# Intro\n"}),
+            )
+            .unwrap();
+            assert!(said.contains("created"), "{said}");
+            let written = std::fs::read_to_string(project.join("docs/guide/intro.md")).unwrap();
+            assert_eq!(written, "# Intro\n");
+        });
+    }
+
+    #[test]
+    fn new_folders_do_not_open_a_way_out_of_the_project() {
+        let (db, _project, home) = workspace("newdirsout");
+        with_home(&home, || {
+            for path in ["new/../../escaped.txt", "new/../../../etc/escaped.txt"] {
+                let err = resolve(&db, path).unwrap_err();
+                assert!(
+                    err.contains("cannot reach") || err.contains("outside the project"),
+                    "{path}: {err}"
+                );
+            }
+            assert!(!home.join("escaped.txt").exists());
+        });
+    }
+
+    #[test]
+    fn new_folders_are_held_to_the_never_touched_list() {
+        let (db, _project, home) = workspace("newdirsdenied");
+        with_home(&home, || {
+            let err = resolve(&db, "config/.ssh/id_ed25519").unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
+            let err = resolve(&db, "deploy/prod/.env").unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_points_nowhere_is_not_taken_for_a_new_folder() {
+        let (db, project, home) = workspace("newdirsdangling");
+        std::os::unix::fs::symlink(home.join("missing"), project.join("gone")).unwrap();
+        with_home(&home, || {
+            let err = resolve(&db, "gone/file.txt").unwrap_err();
+            assert!(err.contains("points nowhere"), "{err}");
         });
     }
 

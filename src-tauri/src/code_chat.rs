@@ -607,10 +607,23 @@ pub fn ask_in_session(
 /// Streaming is what makes it fiddly. A fence arrives a character at a time, so text is
 /// held back exactly as long as it might still turn out to be the start of one, and the
 /// tag cannot be judged until its line ends.
+///
+/// Inside a tool block a fence only ends it when it is outside a JSON string, the way
+/// `protocol::parse_round` reads it: a file being written can hold a code block of its
+/// own, and ending the block there showed the operator the rest of the call. And as there,
+/// when reading to that fence does not give JSON -- a quote that never closed -- the block
+/// ends at its first fence after all, and what follows it is prose again.
 #[derive(Default)]
 struct ToolFenceFilter {
     holding: String,
     swallowing: bool,
+    /// The block being swallowed, so far: kept because it may yet turn out to end at its
+    /// first fence, with prose after it.
+    block: String,
+    /// Where the scan of a block being swallowed stands, carried across deltas.
+    in_string: bool,
+    escaped: bool,
+    ticks: usize,
 }
 
 impl ToolFenceFilter {
@@ -625,14 +638,24 @@ impl ToolFenceFilter {
 
         loop {
             if self.swallowing {
-                match self.holding.find("```") {
+                match self.block_end() {
                     Some(end) => {
-                        self.holding = self.holding[end + 3..].to_string();
-                        self.swallowing = false;
+                        // The closing fence's backticks may have arrived in earlier
+                        // deltas, so they come off the block rather than off `holding`.
+                        self.block.push_str(&self.holding[..end]);
+                        let body = self.block.len() - 3;
+                        self.block.truncate(body);
+                        let rest = self.holding[end..].to_string();
+                        self.holding = match self.prose_after_first_fence() {
+                            Some(prose) => format!("{prose}```{rest}"),
+                            None => rest,
+                        };
+                        self.end_block();
                     }
                     None => {
-                        let keep = partial_fence_len(&self.holding);
-                        self.holding = self.holding[self.holding.len() - keep..].to_string();
+                        // All of it has been scanned, and the scan's state is what is kept.
+                        let scanned = std::mem::take(&mut self.holding);
+                        self.block.push_str(&scanned);
                         return visible;
                     }
                 }
@@ -672,12 +695,68 @@ impl ToolFenceFilter {
         }
     }
 
+    /// When the block does not read as JSON and has a fence before the one it was closed
+    /// at, what follows that first fence: `parse_round` ends such a block there.
+    fn prose_after_first_fence(&self) -> Option<String> {
+        let first = self.block.find("```")?;
+        (!protocol::block_reads(&self.block)).then(|| self.block[first + 3..].to_string())
+    }
+
+    fn end_block(&mut self) {
+        self.swallowing = false;
+        self.block.clear();
+        self.in_string = false;
+        self.escaped = false;
+        self.ticks = 0;
+    }
+
+    /// Scans what is held of a block being swallowed for its closing fence, and returns
+    /// where the text after that fence starts. None means the whole of it was scanned
+    /// without finding one.
+    fn block_end(&mut self) -> Option<usize> {
+        for (at, ch) in self.holding.char_indices() {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if ch == '\\' {
+                    self.escaped = true;
+                } else if ch == '"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            if ch == '`' {
+                self.ticks += 1;
+                if self.ticks == 3 {
+                    self.ticks = 0;
+                    return Some(at + 1);
+                }
+                continue;
+            }
+            self.ticks = 0;
+            if ch == '"' {
+                self.in_string = true;
+            }
+        }
+        None
+    }
+
     /// Releases whatever is still held at the end of a round. An unterminated tool block
     /// stays swallowed: half a tool call is not something to show anybody.
     fn finish(&mut self) -> String {
         if self.swallowing {
+            // Never closed outside a string. If it had a fence inside, `parse_round` ends it
+            // there, so what came after is prose to show.
+            let prose = self.prose_after_first_fence();
             self.holding.clear();
-            return String::new();
+            self.end_block();
+            return match prose {
+                Some(prose) => {
+                    let shown = self.push(&prose);
+                    shown + &self.finish()
+                }
+                None => String::new(),
+            };
         }
         std::mem::take(&mut self.holding)
     }
@@ -907,6 +986,50 @@ mod tests {
     fn code_blocks_survive_the_filter() {
         let reply = "Try this:\n\n```bash\ncargo build\n```\n\nand in Rust:\n\n```rust\nfn main() {}\n```\n";
         assert_eq!(filtered(reply), reply);
+    }
+
+    /// A file with a code block in it, being written. The fence in the content is inside a
+    /// JSON string, so it does not end the call, and none of the call reaches the screen.
+    #[test]
+    fn a_fence_inside_a_file_being_written_does_not_end_the_tool_block() {
+        for reply in [
+            "Writing the README.\n```tool\n{\"tool\": \"create_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"Run:\\n```bash\\ncargo run\\n```\\n\"}}\n```\nDone.",
+            "Writing the README.\n```tool\n{\"tool\": \"create_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"Run:\n```bash\ncargo run\n```\n\"}}\n```\nDone.",
+        ] {
+            let shown = filtered(reply);
+            assert_eq!(shown, "Writing the README.\n\nDone.", "{reply:?}");
+
+            let mut whole = ToolFenceFilter::new();
+            let mut at_once = whole.push(reply);
+            at_once.push_str(&whole.finish());
+            assert_eq!(at_once, shown);
+
+            let round = protocol::parse_round(reply);
+            assert_eq!(round.calls.len(), 1, "{:?}", round.malformed);
+        }
+    }
+
+    /// A block whose quote never closes is read by `parse_round` as ending at its first
+    /// fence, so the prose after that fence is shown, not swallowed with the block.
+    #[test]
+    fn a_block_whose_quote_never_closes_ends_at_its_first_fence() {
+        for reply in [
+            "Looking.\n```tool\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a}}\n```\nI could not read it.",
+            "Looking.\n```tool\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a}}\n```\nThen \"this\".\n```tool\n{\"tool\": \"list_dir\"}\n```\nDone.",
+        ] {
+            let shown = filtered(reply);
+            assert!(shown.starts_with("Looking.\n"), "{shown:?}");
+            assert!(!shown.contains("read_file"), "{shown:?}");
+            let round = protocol::parse_round(reply);
+            assert_eq!(round.malformed.len(), 1, "{reply:?}");
+            if reply.contains("list_dir") {
+                assert!(shown.contains("Then \"this\"."), "{shown:?}");
+                assert!(!shown.contains("list_dir"), "{shown:?}");
+                assert!(shown.trim_end().ends_with("Done."), "{shown:?}");
+            } else {
+                assert!(shown.contains("I could not read it."), "{shown:?}");
+            }
+        }
     }
 
     #[test]
