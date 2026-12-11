@@ -195,7 +195,7 @@ impl Authority {
 /// How old somebody is, as far as the companion needs to know -- set by the owner in
 /// Household, and `Adult` for everybody until they do.
 ///
-/// Trident's design, in his words: conversations are *"Private to each with moderation for
+/// Trident's design, in their words: conversations are *"Private to each with moderation for
 /// child accounts and "breaches in rules" be flagged for teenager accounts"*, and checking
 /// *"should always be done for child and teen accounts even if a local model needs to be
 /// spun up"*. So:

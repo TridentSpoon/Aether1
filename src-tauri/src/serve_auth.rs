@@ -1398,7 +1398,7 @@ mod tests {
         let (hash_file, devices_file) = temp_paths("identify_says_whose");
         let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
         let mine = auth.add_device("my phone", DeviceOwner::Owner).unwrap();
-        let hers = auth
+        let theirs = auth
             .add_device("Millie's tablet", DeviceOwner::Member("m1".to_string()))
             .unwrap();
         let screen = auth
@@ -1407,7 +1407,7 @@ mod tests {
 
         assert_eq!(auth.identify(&mine).unwrap().owner, DeviceOwner::Owner);
         assert_eq!(
-            auth.identify(&hers).unwrap().owner,
+            auth.identify(&theirs).unwrap().owner,
             DeviceOwner::Member("m1".to_string())
         );
         assert_eq!(auth.identify(&screen).unwrap().owner, DeviceOwner::Shared);
@@ -2249,14 +2249,14 @@ mod tests {
         // A socket is opened with a ticket and no token, so the ticket is the only thing that
         // can say whose the socket is. Without this a member's socket is the owner's.
         let store = TicketStore::new();
-        let hers = TicketHolder {
+        let theirs = TicketHolder {
             owner: DeviceOwner::Member("m1".to_string()),
             label: "Millie's tablet".to_string(),
         };
         let ticket = store
-            .mint_for(Some(hers.clone()))
+            .mint_for(Some(theirs.clone()))
             .expect("a ticket to mint");
-        assert_eq!(store.redeem(&ticket), Redeemed::Accepted(Some(hers)));
+        assert_eq!(store.redeem(&ticket), Redeemed::Accepted(Some(theirs)));
         assert_eq!(store.redeem(&ticket), Redeemed::Refused, "and only once");
     }
 

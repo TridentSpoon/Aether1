@@ -1,6 +1,6 @@
 //! House rules for child and teen accounts.
 //!
-//! Trident's design, in his words. Conversations are *"Private to each with moderation for
+//! Trident's design, in their words. Conversations are *"Private to each with moderation for
 //! child accounts and "breaches in rules" be flagged for teenager accounts"*. Then, shown
 //! the plan: *"Build it that way but checking should always be done for child and teen
 //! accounts even if a local model needs to be spun up"*.

@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn each_space_has_its_own_vault_and_the_owner_keeps_hers() {
+    fn each_space_has_its_own_vault_and_the_owner_keeps_theirs() {
         let db = temp_db("vaults");
         assert_eq!(Space::Owner.vault_root(&db), None);
         let millie = Space::Member("m1f".into()).vault_root(&db).unwrap();
