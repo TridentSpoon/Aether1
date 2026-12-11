@@ -166,6 +166,9 @@
                     <button class="theme-mode-btn hud-slideout-action" data-theme-mode="solar" role="menuitem">☀️ Daylight</button>
                     <button class="theme-mode-btn hud-slideout-action" data-theme-mode="eclipse" role="menuitem">🌙 Midnight</button>
                     <button class="theme-mode-btn hud-slideout-action" data-theme-mode="cyberpunk" role="menuitem">⚡ Cyberpunk</button>
+                    <button class="theme-mode-btn hud-slideout-action" data-theme-mode="goth" role="menuitem">🦇 Goth</button>
+                    <button class="theme-mode-btn hud-slideout-action" data-theme-mode="steampunk" role="menuitem">⚙️ Steampunk</button>
+                    <button class="theme-mode-btn hud-slideout-action" data-theme-mode="retro" role="menuitem">📼 Retro</button>
                 </div>
             </div>
         </div>
@@ -1554,10 +1557,13 @@
             </section>
 
             <!-- SECTION: HOUSEHOLD -- who lives here.
-                 The list is the household's, not a permission screen: a name, and one line
-                 saying what that person may do. The authority is shown and not offered as a
-                 control, because there are exactly two values and the upper one is the
-                 machine; see src-tauri/src/members.rs. -->
+                 The list is the household's: a name, one line saying what that person may
+                 do, and one control that changes it. That control makes an admin and never
+                 an owner: what the owner has that an admin does not is deciding who lives
+                 here, and a button that handed that away as a side effect would be making a
+                 decision of its own. It does take an owner back down, because a row a
+                 request has raised must be one this pane can undo. See
+                 src-tauri/src/members.rs. -->
             <section class="settings-pane" data-settings-section="household">
                 <div class="settings-pane-head">
                     <h3 class="settings-pane-title">&#127968; Household</h3>
@@ -1585,10 +1591,19 @@
                     </div>
                     <p class="profile-card-hint">
                         Somebody added here can talk to it and keeps their own conversations
-                        and memories. They approve nothing: a proposal raised in their
-                        conversation waits for you. Removing somebody leaves what they wrote
-                        alone &mdash; it is their access that goes, not their words &mdash;
-                        and their devices drop to approving nothing with them.
+                        and memories. They approve nothing to begin with: a proposal raised
+                        in their conversation waits for an admin.
+                        <strong>Make them an admin</strong> gives you a second pair of hands
+                        on the machine &mdash; they can say yes to what the companion has
+                        just asked about, from their own device, and they can change its
+                        settings, which includes turning the sandbox off. Make somebody an
+                        admin because you would let them use this machine as you do.
+                        <strong>Who lives here stays yours alone</strong>: adding somebody,
+                        removing somebody, making another admin, saying whose a device is
+                        and revoking one are the owner&rsquo;s, so an admin can never hand
+                        the house on. Removing somebody leaves what they wrote alone &mdash;
+                        it is their access that goes, not their words &mdash; and their
+                        devices drop to approving nothing with them.
                     </p>
                 </div>
 
@@ -1688,8 +1703,9 @@
                     <div class="border border-slate-600/40 rounded-md p-4 space-y-3">
                         <!-- A theme is a mode first. The mode decides the chrome -- Daylight and
                              Midnight are flat window shells, Cyberpunk keeps the scanlines,
-                             brackets and neon -- and it decides how much of the palette is
-                             yours. Mode selector on the left, colour options on the right. -->
+                             brackets and neon, and Goth, Steampunk and Retro are flat shells
+                             with a character of their own -- and it decides how much of the
+                             palette is yours. Mode selector on the left, colours on the right. -->
                         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                             <!-- LEFT COLUMN: MODE SELECTOR -->
                             <div class="space-y-1.5">
@@ -1699,6 +1715,9 @@
                                     <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="solar">&#9728;&#65039; Daylight</button>
                                     <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="eclipse">&#127769; Midnight</button>
                                     <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="cyberpunk">&#9889; Cyberpunk</button>
+                                    <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="goth">&#129415; Goth</button>
+                                    <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="steampunk">&#9881;&#65039; Steampunk</button>
+                                    <button class="theme-mode-btn cyber-btn text-[10px] leading-tight py-1.5 px-1 justify-center" data-theme-mode="retro">&#128252; Retro</button>
                                 </div>
                                 <p id="theme-mode-note" class="text-[10px] font-mono text-slate-400 leading-snug"></p>
                                 <!-- Only filled while the desktop is being followed: which of

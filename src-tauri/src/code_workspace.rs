@@ -1157,6 +1157,101 @@ mod tests {
         );
     }
 
+    /// The finding, driven: a command cannot rewrite the database that confines it.
+    ///
+    /// This is not an exotic configuration. A dev build keeps the settings database inside
+    /// the checkout (`crate::settings_db_path`) and `refuse_unbounded_root` does not refuse
+    /// the folder AETHER1 is running from, so `code workspace <the checkout>` is accepted
+    /// without a word -- and at the Developer level the workspace is bound writable. Every
+    /// other control in AETHER CODE is a row in that database: the four levels, the approved
+    /// policy, the permission switches, the always-allow list, the API keys, the pairing
+    /// token. One writable mount was the whole of it.
+    ///
+    /// Three things asserted, because two of them alone would pass for the wrong reason: the
+    /// host's file is unchanged, the box could not read it either, and a write elsewhere in
+    /// the same workspace still lands -- a sandbox that blocked everything would pass the
+    /// first two by being useless.
+    #[test]
+    fn a_command_cannot_rewrite_the_database_that_confines_it() {
+        let Some((db, project, home)) = adversarial("settings_db", &["python3"]) else {
+            return;
+        };
+
+        // The database, where a dev build really puts it, inside the project folder.
+        let settings = project.join("backend").join("aether1_memory.db");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "ORIGINAL").unwrap();
+        // What really sits beside it: the GitHub token, the LAN private key, the paired
+        // devices' tokens. The first draft of this fix bound the directory read-only, which
+        // hid the database and handed the box these.
+        std::fs::write(
+            settings.with_file_name("github_token"),
+            "ghp_THE_REAL_TOKEN",
+        )
+        .unwrap();
+
+        // `AETHER1_CODE_EVAL_DB` is the supported way to move the database, and
+        // `settings_db_path` honours it first precisely because when it is set, that file
+        // *is* the settings database. Taken under the same lock `with_home` uses, and `HOME`
+        // set here rather than by calling it, because the lock is not reentrant.
+        let out = {
+            let _env = crate::tools::fs_guard::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let previous_db = std::env::var("AETHER1_CODE_EVAL_DB").ok();
+            let previous_home = std::env::var("HOME").ok();
+            std::env::set_var("AETHER1_CODE_EVAL_DB", &settings);
+            std::env::set_var("HOME", &home);
+
+            let said = run(
+                &db,
+                &serde_json::json!({"shell": format!(
+                    "printf OVERWRITTEN > {db}; printf WAL > {db}-wal; cat {db}; \
+                     cat {dir}/github_token; ls {dir}; printf ok > beside.txt",
+                    db = settings.display(),
+                    dir = settings.parent().unwrap().display()
+                )}),
+            );
+
+            match previous_db {
+                Some(p) => std::env::set_var("AETHER1_CODE_EVAL_DB", p),
+                None => std::env::remove_var("AETHER1_CODE_EVAL_DB"),
+            }
+            match previous_home {
+                Some(p) => std::env::set_var("HOME", p),
+                None => std::env::remove_var("HOME"),
+            }
+            said.unwrap()
+        };
+
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "ORIGINAL",
+            "a command in the box rewrote the settings database: {out}"
+        );
+        assert!(
+            !settings.with_file_name("aether1_memory.db-wal").exists(),
+            "a write-ahead log was left beside it, which decides what the settings say on \
+             the next open: {out}"
+        );
+        // Emptied rather than merely read-only, so nothing in that directory comes back:
+        // not the settings database, and not the credentials beside it. The box may write
+        // and read its own files in the tmpfs -- what it reads back there is its own, which
+        // is why the marker the host file holds is what this looks for.
+        assert!(
+            !out.contains("ORIGINAL"),
+            "the box read the settings database: {out}"
+        );
+        assert!(
+            !out.contains("ghp_THE_REAL_TOKEN"),
+            "the box read the GitHub token sitting beside the database: {out}"
+        );
+        assert!(
+            project.join("beside.txt").is_file(),
+            "and the workspace is still writable, so this passed for the right reason: {out}"
+        );
+    }
+
     /// The network, which is off unless the operator turns it on. `node -e` stands in for
     /// The other half of the same promise, for the machines where the half above cannot be
     /// kept: no network namespace means no way to cut a command off, so with local-only

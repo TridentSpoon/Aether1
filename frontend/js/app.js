@@ -1526,37 +1526,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     /* The named palettes, built from the preset list rather than from markup.
-       What a swatch *does* depends on the mode, which is the whole of the change here:
-       in Cyberpunk it is the palette, ground included; in Daylight and Midnight it is the
-       two accents, worn on the shell those modes were designed with. The two flat presets
-       are not offered as swatches -- they are what those modes already are, which is what
-       the mode buttons above and the reset button below already say. */
+       What a swatch *does* depends on where it came from:
+
+         - a palette drawn for this shell (Steampunk's brass, pewter, orichalcum, emerald)
+           brings its ground as well as its accents, because the ground is part of the
+           drawing -- pewter wants a cool charcoal and emerald a green-black, and either of
+           them on walnut is the wrong machine;
+         - a palette borrowed from Cyberpunk hands over its two accents only, worn on the
+           shell you are already in.
+
+       In Cyberpunk itself every swatch is the whole palette, which is the same rule: there
+       they are all its own. */
     function renderThemePalette(theme) {
         const grid = document.getElementById('theme-palette-grid');
         if (!grid) return;
         const accentOnly = Aether1Theme.groundIsFixed(theme.mode);
-        const list = Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk');
-        if (accentOnly) {
-            // The mode's own accents belong in the row too, or the palette it ships with is
-            // the one thing you cannot pick.
-            const own = Aether1Theme.preset(theme.mode);
-            if (own) list.unshift(own);
-        }
+        // Its own first, then the borrowable ones. A mode's own palettes are the answer to
+        // "what does this shell look like"; the rest are a question about accents.
+        const list = (accentOnly ? Aether1Theme.presetsFor(theme.mode) : [])
+            .concat(Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk'));
         grid.innerHTML = '';
         list.forEach((p) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'theme-palette-btn';
             btn.dataset.colorTheme = p.id;
-            btn.title = accentOnly
-                ? `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`
-                : `${p.label}: the whole palette, background included`;
+            const isOwn = p.mode === theme.mode;
+            btn.title = (!accentOnly || isOwn)
+                ? `${p.label}: the whole palette, background included`
+                : `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`;
             const bars = document.createElement('span');
             bars.className = 'theme-palette-bars';
             bars.setAttribute('aria-hidden', 'true');
             // In accent mode the ground bar is the mode's own, not the preset's, so the
             // swatch shows what pressing it would actually paint.
-            const ground = accentOnly ? theme.colours.background : p.background;
+            const ground = (!accentOnly || isOwn) ? p.background : theme.colours.background;
             [ground, p.main, p.highlight].forEach((hex) => {
                 const bar = document.createElement('span');
                 bar.className = 'theme-palette-bar';
@@ -1576,7 +1580,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.appendChild(label);
             btn.addEventListener('click', () => {
                 voiceEngine.playSFX('click');
-                paintTheme(accentOnly ? Aether1Theme.setAccents(p.id) : Aether1Theme.setPreset(p.id));
+                paintTheme((!accentOnly || isOwn) ? Aether1Theme.setPreset(p.id) : Aether1Theme.setAccents(p.id));
             });
             grid.appendChild(btn);
         });
@@ -1658,17 +1662,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const groundNote = document.getElementById('theme-ground-note');
         if (groundNote) {
-            groundNote.textContent = accentOnly
-                ? `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`
-                : '';
+            const family = accentOnly ? Aether1Theme.presetsFor(theme.mode).length : 0;
+            groundNote.textContent = !accentOnly
+                ? ''
+                : family > 1
+                    /* A shell with several drawn colourways: the ground still is not a
+                       colour you mix, but it is not one fixed colour either. */
+                    ? `${Aether1Theme.MODE_LABELS[theme.mode]} comes in ${family} colourways, each with the page it was drawn on. The accents are yours on any of them, and Depth below moves how dark that page sits.`
+                    : `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`;
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 
@@ -1684,9 +1693,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // palette is simply untouched, which is worth saying instead.
             themeEntryMeta.textContent = !named
                 ? 'Colours of your own'
-                : named.id === theme.mode
+                : named.id === Aether1Theme.DEFAULT_PRESET[theme.mode]
                     ? 'As it was designed'
-                    : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
+                    /* One of the shell's other drawn colourways: its name is the whole
+                       answer, because it is this shell and not a borrowing. */
+                    : named.mode === theme.mode
+                        ? named.label
+                        : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
         }
         const painted = Aether1Theme.variablesFor(theme.mode, theme.colours);
         [['main', '--neon-cyan'], ['mid', '--neon-blue'], ['highlight', '--neon-purple']].forEach(([name, variable]) => {
@@ -3175,7 +3188,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const what = `Approving ${tool}`;
         return caller.kind === 'shared'
             ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
-            : `${what} is the owner's to do; ${caller.name} can ask, and the owner approves it.`;
+            : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
     }
 
     async function toolsApi(path, options) {
@@ -3318,12 +3331,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!card.isConnected) return;
             const allowed = mayApprove();
             approveBtn.classList.toggle('hidden', !allowed);
-            // The promise is about a tool and only the approver can make it.
+            // The promise is about a tool and belongs to whoever may approve at all, which
+            // is an admin as well as the owner.
             always.classList.toggle('hidden', !allowed);
             notAllowed.classList.toggle('hidden', allowed);
             notAllowed.textContent = allowed
                 ? ''
-                : (callerState && callerState.refusal)
+                : callerState
                     ? members_refusalFor(callerState, action.tool)
                     : 'Working out what this screen may do…';
         };
@@ -7066,6 +7080,11 @@ document.addEventListener('DOMContentLoaded', () => {
        cannot be spelled differently in two of them. Both fail closed. */
     const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
     const mayApprove = () => !!(callerState && callerState.may_approve);
+    /* Who lives here is the owner's alone, and it is the only thing an admin may not do.
+       Read as its own bit rather than from `mayWriteSettings`, which an admin now has: a
+       pane that drew the Household buttons from that would offer an admin four controls
+       that answer 403. Fails closed like the other two. */
+    const mayChangeHousehold = () => !!(callerState && callerState.may_change_household);
 
     /* The household, cached, because the device list draws a menu of names for every row
        and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
@@ -7130,16 +7149,17 @@ document.addEventListener('DOMContentLoaded', () => {
        reading a list of their own family wants to decipher. */
     function authorityWords(authority, isOwner) {
         if (isOwner) return 'sets this machine up, and approves what it does';
-        // Reachable by a request and by nothing a person can tap, and the list still has
-        // to say it truthfully if a database holds one. See src-tauri/src/members.rs.
+        // A second owner is reachable by a request and by nothing a person can tap, and the
+        // list still has to say it truthfully if a database holds one.
         if (authority === 'owner') return 'can approve things and change settings';
+        if (authority === 'admin') return 'admin \u2014 approves what the companion asks, and can change this machine';
         return 'talks to it, and keeps their own conversations and memories';
     }
 
     function renderHousehold(members) {
         if (!householdListEl) return;
         householdListEl.replaceChildren();
-        const mayEdit = mayWriteSettings();
+        const mayEdit = mayChangeHousehold();
 
         (members || []).forEach(member => {
             const isOwner = member.id === 'owner';
@@ -7210,6 +7230,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 });
 
+                /* The switch this pane did not have.
+                 *
+                 * One button with two directions rather than a menu of authorities,
+                 * because there are two values a person can be put at from here and the
+                 * third -- a second owner -- is deliberately not among them: it is also a
+                 * second person who can turn the sandbox off. See the comment on
+                 * `set_member_authority` in server.rs.
+                 *
+                 * Three labels and not two, because a second owner that a request has
+                 * made is a row this pane must be able to undo. Drawing nothing there was
+                 * the first attempt and it was a dead end: the one authority the interface
+                 * cannot create would have been the one authority it cannot take back,
+                 * and the owner would have had to send a request to fix a row they could
+                 * see. Every direction this button goes is downward or sideways; none of
+                 * them makes an owner.
+                 */
+                const AUTHORITY_SWITCH = {
+                    owner: { label: 'Make them a member again', to: 'member',
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things, to change this machine's settings, and to decide who lives here.` },
+                    admin: { label: 'Stop them being an admin', to: 'member',
+                        ask: name => `Stop ${name} being an admin? They go back to talking to it and keeping their own conversations; anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Make them an admin', to: 'admin',
+                        // Said as what it does and what it does not, both, because the
+                        // thing people fear about this button is the thing it does not do.
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks and to change this machine's settings, which includes turning the sandbox off. Who lives here stays yours alone.` },
+                };
+                const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
+                const authority = document.createElement('button');
+                authority.type = 'button';
+                authority.className = 'cyber-btn text-[10px] py-1 px-2';
+                authority.dataset.memberAuthority = member.id;
+                authority.textContent = step.label;
+                authority.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(step.ask(member.name))) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/authority', 'member_authority_rust',
+                            { id: member.id, authority: step.to });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(authority);
+
                 buttons.append(rename, remove);
                 row.appendChild(buttons);
             }
@@ -7223,9 +7289,11 @@ document.addEventListener('DOMContentLoaded', () => {
             householdListEl.appendChild(empty);
         }
 
-        // Somebody who cannot write settings cannot add or remove a member either, and the
+        // Somebody who may not decide who lives here cannot add or remove a member, and the
         // honest thing is to say so where the buttons would have been rather than let them
-        // press one and collect a 403. The sentence is the backend's own.
+        // press one and collect a 403. The sentence is the backend's own. Note this now
+        // catches an *admin* too, who may change every setting on the machine and still may
+        // not add somebody to the house.
         const canAdd = mayEdit;
         if (householdAddName) householdAddName.disabled = !canAdd;
         if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
@@ -7235,7 +7303,12 @@ document.addEventListener('DOMContentLoaded', () => {
         // this screen is did not come back -- which fails closed, so the pane has to say
         // that rather than leave an owner looking at a list with no buttons and no reason.
         householdSays(callerState
-            ? (callerState.refusal || '')
+            // An admin has no `refusal` -- nothing about *changing the machine* refuses
+            // them -- so the household refusal is worded here, where the distinction
+            // between running the machine and deciding who runs it lives.
+            ? (callerState.may_write_settings
+                ? 'Who lives here is the owner\u2019s to decide. You can change everything else about this machine.'
+                : (callerState.refusal || ''))
             : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
     }
 
@@ -7254,11 +7327,21 @@ document.addEventListener('DOMContentLoaded', () => {
             : callerState.kind === 'member'
                 ? `This screen is ${name}'s.`
                 : `This screen is ${name}, which belongs to nobody in particular.`;
-        const may = callerState.may_write_settings
+        /* Ordered from the top of the ladder down, and read from the bit that is true of
+           exactly that rung. `may_write_settings` was the first branch while it meant "the
+           owner"; the moment an admin had it too, an admin's screen said "You approve what
+           the machine does", which is the owner's sentence and says nothing about the one
+           thing she is refused. Driven, not reasoned about -- it read correctly in every
+           test and wrongly on her phone. */
+        const may = callerState.may_change_household
             ? 'You approve what the machine does.'
             : callerState.kind === 'shared'
                 ? 'It can talk and it approves nothing — that is deliberate.'
-                : 'It can talk, and anything that changes the machine waits for the owner.';
+                : callerState.may_write_settings
+                    // An admin, told what they can do before what they cannot: the first
+                    // half is why they were given the rung.
+                    ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
+                    : 'It can talk, and anything that changes the machine waits for the owner.';
         householdWhoamiEl.textContent = `${whose} ${may}`;
     }
 
