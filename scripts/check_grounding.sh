@@ -51,7 +51,7 @@ grep -q 'crate::tools::sources::tag_result' "$ENGINE" ||
         "to it as invented. Wrap the crate::tools::run(...) call in tool_loop."
 
 # 4. Every way out of the tool loop is audited, and so is the answer without tools.
-grep -q 'text: crate::tools::sources::settled(&text, operator_text)' "$ENGINE" ||
+grep -q 'let text = crate::tools::sources::settled(&text, operator_text);' "$ENGINE" ||
     fail "the tool loop's done() no longer settles the answer through sources::settled." \
         "Every return from tool_loop goes through done(); it is the one place the audit" \
         "covers all of them, the failures included."
@@ -115,6 +115,20 @@ done
 grep -q 'attachSources(replyDiv, reply.sources)' "$APP" ||
     fail "the coding panel no longer draws the sources under a reply." \
         "Call attachSources(replyDiv, reply.sources) in sendCodeChat."
+
+# 9. A real number after a sentence its source does not say is still an invention. Each
+#    cited sentence is read against its source by a model on this machine -- never a cloud
+#    one, which is the operator's call: "Model calls are fine on local models."
+grep -q 'crate::tools::support::check(&text' "$ENGINE" ||
+    fail "the companion's answers are no longer checked sentence by sentence against their sources." \
+        "See tools/support.rs and the done() closure in tool_loop."
+grep -q 'crate::tools::support::check(&text' "$CODE" ||
+    fail "the coding panel's answers are no longer checked sentence by sentence against their sources." \
+        "See tools/support.rs and the end of ask_in_session."
+grep -q 'Provider::Ollama => LocalApi::Native' src-tauri/src/tools/support.rs &&
+    grep -q '_ => return None,' src-tauri/src/tools/support.rs ||
+    fail "tools/support.rs may now pick a model that is not local for the check." \
+        "Only Ollama and LM Studio count; anything else falls back to a model found on this machine."
 
 if [ "$status" -eq 0 ]; then
     echo "Answers in chat and in the coding panel are numbered against their sources, audited on every way out, and shown with what they cite."

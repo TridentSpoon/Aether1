@@ -24,7 +24,7 @@
 // nothing is numbered and the tool output passes through untouched.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
@@ -103,6 +103,10 @@ struct Ledger {
     /// How many sources were in place before any tool ran -- the readings and the primed
     /// notes. Anything past this was looked up during the turn.
     baseline: usize,
+    /// What each looked-up source said, by number, so that a sentence citing it can be
+    /// checked against it (see `claims_in` and `tools::support`). A search's links share
+    /// the text of the search they came from.
+    texts: BTreeMap<usize, String>,
 }
 
 thread_local! {
@@ -255,6 +259,7 @@ fn register(
         label
     };
     let n = add(kind, &label, url.as_deref())?;
+    keep_text(n, output);
 
     let mut body = String::with_capacity(output.len() + 64);
     let mut numbered = 0usize;
@@ -265,6 +270,7 @@ fn register(
         if whole_line_url && numbered < MAX_LINKS_PER_RESULT {
             let title = result_title(previous).unwrap_or_else(|| trimmed.to_string());
             if let Some(link) = add(Kind::Link, &title, Some(trimmed)) {
+                keep_text(link, output);
                 numbered += 1;
                 let indent = &line[..line.len() - line.trim_start().len()];
                 body.push_str(&format!("{indent}[{link}] {trimmed}\n"));
@@ -286,6 +292,23 @@ fn register(
         }
     });
     Some((n, body.trim_end().to_string()))
+}
+
+/// The most of one source's text kept for checking. A whole file can be long, and the check
+/// only ever reads a few windows of it (see `excerpt`).
+const MAX_KEPT_TEXT: usize = 64 * 1024;
+
+fn keep_text(n: usize, output: &str) {
+    let mut end = output.len().min(MAX_KEPT_TEXT);
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    with_ledger(|ledger| {
+        ledger
+            .texts
+            .entry(n)
+            .or_insert_with(|| output[..end].to_string());
+    });
 }
 
 thread_local! {
@@ -855,6 +878,195 @@ pub fn citations_in(reply: &str) -> Vec<usize> {
     seen
 }
 
+/// The most sentences of one answer that are checked against their sources. A long answer
+/// gets its first few checked rather than a wait proportional to its length.
+pub const MAX_CLAIMS: usize = 8;
+
+/// How much of one source a claim carries to the check, in characters.
+const EXCERPT_CHARS: usize = 1800;
+
+/// One sentence of an answer, and what it cites that this turn kept the text of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// The sentence with its citation markers taken out.
+    pub sentence: String,
+    /// Each cited source with text, by number, as the part of it the check reads.
+    pub cited: Vec<(usize, String)>,
+}
+
+/// The sentences of an answer that cite something looked up this turn, in order, at most
+/// `MAX_CLAIMS` of them.
+///
+/// A sentence citing only what the prompt carried (the readings, a primed note) is not
+/// here: there is no text kept for it to be checked against. Code is never a claim.
+pub fn claims_in(reply: &str) -> Vec<Claim> {
+    let texts = with_ledger(|ledger| ledger.texts.clone()).unwrap_or_default();
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    let mut claims = Vec::new();
+    for sentence in sentences(&prose_only(reply)) {
+        let cited: Vec<(usize, String)> = citations_in(&sentence)
+            .into_iter()
+            .filter_map(|n| texts.get(&n).map(|text| (n, text)))
+            .map(|(n, text)| (n, excerpt(text, &sentence, EXCERPT_CHARS)))
+            .collect();
+        if cited.is_empty() {
+            continue;
+        }
+        let bare = without_markers(&sentence);
+        if bare.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+            continue;
+        }
+        claims.push(Claim {
+            sentence: bare,
+            cited,
+        });
+        if claims.len() == MAX_CLAIMS {
+            break;
+        }
+    }
+    claims
+}
+
+/// The answer with its fenced blocks taken out. Inline code stays, because a sentence that
+/// names `main.rs` is still one sentence, and `citations_in` already skips what is inside it.
+fn prose_only(reply: &str) -> String {
+    pieces(reply)
+        .into_iter()
+        .map(|(is_code, piece)| {
+            if is_code && piece.trim_start().starts_with("```") {
+                "\n"
+            } else {
+                piece
+            }
+        })
+        .collect()
+}
+
+/// Sentences, split at a full stop, question or exclamation mark followed by a space, and at
+/// line breaks. A sentence that is only citation markers -- "It won. [3]" -- belongs to the
+/// one before it.
+fn sentences(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            push_sentence(&mut out, &mut current);
+            continue;
+        }
+        current.push(ch);
+        if matches!(ch, '.' | '?' | '!') && chars.peek().is_none_or(|next| next.is_whitespace()) {
+            push_sentence(&mut out, &mut current);
+        }
+    }
+    push_sentence(&mut out, &mut current);
+    out
+}
+
+fn push_sentence(out: &mut Vec<String>, current: &mut String) {
+    let sentence = std::mem::take(current);
+    let sentence = sentence.trim();
+    if sentence.is_empty() {
+        return;
+    }
+    let only_markers = without_markers(sentence)
+        .chars()
+        .all(|c| !c.is_alphanumeric());
+    match out.last_mut() {
+        Some(previous) if only_markers => {
+            previous.push(' ');
+            previous.push_str(sentence);
+        }
+        _ => out.push(sentence.to_string()),
+    }
+}
+
+/// A sentence with its citation markers, and the space in front of each, taken out.
+fn without_markers(sentence: &str) -> String {
+    let mut out = String::with_capacity(sentence.len());
+    let mut last = 0;
+    for (span, _) in citation_spans(sentence) {
+        out.push_str(sentence[last..span.start].trim_end_matches(' '));
+        last = span.end;
+    }
+    out.push_str(&sentence[last..]);
+    out.trim().to_string()
+}
+
+/// The part of a source a claim is checked against: all of it when it is short, and
+/// otherwise the stretches that share the most words with the sentence, in the order they
+/// appear in the source.
+///
+/// A file can run to thousands of lines and a small local model reads a few hundred words
+/// well, so the check is handed the windows the sentence is most likely to be about rather
+/// than the top of the file.
+pub fn excerpt(text: &str, sentence: &str, budget: usize) -> String {
+    if text.chars().count() <= budget {
+        return text.trim().to_string();
+    }
+    let words: BTreeSet<String> = content_words(sentence);
+    // Windows of whole lines, about a sixth of the budget each.
+    let window = (budget / 6).max(80);
+    let mut windows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if !current.is_empty() && current.chars().count() + line.chars().count() > window {
+            windows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() {
+        windows.push(current);
+    }
+    let mut scored: Vec<(usize, usize)> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (content_words(w).intersection(&words).count(), i))
+        .collect();
+    // Most shared words first; among equals, earlier in the source first.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    for (_, i) in scored {
+        let len = windows[i].chars().count();
+        if used + len > budget && !chosen.is_empty() {
+            continue;
+        }
+        chosen.push(i);
+        used += len;
+        if used >= budget {
+            break;
+        }
+    }
+    chosen.sort_unstable();
+    let parts: Vec<String> = chosen
+        .iter()
+        .map(|&i| {
+            let w = &windows[i];
+            if w.chars().count() > budget {
+                w.chars().take(budget).collect()
+            } else {
+                w.clone()
+            }
+        })
+        .collect();
+    parts.join("\n…\n")
+}
+
+/// The words in a stretch of text that say what it is about: lower-cased, four letters or
+/// more, so "the", "and" and "was" do not make every window look relevant.
+fn content_words(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .collect()
+}
+
 /// The reply as the transcript keeps it: its citations, and under them what each one was.
 ///
 /// The numbers are per turn, so a stored `[2]` means nothing next turn without its legend --
@@ -1007,6 +1219,54 @@ mod tests {
         assert!(out.starts_with("Source [1] -- cite it as [1]."), "{out}");
         assert_eq!(sources[0].kind, Kind::Tool);
         assert_eq!(sources[0].label, "File: README.md");
+    }
+
+    #[test]
+    fn a_sentence_citing_a_looked_up_source_is_a_claim_with_its_text() {
+        let claims = on_a_turn(|| {
+            add(Kind::Live, "Live host telemetry", None);
+            mark_baseline();
+            tag_result(
+                "read_file",
+                &json!({"path": "/home/t/app/Cargo.toml"}),
+                "[package]\nname = \"aether1\"\nversion = \"0.4.2\"",
+            );
+            claims_in(
+                "The crate is called aether1 [2]. It runs on Linux [1].\n\n\
+                 ```toml\nversion = \"9\" [2]\n```\nIts version is 0.4.2. [2]",
+            )
+        });
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert_eq!(claims[0].sentence, "The crate is called aether1.");
+        assert_eq!(claims[0].cited[0].0, 2);
+        assert!(claims[0].cited[0].1.contains("name = \"aether1\""));
+        // The marker after the full stop belongs to the sentence before it.
+        assert_eq!(claims[1].sentence, "Its version is 0.4.2.");
+    }
+
+    #[test]
+    fn with_nothing_looked_up_there_is_nothing_to_check() {
+        let claims = on_a_turn(|| {
+            add(Kind::Live, "Live host telemetry", None);
+            mark_baseline();
+            claims_in("It runs on Linux [1].")
+        });
+        assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn a_long_source_is_cut_to_the_part_the_sentence_is_about() {
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!("line {i} of filler about nothing in particular\n"));
+        }
+        text.push_str("fn checkpoint_interval() -> u64 { 300 }\n");
+        for i in 0..400 {
+            text.push_str(&format!("more filler {i}\n"));
+        }
+        let cut = excerpt(&text, "The checkpoint interval is 300 seconds.", 1800);
+        assert!(cut.contains("checkpoint_interval"), "{cut}");
+        assert!(cut.chars().count() <= 1800 + 20, "{}", cut.chars().count());
     }
 
     #[test]

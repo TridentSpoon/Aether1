@@ -24,6 +24,7 @@ pub mod protocol;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
+pub mod support;
 pub(crate) mod update;
 mod web_guard;
 
