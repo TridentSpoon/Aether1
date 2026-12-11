@@ -176,7 +176,7 @@ pub fn parse_round(text: &str) -> Round {
 
     while let Some(start) = rest.find(&format!("{FENCE}{TOOL_TAG}")) {
         let after_tag = &rest[start + FENCE.len() + TOOL_TAG.len()..];
-        let Some(end) = after_tag.find(FENCE) else {
+        let Some(first) = after_tag.find(FENCE) else {
             // An unterminated block is the one case that is usually not the model's fault:
             // a stream cut off mid-call looks exactly like this. Reported all the same,
             // because the operator's question still went unanswered.
@@ -185,10 +185,18 @@ pub fn parse_round(text: &str) -> Round {
                 .push("a `tool` block was never closed, so the call was not read".to_string());
             break;
         };
+        // A fence inside the JSON is part of a string, not the end of the block: a file
+        // being written that holds a code block of its own (a README, a Rust doc comment)
+        // has one. The first fence is still the end whenever reading to the later one
+        // would not give a call, so a block whose quotes do not balance cannot swallow
+        // the prose after it.
+        let end = fence_outside_strings(after_tag)
+            .filter(|&end| end != first && read_block(&after_tag[..end]).is_ok())
+            .unwrap_or(first);
         let body = &after_tag[..end];
         rest = &after_tag[end + FENCE.len()..];
 
-        let parsed = match serde_json::from_str::<Value>(body.trim()) {
+        let parsed = match read_block(body) {
             Ok(parsed) => parsed,
             Err(e) => {
                 // The parser's own message, which names the position: more use to a model
@@ -215,6 +223,80 @@ pub fn parse_round(text: &str) -> Round {
     }
 
     round
+}
+
+/// Reads the JSON in a `tool` block.
+///
+/// A model writing a file into a call puts the file in a JSON string, and a model that
+/// writes the newlines in it as newlines rather than as `\n` has written JSON that every
+/// parser refuses. Small local models do this most of the time when the file is longer
+/// than a line, so a block that does not parse is read again with the raw newlines,
+/// tabs and other control characters inside its strings escaped. That changes nothing
+/// a parser would have accepted, and nothing outside a string.
+fn read_block(body: &str) -> Result<Value, serde_json::Error> {
+    let body = body.trim();
+    serde_json::from_str::<Value>(body).or_else(|first| match escape_raw_controls(body) {
+        Some(repaired) => serde_json::from_str::<Value>(&repaired).map_err(|_| first),
+        None => Err(first),
+    })
+}
+
+/// `text` with the control characters inside its JSON strings escaped, or None when there
+/// were none to escape.
+fn escape_raw_controls(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut changed = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            } else if (ch as u32) < 0x20 {
+                changed = true;
+                match ch {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push_str(&format!("\\u{:04x}", other as u32)),
+                }
+                continue;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+    }
+    changed.then_some(out)
+}
+
+/// Where the first fence in `text` that is not inside a JSON string starts, reading
+/// `text` as the inside of a `tool` block.
+fn fence_outside_strings(text: &str) -> Option<usize> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (at, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+        } else if text[at..].starts_with(FENCE) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// One call recovered from text that was never meant to be read as a call, with the span
@@ -794,6 +876,61 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool, "read_file");
         assert_eq!(calls[0].arguments, json!({"path": "/etc/hostname"}));
+    }
+
+    #[test]
+    fn a_file_written_with_real_newlines_in_its_content_is_still_a_call() {
+        let text = "Writing it.\n```tool\n{\"tool\": \"create_file\", \"arguments\": {\"path\": \"src/a.rs\", \"content\": \"fn main() {\n\tprintln!(\\\"hi\\\");\n}\n\"}}\n```\n";
+        let round = parse_round(text);
+        assert!(round.malformed.is_empty(), "{:?}", round.malformed);
+        assert_eq!(round.calls.len(), 1);
+        assert_eq!(
+            round.calls[0].arguments["content"],
+            json!("fn main() {\n\tprintln!(\"hi\");\n}\n")
+        );
+    }
+
+    #[test]
+    fn a_fence_inside_the_content_does_not_end_the_call() {
+        let text = "```tool\n{\"tool\": \"create_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"Run:\\n```bash\\ncargo run\\n```\\n\"}}\n```\nDone.";
+        let round = parse_round(text);
+        assert!(round.malformed.is_empty(), "{:?}", round.malformed);
+        assert_eq!(round.calls.len(), 1);
+        assert_eq!(
+            round.calls[0].arguments["content"],
+            json!("Run:\n```bash\ncargo run\n```\n")
+        );
+    }
+
+    #[test]
+    fn a_fence_inside_content_with_real_newlines_does_not_end_the_call_either() {
+        let text = "```tool\n{\"tool\": \"create_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"Run:\n```bash\ncargo run\n```\n\"}}\n```";
+        let round = parse_round(text);
+        assert!(round.malformed.is_empty(), "{:?}", round.malformed);
+        assert_eq!(
+            round.calls[0].arguments["content"],
+            json!("Run:\n```bash\ncargo run\n```\n")
+        );
+    }
+
+    #[test]
+    fn a_block_whose_quotes_do_not_balance_still_ends_at_its_own_fence() {
+        // The stray quote would put the scan inside a string until the next quote, which is
+        // in the prose -- the block ends at its own fence, and the next call is still read.
+        let text = "```tool\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a}}\n```\nThen \"this\".\n```tool\n{\"tool\": \"list_files\"}\n```";
+        let round = parse_round(text);
+        assert_eq!(round.malformed.len(), 1, "{:?}", round.malformed);
+        assert_eq!(round.calls.len(), 1);
+        assert_eq!(round.calls[0].tool, "list_files");
+    }
+
+    #[test]
+    fn control_characters_outside_strings_are_left_alone() {
+        assert_eq!(escape_raw_controls("{\n\"a\": 1\n}"), None);
+        assert_eq!(
+            escape_raw_controls("{\"a\": \"x\ny\"}").as_deref(),
+            Some("{\"a\": \"x\\ny\"}")
+        );
     }
 
     #[test]

@@ -153,6 +153,13 @@ const DENIED_NAMES: &[&str] = &[
     "consolehost_history.txt",
 ];
 
+/// Whether `path` is on the list of paths that are never read or written, judged by its
+/// spelling alone. For a caller that has already resolved the path and has to check a
+/// part of it that does not exist yet.
+pub fn off_limits(path: &Path) -> bool {
+    denied(path)
+}
+
 fn denied(path: &Path) -> bool {
     // A trailing slash so "/.ssh/" matches the directory itself as well as its contents.
     let as_text = format!("{}/", paths::comparable(path));
