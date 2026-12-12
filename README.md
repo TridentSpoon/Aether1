@@ -1199,12 +1199,26 @@ instead of updating. One install by hand gets a machine onto the signed track.
 <http://localhost:8378> — the development flow, and the fallback if the native
 webview misbehaves. It listens on this machine only.
 
-That default matters: reaching 127.0.0.1 already means being a process on this machine, so
-loopback mode needs no password of its own -- the operating system is the password.
+It still asks for a key. Every program on this machine can reach 127.0.0.1, so without one
+any of them could change your settings through the server, sandbox switch included. The key
+is made the first time the server runs and kept in `backend/serve_local_token`, readable by
+you alone. You never type it: `start.sh` opens `backend/serve_local_open.html`, which hands
+the key to the browser, and opening that file again is how another tab gets in. Delete
+`serve_local_token` to make a new key; every open tab then has to be opened that way again.
+
+A script talking to the server sends the key, and for anything that changes something, the
+page's origin too, which every browser sends on its own:
+
+```bash
+curl -X POST http://localhost:8378/api/settings \
+  -H "Authorization: Bearer $(cat backend/serve_local_token)" \
+  -H "Origin: http://localhost:8378" \
+  -H "Content-Type: application/json" -d '{...}'
+```
 
 `aether1 --serve --lan` opens it to your whole network, for the case where you genuinely
-want the HUD on your phone or another machine in the house. Unlike loopback mode, this
-*does* need a password, and every device that gets in carries a token of its own.
+want the HUD on your phone or another machine in the house. Every device that gets in there
+carries a token of its own, which it gets by pairing.
 
 From the window, **Settings → Network & Remote → Pair a device** is the short way: it puts
 this machine on the network, shows a QR code and the address for the other device, and a

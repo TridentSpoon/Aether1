@@ -102,6 +102,27 @@ function apiFetch(path, options) {
         });
 }
 
+/* A clip the server synthesized, as something an `<audio>` element can play.
+ *
+ * The server hands back a path under `/api/audio`, which is behind the token like every other
+ * route. A media element cannot attach a header to the request it makes, so pointing one at
+ * that path is a 401 on any server that asks for a token -- every `--lan` server always, and
+ * loopback now too. So the clip is fetched here, through `apiFetch` and its credential, and
+ * played from a blob URL, which is this page's own origin and needs no header at all.
+ *
+ * Resolves to null when there is no clip or it could not be fetched; callers already treat
+ * a missing URL as "nothing to play". */
+async function apiAudioUrl(path) {
+    if (!path) return null;
+    try {
+        const response = await apiFetch(path);
+        if (!response.ok) return null;
+        return URL.createObjectURL(await response.blob());
+    } catch (e) {
+        return null;
+    }
+}
+
 /* The credential for the `/ws/*` routes. Not the same one: a socket is opened with a
  * single-use ticket, bought with the device token at `/api/ws-ticket`, so a handshake that
  * ends up in a log is worth nothing a minute later. It travels as a WebSocket subprotocol
@@ -4235,7 +4256,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const audioUrl = IS_TAURI
                 ? (autoSpeak ? await synthesizeSpeechUrl(data.greeting, data.voice) : null)
-                : (data.audio_url ? API_BASE + data.audio_url : null);
+                : await apiAudioUrl(data.audio_url);
             updateAgentNameDisplay(data.name);
 
             if (data.name.includes("R.E.D.")) { applyAvatar('red'); applyThemePreset('red'); }
@@ -9060,7 +9081,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const resp = await apiFetch('/api/voice/test', { method: 'POST' });
                 if (!resp.ok) throw new Error(`voice test failed: ${resp.status}`);
                 report = await resp.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
 
             renderVoiceAttempts(report.attempts);
@@ -9945,7 +9966,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
                 report = await response.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
             renderVoiceAttempts(report.attempts);
             if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
@@ -13874,7 +13895,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             if (!resp.ok) throw new Error(`tts request failed: ${resp.status}`);
             const data = await resp.json();
-            return data.audio_url ? API_BASE + data.audio_url : null;
+            return apiAudioUrl(data.audio_url);
         } catch (e) {
             console.warn('TTS synthesis failed', e);
             showVoiceFailedCard(e);

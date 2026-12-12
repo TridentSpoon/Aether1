@@ -40,7 +40,11 @@ if not errorlevel 1 (
     del "!PORT_CHECK_FILE!" >nul 2>&1
     if "!PORT_IS_OPEN!"=="0" (
         echo AETHER1 is already running on http://localhost:8378 -- reopening the HUD.
-        start http://localhost:8378
+        if exist "%~dp0backend\serve_local_open.html" (
+            start "" "%~dp0backend\serve_local_open.html"
+        ) else (
+            start http://localhost:8378
+        )
         exit /b 0
     )
 )
@@ -173,8 +177,16 @@ if errorlevel 1 (
     )
 )
 
+REM --- Opened through backend\serve_local_open.html rather than at its address: the server
+REM     asks for this computer's key now, and that page hands the key to the browser in the
+REM     address's fragment, which no server sees. The server writes it as it starts; without
+REM     it the plain address opens and the HUD says how to get the key.
 echo Opening Holographic Cyberpunk HUD...
-start http://localhost:8378
+if exist "%~dp0backend\serve_local_open.html" (
+    start "" "%~dp0backend\serve_local_open.html"
+) else (
+    start http://localhost:8378
+)
 
 echo ======================================================================
 echo AETHER1 is active. Close the "AETHER1 Server" window to stop it.
