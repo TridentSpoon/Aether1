@@ -957,6 +957,16 @@ static ACCESS_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Watching or listening, which no tool here can do, so a claim of it is untrue whatever
+/// else the turn looked up: fetching some other page does not make "I watched the video"
+/// true.
+static WATCHED_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\bI(?:'ve|’ve| have)?\s+(?:just\s+|now\s+|already\s+)?(?:watched|listened\s+to)\b",
+    )
+    .unwrap()
+});
+
 /// The operator saying, in the chat, that they give the model access.
 static GRANTING_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
@@ -997,7 +1007,7 @@ fn false_claim(reply: &str, looked_up: bool, prompt: &str) -> Option<Claim> {
     if GRANTING_RE.is_match(prompt) && ACCESS_RE.is_match(&prose) {
         return Some(Claim::Access);
     }
-    if !looked_up && LOOKED_RE.is_match(&prose) {
+    if WATCHED_RE.is_match(&prose) || (!looked_up && LOOKED_RE.is_match(&prose)) {
         return Some(Claim::Looked);
     }
     None
@@ -1806,6 +1816,11 @@ mod tests {
         assert_eq!(
             false_claim("I checked main.rs [3].", true, "look at main.rs"),
             None
+        );
+        // No tool watches anything, so another result does not make this true.
+        assert_eq!(
+            false_claim("I've watched the video you provided.", true, "x"),
+            Some(Claim::Looked)
         );
         assert_eq!(
             false_claim("I checked main.rs.", false, "look at main.rs"),
