@@ -1716,8 +1716,10 @@ mod tests {
         let (reply, _, asked, _) = replied(&[
             "Let me look.\n```bash\nmachine {}\n```",
             "This machine runs Linux [3].",
+            // The local check of that sentence against what it cites.
+            "1: YES",
         ]);
-        assert_eq!(asked, 2);
+        assert_eq!(asked, 3);
         assert!(reply.text.contains("⚙ machine"), "{}", reply.text);
         assert!(reply.commands.is_empty(), "{:?}", reply.commands);
         assert!(!reply.text.contains("```bash"), "{}", reply.text);
