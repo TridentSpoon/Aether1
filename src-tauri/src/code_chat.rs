@@ -212,11 +212,11 @@ fn tool_instructions(db: &MemoryDb, catalog: &[&'static str]) -> String {
                 "The project folder is {}. Paths you give are relative to it.",
                 root.display()
             ),
-            Err(_) => format!(
-                "No project folder is set yet, so file changes and commands will refuse \
-                 until the operator sets one with \"Choose folder...\" at the top of this panel \
-                 or in Settings. Tell them that is the button, if they want a change made."
-            ),
+            Err(_) => "No project folder is set yet, so file changes and commands will refuse \
+                       until the operator sets one with \"Choose folder...\" at the top of this \
+                       panel or in Settings. Tell them that is the button, if they want a change \
+                       made."
+                .to_string(),
         };
         let mut available = Vec::new();
         if can_edit {
