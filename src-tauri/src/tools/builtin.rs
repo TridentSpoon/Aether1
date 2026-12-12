@@ -542,7 +542,8 @@ impl Tool for FetchUrl {
 
         /* Redirects are followed here rather than by the client, so that each hop is put
         to the same questions as the first: is it http or https, is it somewhere on the web
-        rather than on this machine, and does local-only mode allow it. Left to the client,
+        rather than on this machine, does local-only mode allow it, and -- once web pages
+        have been read this turn -- is a new site one the operator could have expected. Left to the client,
         a public page could answer "302, go to http://localhost:8378/..." and be obeyed. */
         let mut url = url.to_string();
         let mut hops = 0;
@@ -583,6 +584,12 @@ impl Tool for FetchUrl {
                     "{url} was still redirecting after {MAX_REDIRECTS} hops, so the page was \
                      not fetched"
                 ));
+            }
+            // A hop to another site is put to the question the first address was, because
+            // a redirect is a page asking for an address -- see `web_guard`.
+            if let Some(refusal) = super::web_guard::redirect_needs_asking(ctx, &url, next.as_str())
+            {
+                return Err(refusal);
             }
             url = next.to_string();
         };
