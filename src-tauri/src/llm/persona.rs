@@ -732,6 +732,16 @@ impl Persona {
             grant that matters is `use_connector`, which is mutating, is proposed every
             time, and can never be pre-approved as a whole. */
             "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
         const READS_FILES: &[&str] = &[
             "read_file",
@@ -768,6 +778,16 @@ impl Persona {
             grant that matters is `use_connector`, which is mutating, is proposed every
             time, and can never be pre-approved as a whole. */
             "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
         /// What the two machine-facing personas share: the file tools, plus the two that
         /// answer "what is this machine doing" -- the process table, and the Windows event
@@ -804,6 +824,16 @@ impl Persona {
             grant that matters is `use_connector`, which is mutating, is proposed every
             time, and can never be pre-approved as a whole. */
             "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
 
         match self {
