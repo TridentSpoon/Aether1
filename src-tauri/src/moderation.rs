@@ -255,7 +255,7 @@ pub fn judge(checker: &Checker, rules: &[String], message: &str) -> Verdict {
 /// running, then -- because checking is always done for these accounts -- a local server
 /// started now and waited for. Never a cloud model, at any step.
 pub fn find_checker(engine: &LlmEngine) -> Result<Checker, String> {
-    if let Some(checker) = engine.local_checker().or_else(support::any_local_checker) {
+    if let Some(checker) = answering(engine.local_checker()).or_else(support::any_local_checker) {
         return Ok(checker);
     }
     if crate::model_scanner::scan_all().has_local_provider {
@@ -282,6 +282,17 @@ pub fn find_checker(engine: &LlmEngine) -> Result<Checker, String> {
         "a local model server was started but no model answered -- download one under The Brain"
             .to_string(),
     )
+}
+
+/// The companion's own model, but only when its server is answering right now.
+///
+/// The companion's settings say which model it uses, not whether that model is running.
+/// Taken on the settings' word, an Ollama that had stopped was handed back as the checker,
+/// every question to it failed, and every message was held: the server was never started,
+/// though starting one is exactly what "even if a local model needs to be spun up" asks
+/// for. Found by driving the app with the model server stopped.
+fn answering(own: Option<Checker>) -> Option<Checker> {
+    own.filter(|checker| crate::model_scanner::models_at(&checker.endpoint).is_some())
 }
 
 /// What a child is told when their message broke a house rule.
@@ -376,7 +387,7 @@ pub fn prompt_for_current(db: &MemoryDb) -> &'static str {
 /// What Household shows about checking: the rules, and which local model would check now,
 /// if one is running.
 pub fn status(engine: &LlmEngine) -> serde_json::Value {
-    let checker = engine.local_checker().or_else(support::any_local_checker);
+    let checker = answering(engine.local_checker()).or_else(support::any_local_checker);
     serde_json::json!({
         "rules": house_rules(engine.db()),
         "default_rules": DEFAULT_RULES,
@@ -403,6 +414,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         MemoryDb::open(dir.join("aether1_memory.db")).expect("a database")
+    }
+
+    #[test]
+    fn the_companions_model_is_not_the_checker_while_its_server_is_down() {
+        // A port nothing listens on: the companion's model as the settings name it, with
+        // its server stopped. Passed over, so the search goes on to a running server and
+        // then to starting one, instead of asking a server that is not there.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let stopped = Checker {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            api: LocalApi::Native,
+            model: "llama3.2:1b".to_string(),
+        };
+        assert_eq!(answering(Some(stopped)), None);
+        assert_eq!(answering(None), None);
     }
 
     fn scripted(reply: &str) -> (Checker, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
