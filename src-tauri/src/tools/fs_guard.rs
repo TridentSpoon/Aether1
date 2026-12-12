@@ -102,6 +102,9 @@ const DENIED_FRAGMENTS: &[&str] = &[
     "/.config/google-chrome/",
     "/.config/chromium/",
     "/.config/bravesoftware/",
+    // Aurora's own browser profile (src/browser), which holds whatever the operator signs
+    // in to inside her window.
+    "/companion-browser-profile/",
     "/etc/shadow",
     "/etc/gshadow",
     "/etc/sudoers",
@@ -645,6 +648,8 @@ mod tests {
             "/home/t/.local/share/keyrings/login.keyring",
             "/home/t/.mozilla/firefox/x.default/logins.json",
             "/home/t/.config/chromium/Default/Cookies",
+            "/home/t/.local/share/aether1/companion-browser-profile/Default/Cookies",
+            "C:\\Users\\t\\AppData\\Local\\Aether1\\companion-browser-profile\\Default\\Login Data",
             "/home/t/.local/share/fish/fish_history",
             "/home/t/Documents/passwords.kdbx",
             "/home/t/.local/share/aether1/backend/serve_peers.json",

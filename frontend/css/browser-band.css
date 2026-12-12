@@ -1,0 +1,59 @@
+/* The band for Aurora's own browser (src-tauri/src/browser): shown only while her window is
+   open, so the operator can see where she is and take the window over or stop it. Kept to
+   one line at the top of the stage, above everything else, because its job is to be seen. */
+.browser-band:not(.hidden) {
+    display: flex;
+}
+.browser-band {
+    position: fixed;
+    top: 0.5rem;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    align-items: center;
+    gap: 0.6rem;
+    max-width: min(46rem, calc(100vw - 2rem));
+    padding: 0.4rem 0.6rem 0.4rem 0.8rem;
+    border: 1px solid rgba(34, 211, 238, 0.55);
+    border-radius: 0.5rem;
+    background: rgba(8, 15, 28, 0.92);
+    color: #e2e8f0;
+    font-size: 0.8rem;
+    box-shadow: 0 0 18px rgba(34, 211, 238, 0.25);
+}
+.browser-band.browser-band-taken {
+    border-color: rgba(251, 191, 36, 0.7);
+    box-shadow: 0 0 18px rgba(251, 191, 36, 0.25);
+}
+.browser-band-dot {
+    width: 0.55rem;
+    height: 0.55rem;
+    flex: none;
+    border-radius: 50%;
+    background: #22d3ee;
+}
+.browser-band-taken .browser-band-dot {
+    background: #fbbf24;
+}
+.browser-band-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.browser-band button {
+    flex: none;
+    padding: 0.2rem 0.55rem;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    border-radius: 0.35rem;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+.browser-band button:hover {
+    border-color: #22d3ee;
+}
+.browser-band button.browser-band-stop:hover {
+    border-color: #f87171;
+    color: #fecaca;
+}

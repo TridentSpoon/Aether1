@@ -480,6 +480,10 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
+        .route("/api/browser/status", get(browser_status))
+        .route("/api/browser/take-over", post(browser_take_over))
+        .route("/api/browser/stop", post(browser_stop))
+        .route("/api/browser/sites", post(browser_allow_site))
         .route(
             "/api/persona/access",
             get(persona_access).post(set_persona_access),
@@ -1667,6 +1671,74 @@ async fn set_always_allowed(
     }
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// Aurora's browser holds the owner's logins, so what it is showing, and the controls on
+/// it, belong to whoever may approve -- the same people its cards go to. Anybody else is
+/// told it is closed rather than shown where it is.
+fn browser_caller(caller: &members::Caller, action: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_approve() {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, members::refusal(caller, action)))
+    }
+}
+
+async fn browser_status(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<crate::browser::Status> {
+    if browser_caller(&caller, "Seeing Aurora's browser").is_err() {
+        return Json(crate::browser::Status::default());
+    }
+    Json(commands::browser_status(&state.engine))
+}
+
+#[derive(Deserialize)]
+struct BrowserTakeOverRequest {
+    taken: bool,
+}
+
+async fn browser_take_over(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<BrowserTakeOverRequest>,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    browser_caller(&caller, "Taking over Aurora's browser")?;
+    Ok(Json(commands::browser_take_over(&state.engine, req.taken)))
+}
+
+async fn browser_stop(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    browser_caller(&caller, "Stopping Aurora's browser")?;
+    // Closing waits a few seconds for the browser to go, which is not for the runtime's
+    // own threads.
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::browser_stop(&engine))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct BrowserSiteRequest {
+    site: String,
+    allowed: bool,
+}
+
+async fn browser_allow_site(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<BrowserSiteRequest>,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    // A standing yes for a site, given once for every time after -- the same kind of
+    // answer as always-allow, and held back from the same people.
+    browser_caller(&caller, "Letting Aurora use a site without asking")?;
+    commands::browser_allow_site(&state.engine, &req.site, req.allowed)
+        .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 

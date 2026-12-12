@@ -4774,3 +4774,32 @@ pub fn child_note(
     let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
     vault_note(engine, name)
 }
+
+/// What the band for Aurora's browser shows: whether it is open, where, and whether the
+/// operator has it.
+pub fn browser_status(engine: &LlmEngine) -> crate::browser::Status {
+    crate::browser::COMPANION.status(engine.db())
+}
+
+/// The operator takes the browser window, or hands it back. While it is theirs, every
+/// action Aurora asks for is refused.
+pub fn browser_take_over(engine: &LlmEngine, taken: bool) -> crate::browser::Status {
+    crate::browser::COMPANION.set_taken_over(taken);
+    browser_status(engine)
+}
+
+/// Closes Aurora's browser.
+pub fn browser_stop(engine: &LlmEngine) -> crate::browser::Status {
+    crate::browser::COMPANION.stop();
+    browser_status(engine)
+}
+
+/// Puts a site on the list Aurora may use without asking, or takes it off.
+pub fn browser_allow_site(
+    engine: &LlmEngine,
+    site: &str,
+    allowed: bool,
+) -> Result<crate::browser::Status, String> {
+    crate::browser::set_site_allowed(engine.db(), site, allowed)?;
+    Ok(browser_status(engine))
+}

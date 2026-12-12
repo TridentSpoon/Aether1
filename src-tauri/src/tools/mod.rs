@@ -12,6 +12,7 @@
 // entire basis of the safety model, so it is part of the tool's declaration rather than
 // something the caller decides per call.
 
+pub mod browser;
 pub(crate) mod builtin;
 pub mod connectors;
 pub mod consent;
@@ -376,6 +377,10 @@ pub fn registry() -> &'static Registry {
             // Somebody else's tool, run inside the sandbox. Mutating whatever it does, and
             // never pre-approvable as a whole -- see its own `always_allowable`.
             Box::new(connectors::UseConnector),
+            // Aurora's own browser window. Mutating, and never pre-approvable as a whole:
+            // the operator allows it per site, from the band in the HUD -- see its
+            // `pre_approved`.
+            Box::new(browser::Browser),
         ] {
             registry
                 .register(tool)
@@ -781,6 +786,12 @@ mod tests {
             vec![
                 "append_note",
                 "archive_note",
+                /* Aurora's own browser window, signed in to whatever the operator signed in
+                to there, so a click can send, buy or delete. Asked about every time except
+                on a site the operator put on their list from the band in the HUD, and only
+                in the owner's own conversations -- `Tool::pre_approved` again, never the
+                always-allow list. See tools/browser.rs. */
+                "browser",
                 /* It replaces the running program with a newer build of itself and
                 restarts it, which is the most far-reaching change in this list and the
                 only one whose side effect is that the conversation asking for it ends.
