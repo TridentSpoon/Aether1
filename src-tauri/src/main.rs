@@ -1943,6 +1943,18 @@ fn code_run_approved_rust(
     commands::code_run_approved(&engine, &command, remember_similar)
 }
 
+/// Makes ~/Projects/<name> and makes it the AETHER CODE project folder.
+#[tauri::command(async)]
+fn code_new_project_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<String, String> {
+    commands::code_new_project(&engine, &name)
+}
+
+/// Where an approved command runs, and the line To terminal types to run it there too.
+#[tauri::command(async)]
+fn code_run_folder_rust(engine: tauri::State<LlmEngine>, command: String) -> serde_json::Value {
+    commands::code_run_folder(&engine, &command)
+}
+
 #[tauri::command(async)]
 fn code_chat_history_rust(
     engine: tauri::State<LlmEngine>,
@@ -4251,6 +4263,8 @@ fn main() {
             task_seat_choices_rust,
             set_task_model_rust,
             code_run_approved_rust,
+            code_run_folder_rust,
+            code_new_project_rust,
             code_engine_run_rust,
             code_chat_history_rust,
             code_chat_clear_rust,

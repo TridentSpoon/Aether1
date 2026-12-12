@@ -5561,6 +5561,16 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         row.appendChild(choose);
 
+        if (IS_TAURI) {
+            const fresh = document.createElement('button');
+            fresh.type = 'button';
+            fresh.className = 'cyber-btn text-[10px] py-1 px-2';
+            fresh.textContent = 'New project...';
+            fresh.title = 'Make a new folder under ~/Projects and make it the project folder';
+            fresh.addEventListener('click', () => document.getElementById('btn-code-new-project')?.click());
+            row.appendChild(fresh);
+        }
+
         const typed = document.createElement('button');
         typed.type = 'button';
         typed.className = 'text-slate-500 hover:text-cyan-300 text-[10px]';
@@ -5586,6 +5596,60 @@ document.addEventListener('DOMContentLoaded', () => {
         box.classList.remove('hidden');
         return true;
     }
+
+    /* New project...: Trident keeps coding projects in ~/Projects ("I like coding projects
+       to live in the ~\projects folder"), so a new one is made there by name and becomes
+       the project folder straight away. Nothing else changes: Edit stays as it was. */
+    (function initCodeNewProject() {
+        const button = document.getElementById('btn-code-new-project');
+        const panel = document.getElementById('code-new-project');
+        if (!button || !panel || !IS_TAURI) return;
+        button.classList.remove('hidden');
+        button.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            if (!panel.classList.contains('hidden')) {
+                panel.classList.add('hidden');
+                return;
+            }
+            panel.innerHTML = '';
+            const form = document.createElement('form');
+            form.className = 'flex flex-wrap items-center gap-2';
+            const label = document.createElement('span');
+            label.className = 'text-slate-400';
+            label.textContent = '~/Projects/';
+            const name = document.createElement('input');
+            name.type = 'text';
+            name.maxLength = 64;
+            name.placeholder = 'my-html-project';
+            name.className = 'flex-1 min-w-[10rem] bg-slate-950/60 border border-cyan-500/30 rounded px-2 py-1 text-cyan-100';
+            const make = document.createElement('button');
+            make.type = 'submit';
+            make.className = 'cyber-btn cyber-btn-active text-[10px] py-1 px-2';
+            make.textContent = 'Make it';
+            const note = document.createElement('p');
+            note.className = 'w-full text-slate-500';
+            note.textContent = 'Makes the folder and works there: edits, approved commands and To terminal. A folder of that name already there is used as it is.';
+            form.append(label, name, make, note);
+            form.addEventListener('submit', async (event) => {
+                event.preventDefault();
+                make.disabled = true;
+                try {
+                    const path = await tauriInvoke('code_new_project_rust', { name: name.value });
+                    note.textContent = `Project folder: ${path}`;
+                    note.classList.remove('text-amber-300');
+                    refreshCodeWorkspaceNote();
+                } catch (e) {
+                    note.textContent = `Not made: ${e.message || e}`;
+                    note.classList.add('text-amber-300');
+                } finally {
+                    make.disabled = false;
+                }
+            });
+            panel.appendChild(form);
+            panel.classList.remove('hidden');
+            name.focus();
+        });
+    })();
 
     /* Opens Settings where the folder is named, with the field focused: the point of the
        button is that nobody should have to go looking for the card. */
@@ -5701,7 +5765,12 @@ document.addEventListener('DOMContentLoaded', () => {
         button.title = 'Types this into the terminal. It does not run until you press Return.';
         button.addEventListener('click', async () => {
             voiceEngine.playSFX('click');
-            const typed = await sendToTerminal(command);
+            /* Typed with a change into the project folder in front, the folder Run with
+               Aurora1 uses, so `cd my-html-project` after a sandboxed `mkdir` finds the
+               folder that mkdir made. On 2026-12-12 the terminal was in the home folder and
+               said it did not exist. Still only typed: Return is the operator's. */
+            const place = await codeRunFolder(command);
+            const typed = await sendToTerminal(place.terminal_line || command);
             /* Said on the button rather than in the conversation: the operator is looking
                at the button they just pressed, and the terminal is where the answer is. */
             button.textContent = typed ? '✔ in the terminal' : '⚠ no shell';
@@ -5760,9 +5829,28 @@ document.addEventListener('DOMContentLoaded', () => {
         choices.appendChild(cancel);
         approval.append(exact, explain, choices);
         wrapper.append(row, approval);
-        approve.addEventListener('click', () => approval.classList.toggle('hidden'));
+        approve.addEventListener('click', async () => {
+            approval.classList.toggle('hidden');
+            if (externalWrite || githubCommand || approval.classList.contains('hidden')) return;
+            /* Said on the card, so the operator knows where a file it makes will be. */
+            const place = await codeRunFolder(command);
+            explain.textContent = place.folder
+                ? `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder. Allow once, or remember this build/test command class for this project.`
+                : `No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.`;
+        });
         runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices));
         return wrapper;
+    }
+
+    /* Where an approved command runs, and the line To terminal should type to run it in
+       the same folder. Falls back to the bare command when the backend cannot say. */
+    async function codeRunFolder(command) {
+        if (!IS_TAURI) return { folder: null, terminal_line: command };
+        try {
+            return await tauriInvoke('code_run_folder_rust', { command });
+        } catch (e) {
+            return { folder: null, terminal_line: command };
+        }
     }
 
     async function runApprovedCodeCommand(command, rememberSimilar, approval, choices) {
