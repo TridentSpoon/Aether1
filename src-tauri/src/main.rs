@@ -2024,6 +2024,23 @@ fn code_task_rename_rust(
 }
 
 #[tauri::command(async)]
+fn code_task_kind_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    kind: Option<String>,
+) -> Result<code_tasks::Task, String> {
+    commands::code_task_set_kind(&engine, &id, kind.as_deref())
+}
+
+#[tauri::command(async)]
+fn code_task_model_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+) -> Result<code_tasks::TaskModel, String> {
+    commands::code_task_model(&engine, task.as_deref())
+}
+
+#[tauri::command(async)]
 fn code_task_done_rust(
     engine: tauri::State<LlmEngine>,
     id: String,
@@ -4245,6 +4262,8 @@ fn main() {
             code_task_create_rust,
             code_task_focus_rust,
             code_task_rename_rust,
+            code_task_kind_rust,
+            code_task_model_rust,
             code_task_done_rust,
             code_task_pin_rust,
             code_task_delete_rust,

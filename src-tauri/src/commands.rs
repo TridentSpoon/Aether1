@@ -2714,25 +2714,76 @@ pub fn code_chat_ask(
         })?;
 
     let advice = code_advice(engine);
-    if !advice.model_installed {
-        return Err(format!(
-            "No coding model is downloaded yet. {} is the one for this machine -- download \
-             it from the coding panel under The Brain, and this will use it.",
-            advice.model
-        ));
+    let chosen = task_model_on(engine, &task, &server.models, &advice);
+    if !chosen.from_seat && !advice.model_installed {
+        return Err(no_coding_model(&advice));
     }
 
     let os = llm::Telemetry::snapshot().os_name;
-    crate::code_chat::ask_in_session(
+    let mut reply = crate::code_chat::ask_in_session(
         engine.db(),
         &server.endpoint,
         server.api,
-        &advice.model,
+        &chosen.model,
         &os,
         prompt,
         sink,
         &task.session(),
+    )?;
+    reply.model = chosen.model;
+    reply.model_note = chosen.note;
+    Ok(reply)
+}
+
+/// The refusal both turn paths give when there is no coding model to fall back on.
+fn no_coding_model(advice: &crate::code_setup::CodingAdvice) -> String {
+    format!(
+        "No coding model is downloaded yet. {} is the one for this machine -- download it \
+         from the coding panel under The Brain, and this will use it.",
+        advice.model
     )
+}
+
+/// The models on the server the coding panel puts its turns to: the first local server that
+/// has any, which is the one `code_setup::advise` judges `model_installed` against and the
+/// one `code_chat_ask` asks. A seat pick is checked against this list and no other, so a
+/// name that exists only on some other server is not sent to this one.
+fn coding_server_models(scan: &model_scanner::ScanResult) -> Vec<String> {
+    scan.local_servers
+        .iter()
+        .find(|server| !server.models.is_empty())
+        .map(|server| server.models.clone())
+        .unwrap_or_default()
+}
+
+/// Which model this task's next turn goes to: the one earmarked for its kind when the server
+/// has it, the coding model otherwise. See `code_tasks::choose_model`.
+fn task_model_on(
+    engine: &LlmEngine,
+    task: &crate::code_tasks::Task,
+    installed: &[String],
+    advice: &crate::code_setup::CodingAdvice,
+) -> crate::code_tasks::TaskModel {
+    let earmarked = task
+        .kind
+        .as_deref()
+        .and_then(crate::code_tasks::work_kind)
+        .map(|kind| crate::llm::seats::earmarked(engine.db(), kind))
+        .unwrap_or_default();
+    crate::code_tasks::choose_model(task, &earmarked, installed, &advice.model)
+}
+
+/// What a task will run on, for the panel to show before anything is asked. The same
+/// function the turn paths use, so the strip cannot name one model while the turn goes to
+/// another.
+pub fn code_task_model(
+    engine: &LlmEngine,
+    task: Option<&str>,
+) -> Result<crate::code_tasks::TaskModel, String> {
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    let installed = coding_server_models(&model_scanner::scan_all());
+    let advice = code_advice(engine);
+    Ok(task_model_on(engine, &task, &installed, &advice))
 }
 
 /// Runs a single command the operator approved from an AETHER CODE suggestion.
@@ -3099,6 +3150,10 @@ pub struct EngineReply {
     /// The snapshot taken before this run, when the workspace is a Git repository.
     pub checkpoint: Option<String>,
     pub journal_error: Option<String>,
+    /// The model the run went to, and why it was not the one the task's kind earmarked when
+    /// it was not. See `code_tasks::TaskModel`.
+    pub model: String,
+    pub model_note: Option<String>,
 }
 
 /// Hands the engine a task and lets it work, in the project folder, inside the sandbox.
@@ -3126,14 +3181,13 @@ pub fn code_engine_run(
     let task = crate::code_tasks::resolve(engine.db(), task)?;
 
     // The coding model, chosen the same way the panel's chat chooses it, so the two never
-    // disagree about which model this machine writes code with.
+    // disagree about which model this machine writes code with -- or the one earmarked for
+    // the task's kind, when it has one and the server has that model.
     let advice = code_advice(engine);
-    if !advice.model_installed {
-        return Err(format!(
-            "No coding model is downloaded yet. {} is the one for this machine -- download \
-             it from the coding panel under The Brain, and this will use it.",
-            advice.model
-        ));
+    let installed = coding_server_models(&model_scanner::scan_all());
+    let chosen = task_model_on(engine, &task, &installed, &advice);
+    if !chosen.from_seat && !advice.model_installed {
+        return Err(no_coding_model(&advice));
     }
 
     let root = crate::code_workspace::root(engine.db())?;
@@ -3178,7 +3232,7 @@ pub fn code_engine_run(
 
     let done = crate::code_engine::run_with_events(
         engine.db(),
-        &advice.model,
+        &chosen.model,
         prompt,
         task.engine_session.as_deref(),
         ENGINE_TIMEOUT,
@@ -3209,6 +3263,8 @@ pub fn code_engine_run(
         events: done.events,
         checkpoint,
         journal_error,
+        model: chosen.model,
+        model_note: chosen.note,
     })
 }
 
@@ -3317,6 +3373,15 @@ pub fn code_task_rename(
     title: &str,
 ) -> Result<crate::code_tasks::Task, String> {
     crate::code_tasks::rename(engine.db(), id, title)
+}
+
+/// Says what kind of work a task is, which picks the model it runs on. None clears it.
+pub fn code_task_set_kind(
+    engine: &LlmEngine,
+    id: &str,
+    kind: Option<&str>,
+) -> Result<crate::code_tasks::Task, String> {
+    crate::code_tasks::set_kind(engine.db(), id, kind)
 }
 
 /// Marks a piece of work finished, or puts it back to work.
