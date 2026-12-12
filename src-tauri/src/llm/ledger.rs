@@ -307,7 +307,9 @@ pub fn reading_from(
 ///
 /// * `2026-11-20T13:45:00Z` -- Anthropic, an absolute instant.
 /// * `6m0s`, `1.5s`, `120ms`, `1h2m3s` -- OpenAI and Groq, a Go duration.
-/// * `30` -- a bare number of seconds, which is what `retry-after` is.
+/// * `30` -- a bare number of seconds, which is what `retry-after` usually is.
+/// * `Fri, 20 Nov 2026 13:45:00 GMT` -- an HTTP-date, the other thing RFC 9110 lets
+///   `retry-after` be, and what some CDNs in front of a provider send.
 /// * anything else -- None, and the field is treated as not having been sent at all.
 ///
 /// The last line is the important one. A reset time that cannot be read is not an
@@ -318,7 +320,7 @@ fn seconds_until(text: &str, now: i64) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
-    if let Some(at) = epoch_of_rfc3339(text) {
+    if let Some(at) = epoch_of_rfc3339(text).or_else(|| epoch_of_http_date(text)) {
         return Some(at.saturating_sub(now).max(0) as u64);
     }
     if let Ok(seconds) = text.parse::<f64>() {
@@ -336,7 +338,6 @@ fn seconds_of_duration(text: &str) -> Option<u64> {
     let mut total = 0.0_f64;
     let mut number = String::new();
     let mut unit = String::new();
-    let mut parsed_anything = false;
 
     let flush = |number: &mut String, unit: &mut String, total: &mut f64| -> Option<()> {
         if number.is_empty() {
@@ -364,17 +365,17 @@ fn seconds_of_duration(text: &str) -> Option<u64> {
         if ch.is_ascii_digit() || ch == '.' {
             if !unit.is_empty() {
                 flush(&mut number, &mut unit, &mut total)?;
-                parsed_anything = true;
             }
             number.push(ch);
         } else {
             unit.push(ch);
         }
     }
+    // The last part has to be read too, and `flush` refuses an empty one, so reaching the
+    // line below means at least one number with a known unit was read.
     flush(&mut number, &mut unit, &mut total)?;
-    parsed_anything = parsed_anything || total >= 0.0;
 
-    (parsed_anything && total.is_finite() && total >= 0.0).then(|| total.ceil() as u64)
+    (total.is_finite() && total >= 0.0).then(|| total.ceil() as u64)
 }
 
 /// Unix seconds for an RFC 3339 instant in the one shape these headers use: UTC, to the
@@ -409,9 +410,15 @@ fn epoch_of_rfc3339(text: &str) -> Option<i64> {
 
     // The offset, where there is one. A `+02:00` means the instant named is two hours
     // earlier in UTC than its digits read, so the offset is subtracted.
+    // Fractional seconds come first and are dropped -- a reset window is never finer than
+    // a second -- so what is left is the offset alone, `Z` or `+02:00`, however many digits
+    // the fraction had.
     let tail = &text[19..];
-    let tail = tail.split('.').next_back().unwrap_or(tail);
-    let offset = if tail.ends_with('Z') || tail.ends_with('z') || tail.is_empty() {
+    let tail = tail
+        .strip_prefix('.')
+        .map(|fraction| fraction.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .unwrap_or(tail);
+    let offset = if tail == "Z" || tail == "z" || tail.is_empty() {
         0
     } else {
         let sign = match tail.chars().next()? {
@@ -425,6 +432,54 @@ fn epoch_of_rfc3339(text: &str) -> Option<i64> {
     };
 
     Some((days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) - offset)
+}
+
+/// Unix seconds for an HTTP-date in its one current form, IMF-fixdate:
+/// `Fri, 20 Nov 2026 13:45:00 GMT`.
+///
+/// RFC 9110 has senders use only this form. The two obsolete ones (RFC 850 and asctime)
+/// are not read: a server old enough to send them is not in front of a model provider, and
+/// a field read as nothing leaves the row without a refusal window, which is the safe way
+/// for this to fail.
+fn epoch_of_http_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace();
+    let weekday = parts.next()?;
+    if weekday.len() != 4 || !weekday.ends_with(',') {
+        return None;
+    }
+    let day = parts.next()?.parse::<i64>().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    // Four digits and no more, as the form has it. A longer year would parse, and then
+    // overflow the arithmetic below -- a panic in a debug build, a nonsense wait in a
+    // release one -- so it is refused here rather than trusted.
+    let year = parts.next()?;
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let mut clock = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if clock.next().is_some() || parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Days from 1970-01-01 to a calendar date, by Howard Hinnant's `days_from_civil`.
@@ -449,6 +504,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// database handle and should not start holding one. One HTTP funnel writes here, and
 /// `LlmEngine::absorb_provider_readings` takes what is here and persists it -- so the
 /// coupling is a small plain struct rather than a storage layer reaching into a wire format.
+///
+/// It is keyed on the provider and each note replaces the last, so it holds at most one
+/// entry per provider whether or not anything comes to empty it. A static map behind a
+/// mutex that something else must drain is the shape of a leak; this one cannot grow.
 static PENDING: LazyLock<Mutex<HashMap<&'static str, Stored>>> = LazyLock::new(Default::default);
 
 /// Notes what a response said, replacing anything not yet written for that provider.
@@ -645,6 +704,45 @@ mod tests {
         let plain = epoch_of_rfc3339("2026-11-20T13:45:00Z").expect("plain");
         let fractional = epoch_of_rfc3339("2026-11-20T13:45:00.123456Z").expect("fractional");
         assert_eq!(plain, fractional);
+    }
+
+    #[test]
+    fn fractional_seconds_and_an_offset_together_are_read() {
+        let utc = epoch_of_rfc3339("2026-11-20T11:45:00Z").expect("utc");
+        let both = epoch_of_rfc3339("2026-11-20T13:45:00.123+02:00").expect("both");
+        assert_eq!(utc, both);
+        let west = epoch_of_rfc3339("2026-11-20T06:45:00.5-05:00").expect("west");
+        assert_eq!(utc, west);
+        // Something that only looks like a fraction followed by a zone is still refused.
+        assert_eq!(epoch_of_rfc3339("2026-11-20T13:45:00.12xZ"), None);
+        assert_eq!(epoch_of_rfc3339("2026-11-20T13:45:00junkZ"), None);
+    }
+
+    #[test]
+    fn a_retry_after_given_as_a_date_is_read_as_the_wait_until_then() {
+        let at = epoch_of_rfc3339("2026-11-20T13:45:00Z").expect("instant");
+        assert_eq!(
+            epoch_of_http_date("Fri, 20 Nov 2026 13:45:00 GMT"),
+            Some(at)
+        );
+        let reading = reading_from(
+            Provider::Anthropic,
+            headers(&[("retry-after", "Fri, 20 Nov 2026 13:45:00 GMT")]),
+            at - 90,
+        )
+        .expect("a reading");
+        assert_eq!(reading.refused_for, Some(90));
+        // The obsolete forms, and a date in someone else's zone, are not guessed at.
+        assert_eq!(epoch_of_http_date("Friday, 20-Nov-26 13:45:00 GMT"), None);
+        assert_eq!(epoch_of_http_date("Fri Nov 20 13:45:00 2026"), None);
+        assert_eq!(epoch_of_http_date("Fri, 20 Nov 2026 13:45:00 PST"), None);
+        assert_eq!(epoch_of_http_date("Fri, 20 Nov 2026 13:45 GMT"), None);
+        // A year the form does not allow is refused before it can overflow anything.
+        assert_eq!(
+            epoch_of_http_date("Fri, 20 Nov 999999999999 13:45:00 GMT"),
+            None
+        );
+        assert_eq!(epoch_of_http_date("Fri, 20 Nov -2026 13:45:00 GMT"), None);
     }
 
     #[test]
