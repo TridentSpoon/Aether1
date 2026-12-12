@@ -2820,10 +2820,15 @@ pub fn code_task_model(
 /// Runs a single command the operator approved from an AETHER CODE suggestion.
 /// `remember_similar` is only honored for local build/test commands and is stored in the
 /// selected project's `.aether/policy.json`; GitHub writes and pushes are always one-shot.
+///
+/// `before` is the lines above this one in the same suggestion, in order. A `cd` among them
+/// moves this command into the folder it names, as it would in the terminal: see
+/// [`carried_folder`].
 pub fn code_run_approved(
     engine: &LlmEngine,
     command: &str,
     remember_similar: bool,
+    before: &[String],
 ) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty()
@@ -2835,6 +2840,9 @@ pub fn code_run_approved(
     let argv = split_approved_command(command)?;
     let first = argv.first().map(String::as_str).unwrap_or("");
     if let Some(refusal) = shell_builtin_refusal(first) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = desktop_opener_refusal(&argv) {
         return Err(refusal);
     }
     if first == "gh" {
@@ -2851,13 +2859,238 @@ pub fn code_run_approved(
     }
 
     let root = crate::code_workspace::root(engine.db())?;
+    let moved = carried_folder(&root, before)?;
+    let folder = root.join(&moved);
+    if !folder.is_dir() {
+        return Err(format!(
+            "{} is not there yet, and the cd above this line moves into it. Run the line that \
+             makes it first, then this one.",
+            shown_path(&folder)
+        ));
+    }
     if remember_similar {
         crate::code_policy::remember_similar_command(&root, command)?;
     }
-    crate::code_workspace::run_approved_once(
-        engine.db(),
-        &serde_json::json!({ "argv": argv, "timeout_secs": 300 }),
-    )
+    let mut args = serde_json::json!({ "argv": argv, "timeout_secs": 300 });
+    if !moved.as_os_str().is_empty() {
+        // Relative to the project folder, and checked again there: `resolve` refuses a
+        // folder that a link inside the project points out of it.
+        args["cwd"] = serde_json::json!(moved.to_string_lossy());
+    }
+    crate::code_workspace::run_approved_once(engine.db(), &args)
+}
+
+/// The most earlier lines a run may name. Twice what one reply can offer (`MAX_COMMANDS` in
+/// `code_chat`), so a real plan always fits and a made-up one cannot be a megabyte.
+const MAX_BEFORE: usize = 20;
+
+/// Where the earlier lines of a suggestion leave the shell, relative to the project folder.
+///
+/// From the operator's session of 2026-12-12: the plan was `mkdir my-html-project`,
+/// `cd my-html-project`, `xdg-open index.html`. Every approved command started afresh in
+/// the project folder, so the cd did nothing and xdg-open looked for index.html one folder
+/// too high. A cd line now carries to the lines after it, for Run with Aurora1 and To
+/// terminal alike, the way it would if the whole block were typed into one shell.
+///
+/// Worked out from the words alone, never by asking the disk, so the answer is the same
+/// before the `mkdir` above has run as after it. It stays inside the project folder: a cd
+/// out of it, to the home folder, or to somewhere it cannot follow (`cd -`, an option, a
+/// variable) is refused for every line after it, rather than quietly running those lines
+/// somewhere other than the plan says.
+fn carried_folder(root: &std::path::Path, before: &[String]) -> Result<PathBuf, String> {
+    if before.len() > MAX_BEFORE {
+        return Err(format!(
+            "This suggestion has more than {MAX_BEFORE} lines above this one, which is more \
+             than one answer offers. Ask again for a shorter plan."
+        ));
+    }
+    let mut here: Vec<String> = Vec::new();
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    for line in before {
+        let line = line.trim();
+        let word = line.split_whitespace().next().unwrap_or("");
+        if !matches!(word, "cd" | "pushd" | "popd") {
+            continue;
+        }
+        let cannot = |why: &str| {
+            format!(
+                "The line `{line}` above this one {why}, so Aurora1 cannot tell which folder \
+                 this line would run in. Run the lines in the terminal yourself, or ask for a \
+                 plan that stays inside the project folder."
+            )
+        };
+        if line.len() > 2_000 {
+            return Err(cannot("is too long to follow"));
+        }
+        let words =
+            split_approved_command(line).map_err(|_| cannot("does more than change folder"))?;
+        let args = &words[1..];
+        if word == "popd" {
+            if !args.is_empty() {
+                return Err(cannot("uses options"));
+            }
+            here = stack
+                .pop()
+                .ok_or_else(|| cannot("goes back further than the plan went"))?;
+            continue;
+        }
+        let target = match args {
+            [one] if !one.starts_with('-') && !one.is_empty() => one.as_str(),
+            [] => {
+                return Err(cannot(
+                    "goes to the home folder, outside the project folder",
+                ))
+            }
+            _ => return Err(cannot("uses options or more than one folder")),
+        };
+        let next = step_into(root, &here, target).map_err(|why| cannot(&why))?;
+        if word == "pushd" {
+            stack.push(std::mem::replace(&mut here, next));
+        } else {
+            here = next;
+        }
+    }
+    Ok(here.iter().collect())
+}
+
+/// One `cd target` from `here` (folders below the project folder), by the words alone.
+fn step_into(root: &std::path::Path, here: &[String], target: &str) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    let outside = || "leaves the project folder".to_string();
+    let expanded = crate::paths::expand_home(target);
+    let (mut parts, rest): (Vec<String>, PathBuf) = if expanded.is_absolute() {
+        // An absolute path counts only where it names somewhere in the project folder,
+        // written the way the folder is shown (`shown_path`), which is what the model was
+        // told the folder is.
+        let shown = PathBuf::from(shown_path(root));
+        let tail = expanded
+            .strip_prefix(&shown)
+            .or_else(|_| expanded.strip_prefix(root))
+            .map_err(|_| outside())?;
+        (Vec::new(), tail.to_path_buf())
+    } else {
+        (here.to_vec(), expanded)
+    };
+    for part in rest.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop().ok_or_else(outside)?;
+            }
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().to_string();
+                if name.contains('$') || name.contains('*') || name.contains('?') {
+                    return Err("names its folder with a pattern or variable".to_string());
+                }
+                parts.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => return Err(outside()),
+        }
+    }
+    Ok(parts)
+}
+
+/// Programs that open a window on the desktop, which a command run inside the sandbox has
+/// no way to reach.
+///
+/// The sandbox passes no display through (`ENV_PASSTHROUGH` in `code_sandbox` has no
+/// `DISPLAY` or `WAYLAND_DISPLAY`), and that is on purpose: a window-system socket inside the
+/// box would let a command type into every other window on the desktop. So `xdg-open
+/// index.html` run by Aurora1 could never show the page even in the right folder; on
+/// 2026-12-12 it was offered as a Run with Aurora1 button anyway. To terminal is the way to
+/// open something, and the row now offers only that. `openerRow` in app.js mirrors this list.
+const DESKTOP_OPENERS: &[&str] = &[
+    "xdg-open",
+    "gnome-open",
+    "kde-open",
+    "kde-open5",
+    "kde-open6",
+    "open",
+    "start",
+    "explorer",
+    "explorer.exe",
+    "firefox",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "brave",
+    "brave-browser",
+    "microsoft-edge",
+];
+
+/// Whether `argv` opens something on the desktop. `gio` only for `gio open`: its other
+/// commands are file tools that work in the box.
+fn opens_on_the_desktop(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("gio") => argv.get(1).map(String::as_str) == Some("open"),
+        Some(program) => DESKTOP_OPENERS.contains(&program),
+        None => false,
+    }
+}
+
+fn desktop_opener_refusal(argv: &[String]) -> Option<String> {
+    if !opens_on_the_desktop(argv) {
+        return None;
+    }
+    Some(format!(
+        "`{}` opens a window on your desktop, and commands Aurora1 runs are boxed in a sandbox \
+         with no desktop to open one on. Use To terminal for it: it types the line in the same \
+         folder, and your Return key opens it.",
+        argv[0]
+    ))
+}
+
+/// Programs whose file arguments are files they read or open, so a name that is not in the
+/// folder is a step that will fail. Not `mkdir`, `touch` or a compiler's output name, where
+/// a missing name is the point.
+const READS_ITS_FILES: &[&str] = &[
+    "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "bash", "sh", "zsh", "cat",
+    "less", "more", "head", "tail",
+];
+
+/// The files `argv` reads or opens that are not in `folder`, so the panel can say so before
+/// the step is run rather than after it fails. From the same session: the model offered
+/// `xdg-open index.html` and had never written index.html.
+fn missing_inputs(folder: &std::path::Path, argv: &[String]) -> Vec<String> {
+    let reads = opens_on_the_desktop(argv)
+        || argv
+            .first()
+            .is_some_and(|program| READS_ITS_FILES.contains(&program.as_str()));
+    if !reads || !folder.is_dir() {
+        return Vec::new();
+    }
+    let skip = if argv.first().map(String::as_str) == Some("gio") {
+        2
+    } else {
+        1
+    };
+    let mut missing = Vec::new();
+    for arg in argv.iter().skip(skip) {
+        // What follows `-m`, `-c` or `-e` is a module or code, not a file.
+        if matches!(
+            arg.as_str(),
+            "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"
+        ) {
+            break;
+        }
+        let looks_like_a_file = !arg.starts_with('-')
+            && !arg.contains("://")
+            && (arg.contains('.') || arg.contains('/'));
+        if !looks_like_a_file {
+            continue;
+        }
+        let path = crate::paths::expand_home(arg);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            folder.join(path)
+        };
+        if !path.exists() {
+            missing.push(arg.clone());
+        }
+    }
+    missing
 }
 
 /// Where new coding projects go, under the home folder. The operator's own words, on
@@ -2917,28 +3150,82 @@ fn valid_project_name(name: &str) -> Result<&str, String> {
 /// the project folder, and To terminal then typed `cd my-html-project` into a shell that
 /// starts in the home folder, which said the folder did not exist. Both buttons now work
 /// in the project folder, and the run card says which folder that is.
-pub fn code_run_folder(engine: &LlmEngine, command: &str) -> Value {
+///
+/// `before` is the lines above this one in the same suggestion, so a `cd` among them moves
+/// both buttons into its folder (see [`carried_folder`]). Also says whether that folder is
+/// there yet, and which files the command opens or reads that are not in it.
+pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> Value {
     match crate::code_workspace::root(engine.db()) {
-        Ok(root) => match terminal_line_in(&root, command) {
-            Some(line) => serde_json::json!({
-                "folder": shown_path(&root),
-                "terminal_line": line,
-            }),
-            // Typed without the change of folder it would run in the home folder while the
-            // card promises the project folder, so nothing is typed at all.
-            None => serde_json::json!({
-                "folder": shown_path(&root),
-                "terminal_line": Value::Null,
-                "why": "the project folder's name has a quote or backslash in it, which \
-                        cannot be typed safely in front of a command",
-            }),
-        },
+        Ok(root) => {
+            let folder = match carried_folder(&root, before) {
+                Ok(moved) => root.join(moved),
+                // Nothing is typed and nothing is said to run anywhere: the plan has left
+                // the project folder, or gone somewhere it cannot be followed.
+                Err(why) => {
+                    return serde_json::json!({
+                        "folder": Value::Null,
+                        "terminal_line": Value::Null,
+                        "why": why,
+                    })
+                }
+            };
+            // The words stay inside the project folder, but a link inside it can point out
+            // of it, and the terminal follows links. Run with Aurora1 is checked for this by
+            // `code_workspace::resolve`; To terminal is checked here. A folder that is not
+            // there yet has no link to follow, and the run refuses it until it is.
+            if let Some(why) = leaves_through_a_link(&root, &folder) {
+                return serde_json::json!({
+                    "folder": Value::Null,
+                    "terminal_line": Value::Null,
+                    "why": why,
+                });
+            }
+            let missing = split_approved_command(command.trim())
+                .map(|argv| missing_inputs(&folder, &argv))
+                .unwrap_or_default();
+            let exists = folder.is_dir();
+            match terminal_line_in(&folder, command) {
+                Some(line) => serde_json::json!({
+                    "folder": shown_path(&folder),
+                    "exists": exists,
+                    "missing": missing,
+                    "terminal_line": line,
+                }),
+                // Typed without the change of folder it would run in the home folder while
+                // the card promises the project folder, so nothing is typed at all.
+                None => serde_json::json!({
+                    "folder": shown_path(&folder),
+                    "exists": exists,
+                    "missing": missing,
+                    "terminal_line": Value::Null,
+                    "why": "the folder's name has a quote or backslash in it, which cannot be \
+                            typed safely in front of a command",
+                }),
+            }
+        }
         Err(why) => serde_json::json!({
             "folder": Value::Null,
             "terminal_line": command,
             "why": why,
         }),
     }
+}
+
+/// Why `folder`, which is inside `root` by its words, is somewhere else on disk: a link or
+/// junction on the way that points out of the project folder. None when it stays inside,
+/// or is not there yet. `root` is already canonical (`code_workspace::root`).
+fn leaves_through_a_link(root: &std::path::Path, folder: &std::path::Path) -> Option<String> {
+    let real = folder.canonicalize().ok()?;
+    if real.starts_with(root) {
+        return None;
+    }
+    Some(format!(
+        "{} is a link to {}, outside the project folder, so neither button will run the \
+         lines below the cd there. Use a folder inside the project, or run them in the \
+         terminal yourself.",
+        shown_path(folder),
+        shown_path(&real)
+    ))
 }
 
 /// A path as the operator would write it: on Windows without the `\\?\` that
@@ -2982,8 +3269,9 @@ fn terminal_line_in(root: &std::path::Path, command: &str) -> Option<String> {
 /// An approved command is argv handed to the sandbox, never a shell, so `cd` reached bwrap
 /// as a program to execute and came back as `bwrap: execvp cd: No such file or directory`
 /// -- true, and no help to anyone. Even run through a shell it would do nothing: each
-/// approved command starts afresh in the project folder, so a change of folder, a variable
-/// or an alias would be gone before the next one ran.
+/// approved command starts afresh, so a variable or an alias would be gone before the next
+/// one ran. A change of folder is the exception the panel handles itself, by carrying it to
+/// the lines below (see [`carried_folder`]), not by running it.
 fn shell_builtin_refusal(program: &str) -> Option<String> {
     const BUILTINS: &[&str] = &[
         "cd", "pushd", "popd", "export", "source", ".", "alias", "unalias", "set", "unset", "exit",
@@ -2993,9 +3281,9 @@ fn shell_builtin_refusal(program: &str) -> Option<String> {
     }
     Some(format!(
         "`{program}` is part of a shell rather than a program, so Aurora1 has nothing to run. \
-         Each approved command starts on its own in the project folder, so it would not carry \
-         over to the next one either. Use To terminal for it, or give the next command the \
-         path it needs."
+         A `cd` in a suggestion already moves the lines after it into its folder, for both \
+         buttons, so they need nothing more; anything else of this kind only means something \
+         in a shell. Use To terminal for it."
     ))
 }
 
@@ -4350,6 +4638,156 @@ mod tests {
         // the command would run in the home folder.
         let odd = std::path::Path::new("/home/someone/it's here");
         assert_eq!(terminal_line_in(odd, "ls"), None);
+    }
+
+    fn lines(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    /// The operator's plan from 2026-12-12: the cd moves the step after it, before the
+    /// mkdir has run as well as after.
+    #[test]
+    fn a_cd_carries_to_the_lines_after_it() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let plan = lines(&["mkdir my-html-project", "cd my-html-project"]);
+        assert_eq!(
+            carried_folder(root, &plan),
+            Ok(PathBuf::from("my-html-project"))
+        );
+        // Nothing above the first line, and nothing above the cd itself.
+        assert_eq!(carried_folder(root, &[]), Ok(PathBuf::new()));
+        assert_eq!(carried_folder(root, &plan[..1]), Ok(PathBuf::new()));
+        // Quoted names, dots, a way back up and several cds in a row.
+        let plan = lines(&["cd \"my site\"", "cd ./src", "cd ..", "cd assets/img"]);
+        assert_eq!(
+            carried_folder(root, &plan),
+            Ok(PathBuf::from("my site/assets/img"))
+        );
+        // pushd and popd as a shell keeps them.
+        let plan = lines(&["pushd site", "pushd css", "popd"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::from("site")));
+        // An absolute path inside the project folder is the same folder.
+        let plan = lines(&["cd /home/someone/Projects/site/src"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::from("site/src")));
+    }
+
+    #[test]
+    fn a_cd_out_of_the_project_folder_stops_the_lines_after_it() {
+        let root = std::path::Path::new("/home/someone/Projects/site");
+        for line in [
+            "cd ..",
+            "cd ../other",
+            "cd sub/../..",
+            "cd /etc",
+            "cd",
+            "cd ~",
+            "cd -",
+            "cd -P sub",
+            "cd a b",
+            "cd $HOME",
+            "cd *",
+            "cd sub && ls",
+            "popd",
+        ] {
+            let refused = carried_folder(root, &lines(&[line]));
+            let why = refused.expect_err(line);
+            assert!(why.contains(line), "{line}: {why}");
+        }
+        // Back up to the project folder itself is fine; past it is not.
+        assert_eq!(
+            carried_folder(root, &lines(&["cd sub", "cd .."])),
+            Ok(PathBuf::new())
+        );
+        // A made-up plan longer than any answer is refused rather than walked.
+        let long: Vec<String> = (0..=MAX_BEFORE).map(|_| "ls".to_string()).collect();
+        assert!(carried_folder(root, &long).is_err());
+    }
+
+    #[test]
+    fn lines_that_are_not_a_change_of_folder_carry_nothing() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let plan = lines(&["mkdir cdrom", "echo cd elsewhere", "cdk deploy", "ls"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::new()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_terminal_line_types_the_carried_folder() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let folder = root.join(carried_folder(root, &lines(&["cd my-html-project"])).unwrap());
+        assert_eq!(
+            terminal_line_in(&folder, "xdg-open index.html").as_deref(),
+            Some("cd '/home/someone/Projects/my-html-project' && xdg-open index.html")
+        );
+    }
+
+    #[test]
+    fn a_desktop_opener_is_for_the_terminal_only() {
+        let words = |line: &str| split_approved_command(line).unwrap();
+        let refusal = desktop_opener_refusal(&words("xdg-open index.html")).unwrap();
+        assert!(refusal.contains("To terminal"), "{refusal}");
+        assert!(desktop_opener_refusal(&words("gio open index.html")).is_some());
+        assert!(desktop_opener_refusal(&words("firefox index.html")).is_some());
+        assert!(desktop_opener_refusal(&words("gio list .")).is_none());
+        assert!(desktop_opener_refusal(&words("python3 -m http.server")).is_none());
+        assert!(desktop_opener_refusal(&words("mkdir site")).is_none());
+    }
+
+    #[test]
+    fn a_file_the_step_opens_that_is_not_there_is_named() {
+        let dir = std::env::temp_dir().join(format!("aether1_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("style.css"), "body{}").unwrap();
+        let dir = Scratch(dir);
+        let words = |line: &str| split_approved_command(line).unwrap();
+        assert_eq!(
+            missing_inputs(dir.path(), &words("xdg-open index.html")),
+            vec!["index.html".to_string()]
+        );
+        assert!(missing_inputs(dir.path(), &words("cat style.css")).is_empty());
+        assert_eq!(
+            missing_inputs(dir.path(), &words("gio open page.html")),
+            vec!["page.html".to_string()]
+        );
+        // A module, a URL, an option and a program that makes its argument say nothing.
+        assert!(missing_inputs(dir.path(), &words("python3 -m http.server 8000")).is_empty());
+        assert!(missing_inputs(dir.path(), &words("xdg-open https://example.com")).is_empty());
+        assert!(missing_inputs(dir.path(), &words("mkdir new.d")).is_empty());
+        // A folder that is not there yet says nothing: the steps above have not run.
+        assert!(
+            missing_inputs(&dir.path().join("later"), &words("xdg-open index.html")).is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_carried_folder_that_links_out_of_the_project_is_refused() {
+        let base = std::env::temp_dir().join(format!("aether1_link_{}", std::process::id()));
+        let root = base.join("project");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("out")).unwrap();
+        let base = Scratch(base);
+        let root = root.canonicalize().unwrap();
+        assert!(leaves_through_a_link(&root, &root.join("inside")).is_none());
+        assert!(leaves_through_a_link(&root, &root.join("not-yet")).is_none());
+        let why = leaves_through_a_link(&root, &root.join("out")).unwrap();
+        assert!(why.contains("outside the project folder"), "{why}");
+        drop(base);
+    }
+
+    /// A folder that goes when the test ends.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]

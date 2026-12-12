@@ -5741,10 +5741,22 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    /* Programs that open a window on the desktop. Commands Aurora1 runs are boxed in a
+       sandbox with no desktop, so `xdg-open index.html` could never show the page there; on
+       2026-12-12 it was offered a Run with Aurora1 button anyway. These rows get To terminal
+       only. Mirrors DESKTOP_OPENERS and opens_on_the_desktop in commands.rs. */
+    const CODE_DESKTOP_OPENER = /^\s*(?:xdg-open|gnome-open|kde-open[56]?|open|start|explorer(?:\.exe)?|firefox|chromium(?:-browser)?|google-chrome(?:-stable)?|brave(?:-browser)?|microsoft-edge|gio\s+open)(?:\s|$)/;
+
     /* One command, with the button that puts it in the terminal.
        In a browser the button is replaced by the command alone: there is no terminal
-       behind it, and a button that cannot work is worse than no button. */
-    function codeCommandRow(command) {
+       behind it, and a button that cannot work is worse than no button.
+
+       `before` is the lines above it in the same suggestion. A `cd` among them moves this
+       line into its folder for both buttons, the way it would if the block were typed into
+       one shell: on 2026-12-12 `cd my-html-project` did nothing for the line after it, and
+       `xdg-open index.html` looked one folder too high. The backend works the folder out
+       (carried_folder in commands.rs) and refuses a plan that leaves the project folder. */
+    function codeCommandRow(command, before = []) {
         const wrapper = document.createElement('div');
         wrapper.className = 'mt-1';
         const row = document.createElement('div');
@@ -5769,12 +5781,14 @@ document.addEventListener('DOMContentLoaded', () => {
                Aurora1 uses, so `cd my-html-project` after a sandboxed `mkdir` finds the
                folder that mkdir made. On 2026-12-12 the terminal was in the home folder and
                said it did not exist. Still only typed: Return is the operator's. */
-            const place = await codeRunFolder(command);
-            /* A project folder whose name cannot be typed in front of the command: typing
-               the command alone would run it in the home folder, so nothing is typed. */
-            if (place.folder && !place.terminal_line) {
-                button.textContent = '⚠ folder name';
-                button.title = place.why || 'The project folder name cannot be typed safely.';
+            const place = await codeRunFolder(command, before);
+            /* A folder whose name cannot be typed in front of the command, or a plan whose
+               cd left the project folder: typing the command alone would run it in the home
+               folder, so nothing is typed, and the reason goes under the row. */
+            if (!place.terminal_line) {
+                button.textContent = place.folder ? '⚠ folder name' : '⚠ outside project';
+                button.title = place.why || 'The folder this runs in cannot be typed safely.';
+                showCodeRowNote(wrapper, place.why || button.title, true);
                 setTimeout(() => { button.textContent = '⌨ To terminal'; }, 2500);
                 return;
             }
@@ -5789,7 +5803,8 @@ document.addEventListener('DOMContentLoaded', () => {
         /* `cd`, `export` and the like are words a shell understands, not programs, and every
            approved command starts afresh in the project folder, so running one alone does
            nothing. The terminal button stays: in a terminal they mean what they say. */
-        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)) {
+        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)
+            || CODE_DESKTOP_OPENER.test(command)) {
             wrapper.appendChild(row);
             return wrapper;
         }
@@ -5827,7 +5842,7 @@ document.addEventListener('DOMContentLoaded', () => {
             remember.className = 'cyber-btn text-[10px] py-1 px-2';
             remember.textContent = 'Allow similar & run';
             choices.appendChild(remember);
-            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices));
+            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices, before));
         }
         const cancel = document.createElement('button');
         cancel.type = 'button';
@@ -5841,27 +5856,91 @@ document.addEventListener('DOMContentLoaded', () => {
             approval.classList.toggle('hidden');
             if (externalWrite || githubCommand || approval.classList.contains('hidden')) return;
             /* Said on the card, so the operator knows where a file it makes will be. */
-            const place = await codeRunFolder(command);
-            explain.textContent = place.folder
-                ? `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder. Allow once, or remember this build/test command class for this project.`
-                : `No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.`;
+            const place = await codeRunFolder(command, before);
+            if (!place.folder) {
+                explain.textContent = place.why && before.length
+                    ? place.why
+                    : 'No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.';
+                return;
+            }
+            const notYet = place.exists === false
+                ? ' That folder is not there yet, so run the line above that makes it first.'
+                : '';
+            const missing = Array.isArray(place.missing) && place.missing.length
+                ? ` ${codeMissingWords(place.missing, place.folder)}`
+                : '';
+            explain.textContent = `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder.${notYet}${missing} Allow once, or remember this build/test command class for this project.`;
         });
-        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices));
+        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices, before));
+        wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
         return wrapper;
+    }
+
+    /* Wrapped so the row check below can run for To terminal-only rows too, where the
+       function above returned early. */
+    function codeCommandRowChecked(command, before) {
+        const wrapper = codeCommandRow(command, before);
+        if (IS_TAURI && !wrapper.codeCheck) wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
+        return wrapper;
+    }
+
+    function codeMissingWords(missing, folder) {
+        const names = missing.join(', ');
+        return missing.length === 1
+            ? `${names} is not in ${folder}. Ask Aurora1 to write it before this step.`
+            : `${names} are not in ${folder}. Ask Aurora1 to write them before this step.`;
+    }
+
+    /* One line under a row, replaced rather than stacked. */
+    function showCodeRowNote(wrapper, words, warn) {
+        let note = wrapper.querySelector('.code-row-note');
+        if (!words) { note?.remove(); return; }
+        if (!note) {
+            note = document.createElement('p');
+            note.className = 'code-row-note mt-1 text-[10px] font-mono';
+            const row = wrapper.firstElementChild;
+            row ? row.after(note) : wrapper.appendChild(note);
+        }
+        note.classList.toggle('text-amber-300', !!warn);
+        note.classList.toggle('text-slate-400', !warn);
+        note.textContent = words;
+    }
+
+    /* Says, before anything is pressed, the two things the 2026-12-12 session found out only
+       from an error: a plan that cd's out of the project folder, and a file the step opens
+       that nothing has written. A file is only named once its folder exists, because before
+       the steps above have run a missing file is expected rather than a fault. */
+    async function refreshCodeRowNote(wrapper, command, before) {
+        const place = await codeRunFolder(command, before);
+        if (!place.folder) {
+            showCodeRowNote(wrapper, before.length ? place.why : '', true);
+            return;
+        }
+        if (place.exists && Array.isArray(place.missing) && place.missing.length) {
+            showCodeRowNote(wrapper, codeMissingWords(place.missing, place.folder), true);
+            return;
+        }
+        showCodeRowNote(wrapper, '', false);
+    }
+
+    function refreshCodeStripNotes(strip) {
+        strip?.querySelectorAll(':scope > div').forEach(row => row.codeCheck?.());
     }
 
     /* Where an approved command runs, and the line To terminal should type to run it in
        the same folder. Falls back to the bare command when the backend cannot say. */
-    async function codeRunFolder(command) {
+    async function codeRunFolder(command, before = []) {
         if (!IS_TAURI) return { folder: null, terminal_line: command };
         try {
-            return await tauriInvoke('code_run_folder_rust', { command });
+            return await tauriInvoke('code_run_folder_rust', { command, before });
         } catch (e) {
-            return { folder: null, terminal_line: command };
+            /* Only the bare command when nothing above it could have moved it: with a cd
+               above, typing it alone would run it in the wrong folder. */
+            return { folder: null, terminal_line: before.length ? null : command, why: `${e.message || e}` };
         }
     }
 
-    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices) {
+    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices, before = []) {
         choices.querySelectorAll('button').forEach(button => { button.disabled = true; });
         /* One result per command, replaced by the next run rather than stacked under it. The
            buttons stay live after a run, so the command can be run again on purpose, but on
@@ -5878,7 +5957,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             let result;
             if (IS_TAURI) {
-                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar });
+                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar, before });
             } else {
                 throw new Error('Run approvals are available only in the Aurora1 desktop window.');
             }
@@ -5891,6 +5970,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const first = choices.querySelector('button');
             if (first && !rememberSimilar) first.textContent = 'Run again';
             approval.classList.remove('hidden');
+            /* A run can make the folder or the file a later row was waiting for. */
+            refreshCodeStripNotes(approval.closest('.code-command-strip'));
         }
     }
 
@@ -5945,7 +6026,9 @@ document.addEventListener('DOMContentLoaded', () => {
             ? 'Nothing below has been run. A button types it in; your Return key runs it.'
             : 'Copy these into a terminal -- the button only exists in the desktop app.';
         strip.appendChild(label);
-        commands.forEach(command => strip.appendChild(codeCommandRow(command)));
+        strip.classList.add('code-command-strip');
+        commands.forEach((command, i) => strip.appendChild(codeCommandRowChecked(command, commands.slice(0, i))));
+        refreshCodeStripNotes(strip);
     }
 
     /* ---------------------------------------------------------------------- */

@@ -164,8 +164,14 @@ pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
          The operator keeps coding projects in ~/Projects. When they want a new project, \
          tell them to press \"New project...\" at the top of this panel: it makes \
          ~/Projects/NAME and makes that the project folder. Do not suggest mkdir for it. \
-         Every command they approve, and every line To terminal types, runs in the project \
-         folder, so write paths relative to it and do not suggest cd into it.\n\n\
+         The lines of a bash block run in order, starting in the project folder, whether \
+         they approve them or type them with To terminal. A cd line moves the lines after it \
+         into that folder, and it must stay inside the project folder; paths relative to the \
+         project folder are simpler than cd. Commands Aurora1 runs have no desktop, so a line \
+         that opens a page or an app, like xdg-open index.html, works only with To terminal.\n\n\
+         A command can only use a file that exists. Before you suggest a line that opens, \
+         runs or builds a file, make sure it is there: write it first, or show its whole \
+         contents and say where to save it. Never suggest opening a file nobody has written.\n\n\
          When the next step is something to run, put it in a fenced block tagged `bash`, \
          one command per line, with no prompt marker and no line continuations. Each line \
          becomes a button that types that command into the operator's terminal, so a line \
@@ -225,7 +231,11 @@ fn tool_instructions(db: &MemoryDb, catalog: &[&'static str]) -> String {
         };
         let mut available = Vec::new();
         if can_edit {
-            available.push("You can edit or create files, but only inside the project folder.");
+            available.push(
+                "You can edit or create files, but only inside the project folder. When your \
+                 plan opens, runs or builds a file that is not there yet, create it with \
+                 create_file first, in the same turn, before the bash block that uses it.",
+            );
         } else {
             available.push(
                 "You cannot edit files because Edit is disabled. If they want a file changed, tell \
@@ -360,9 +370,15 @@ pub fn commands_in(markdown: &str) -> Vec<String> {
             if bare_call_on(&command, &code_tools::names()).is_some() {
                 continue;
             }
-            // A model asked twice in one reply to `cd` somewhere repeats itself, and two
-            // identical buttons are a worse answer than one.
-            if !found.iter().any(|have| have == &command) {
+            // Two identical buttons are a worse answer than one -- except for a change of
+            // folder, which the panel carries to the lines after it (`carried_folder` in
+            // commands.rs). `cd sub`, `cd ..`, `cd sub`, `cat notes.txt` with the second
+            // `cd sub` dropped would run `cat` one folder too high.
+            let changes_folder = matches!(
+                command.split_whitespace().next(),
+                Some("cd" | "pushd" | "popd")
+            );
+            if changes_folder || !found.iter().any(|have| have == &command) {
                 found.push(command);
             }
             if found.len() == MAX_COMMANDS {
@@ -1366,6 +1382,16 @@ mod tests {
         assert_eq!(commands_in(reply), vec!["cargo test"]);
     }
 
+    /// A repeated cd is kept, because later lines run in the folder it leaves them in.
+    #[test]
+    fn a_repeated_change_of_folder_is_kept_in_order() {
+        let reply = "```bash\ncd sub\ncd ..\ncd sub\ncat notes.txt\ncat notes.txt\n```";
+        assert_eq!(
+            commands_in(reply),
+            vec!["cd sub", "cd ..", "cd sub", "cat notes.txt"]
+        );
+    }
+
     /// A forty-line script is a file, not forty buttons.
     #[test]
     fn a_very_long_script_is_capped() {
@@ -1416,6 +1442,21 @@ mod tests {
         assert!(prompt.contains("read_file"));
         assert!(prompt.contains("gh"));
         assert!(prompt.contains("```bash block instead"));
+    }
+
+    /// From the operator's session of 2026-12-12: the model offered `cd my-html-project`
+    /// and `xdg-open index.html` and never wrote index.html. The prompt says a cd carries,
+    /// that opening a page is for To terminal, and that a file is written before it is used.
+    #[test]
+    fn the_prompt_says_a_cd_carries_and_files_come_before_commands() {
+        let prompt = system_prompt(&db(), "Linux", "m");
+        assert!(prompt.contains("A cd line moves the lines after it"));
+        assert!(prompt.contains("works only with To terminal"));
+        assert!(prompt.contains("Never suggest opening a file nobody has written"));
+        let db = db();
+        crate::code_perms::set(&db, crate::code_perms::Grant::Edit, true).unwrap();
+        let prompt = system_prompt(&db, "Linux", "m");
+        assert!(prompt.contains("create it with create_file first"));
     }
 
     #[test]
