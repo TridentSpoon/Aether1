@@ -102,6 +102,25 @@ const DENIED_FRAGMENTS: &[&str] = &[
     "/.config/google-chrome/",
     "/.config/chromium/",
     "/.config/bravesoftware/",
+    "/.config/microsoft-edge/",
+    // The same stores in their Windows and macOS spellings. Home is an allowed read root on
+    // all three, and `paths::comparable` lower-cases and forward-slashes the path, so a
+    // Linux-only entry matches nothing over there -- "read my Chrome cookies" would have
+    // been one sentence away on a machine whose operator believes it is covered.
+    "/appdata/local/google/chrome/user data/",
+    "/appdata/local/chromium/user data/",
+    "/appdata/local/microsoft/edge/user data/",
+    "/appdata/local/bravesoftware/",
+    "/appdata/roaming/mozilla/",
+    "/appdata/roaming/gcloud/",
+    "/library/application support/google/chrome/",
+    "/library/application support/chromium/",
+    "/library/application support/microsoft edge/",
+    "/library/application support/bravesoftware/",
+    "/library/application support/firefox/",
+    "/library/application support/com.apple.sharedfilelist/",
+    "/library/keychains/",
+    "/library/cookies/",
     // Aurora's own browser profile (src/browser), which holds whatever the operator signs
     // in to inside her window.
     "/companion-browser-profile/",
@@ -199,6 +218,12 @@ fn denied(path: &Path) -> bool {
                 // are -- Aether1's own included. The rest of /proc is how the diagnostic
                 // persona sees the machine and stays readable.
                 || (name == "environ" && as_text.starts_with("/proc/"))
+                // And the command line it was started with, for the same reason: a key
+                // passed as `--api-key=...` is in it. Only a process's own -- the kernel's
+                // boot line at /proc/cmdline holds no secrets and is a fair question.
+                || (name == "cmdline"
+                    && as_text.starts_with("/proc/")
+                    && as_text != "/proc/cmdline/")
         })
         .unwrap_or(false)
 }
@@ -208,14 +233,23 @@ fn denied(path: &Path) -> bool {
 /// `.env.local` and `.env.production` hold the same secrets `.env` does. The templates a
 /// repository checks in to show which variables exist hold none, and are what someone
 /// asking "what does this project need set" wants read.
+///
+/// Only the three names that say "this is an illustration". `.env.dist` and
+/// `.env.defaults` are not on the list: both are commonly the file real values are kept
+/// in, and the exemption is keyed on the name, not on anything about the contents.
 fn env_file(name: &str) -> bool {
-    const TEMPLATES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
+    const TEMPLATES: &[&str] = &["example", "sample", "template"];
     name.strip_prefix(".env.")
         .is_some_and(|rest| !TEMPLATES.contains(&rest))
 }
 
 /// Files that run by themselves later: shell start-up files, things the desktop or systemd
-/// starts at login, git hooks, and a skill's instructions.
+/// starts at login, git hooks and git settings, and a skill's instructions.
+///
+/// Git settings are here because they are the same act as a hook. An alias starting with
+/// `!`, `core.pager`, `core.editor` and a `filter.*.clean` command all run a shell command
+/// the next time the operator types `git`, and a coding companion's operator types `git`
+/// constantly. `.gitattributes` is what switches such a filter on for a file.
 const RUNS_LATER_NAMES: &[&str] = &[
     ".bashrc",
     ".bash_profile",
@@ -230,6 +264,8 @@ const RUNS_LATER_NAMES: &[&str] = &[
     ".xinitrc",
     ".xsessionrc",
     ".pam_environment",
+    ".gitconfig",
+    ".gitattributes",
     "skill.md",
 ];
 
@@ -239,6 +275,13 @@ const RUNS_LATER_FRAGMENTS: &[&str] = &[
     "/.config/environment.d/",
     "/.config/fish/",
     "/.git/hooks/",
+    "/.git/config/",
+    "/.git/info/attributes/",
+    "/.config/git/config/",
+    "/.config/git/attributes/",
+    // A `.desktop` file here is a launcher the desktop runs when it is clicked or opened
+    // as a file's handler, with whatever `Exec=` line it says.
+    "/.local/share/applications/",
     "/start menu/programs/startup/",
 ];
 
@@ -261,8 +304,8 @@ pub fn runs_later(path: &Path) -> Option<&'static str> {
             .any(|fragment| as_text.contains(fragment)))
     .then_some(
         "This file runs or is obeyed by itself later (a shell start-up file, a login or \
-         service entry, a git hook, or a skill), so it is asked about every time, even with \
-         always-allow on.",
+         service entry, a launcher, a git hook or git setting, or a skill), so it is asked \
+         about every time, even with always-allow on.",
     )
 }
 
@@ -656,14 +699,23 @@ mod tests {
             "/home/t/.local/share/aether1/backend/serve_key.pem",
             "/home/t/.local/share/aether1/backend/github_token",
             "/proc/1234/environ",
+            "/proc/1234/cmdline",
+            "/proc/self/task/99/cmdline",
             "/home/t/app/.env.local",
             "/home/t/app/.env.production",
+            "/home/t/app/.env.dist",
+            "/home/t/app/.env.defaults",
+            "/home/t/.config/microsoft-edge/Default/Login Data",
         ] {
             assert!(denied(Path::new(path)), "{path} should be off limits");
         }
         for path in [
             "/home/t/app/.env.example",
+            "/home/t/app/.env.sample",
+            "/home/t/app/.env.template",
             "/home/t/app/environ",
+            "/home/t/app/cmdline",
+            "/proc/cmdline",
             "/proc/1234/status",
             "/home/t/.config/aether1/notes.md",
             "/home/t/.cargo/config.toml",
@@ -683,9 +735,16 @@ mod tests {
             "/home/t/code/app/.git/hooks/pre-commit",
             "/home/t/.aurora/skills/tidy/SKILL.md",
             r"C:\Users\T\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.bat",
+            "/home/t/.gitconfig",
+            "/home/t/.config/git/config",
+            "/home/t/code/app/.git/config",
+            "/home/t/code/app/.gitattributes",
+            "/home/t/.local/share/applications/thing.desktop",
         ] {
             assert!(runs_later(Path::new(path)).is_some(), "{path}");
         }
+        // A file that merely mentions git is still an ordinary file.
+        assert!(runs_later(Path::new("/home/t/notes/git-config-tips.md")).is_none());
         assert!(runs_later(Path::new("/home/t/notes/todo.md")).is_none());
         assert!(runs_later(Path::new("/home/t/code/app/src/main.rs")).is_none());
     }
@@ -701,6 +760,31 @@ mod tests {
         )));
         assert!(denied(Path::new("/home/operator/.ssh/ID_RSA")));
         assert!(!denied(Path::new(r"C:\Users\Trident\notes.md")));
+    }
+
+    #[test]
+    fn browser_profiles_and_keychains_are_refused_on_windows_and_macos_too() {
+        for path in [
+            r"C:\Users\T\AppData\Local\Google\Chrome\User Data\Default\Cookies",
+            r"C:\Users\T\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+            r"C:\Users\T\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Cookies",
+            r"C:\Users\T\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\logins.json",
+            r"C:\Users\T\AppData\Roaming\gcloud\credentials.db",
+            "/Users/t/Library/Application Support/Google/Chrome/Default/Cookies",
+            "/Users/t/Library/Application Support/Microsoft Edge/Default/Login Data",
+            "/Users/t/Library/Application Support/Firefox/Profiles/x.default/key4.db",
+            "/Users/t/Library/Keychains/login.keychain-db",
+            "/Users/t/Library/Cookies/Cookies.binarycookies",
+        ] {
+            assert!(denied(Path::new(path)), "{path} should be off limits");
+        }
+        for path in [
+            r"C:\Users\T\AppData\Local\Temp\notes.txt",
+            "/Users/t/Library/Application Support/Code/User/settings.json",
+            "/Users/t/Documents/chrome-notes.md",
+        ] {
+            assert!(!denied(Path::new(path)), "{path} should be readable");
+        }
     }
 
     #[test]
