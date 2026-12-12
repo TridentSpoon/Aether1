@@ -5102,6 +5102,11 @@ document.addEventListener('DOMContentLoaded', () => {
        nothing would land in whichever was switched to last. */
     let codeTasks = [];
     let codeTaskId = null;
+    /* The kinds a task can be, each with what is earmarked for it, read from the same seat
+       listing The Brain draws. Kept here so the rail does not carry a second copy of the
+       five names that could drift from the backend's. Empty until read, and an empty list
+       draws no picker rather than a broken one. */
+    let codeTaskKinds = [];
 
     /* Set by the terminal block below. A tab's view has no layout box while it is hidden,
        so xterm measures zero there and the shell would keep that size once it is shown --
@@ -5307,14 +5312,43 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshCodeChatModel() {
         if (!codeChatModel) return;
         try {
-            const advice = IS_TAURI
-                ? await tauriInvoke('code_advice_rust')
-                : await (await apiFetch('/api/code/advice')).json();
+            /* Which model the next turn goes to is asked of the backend, because the turn asks
+               the same function and the strip must not name one model while the turn goes to
+               another. Asked first: a task whose kind has its earmarked model installed can be
+               answered even when no coding model is downloaded, and the strip must say so
+               rather than claim there is nothing to answer with. */
+            const task = codeTaskId;
+            const [advice, chosen] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('code_advice_rust')
+                    : apiFetch('/api/code/advice').then(r => r.json()),
+                IS_TAURI
+                    ? tauriInvoke('code_task_model_rust', { task })
+                    : apiFetch(`/api/code/tasks/model?task=${encodeURIComponent(task || '')}`)
+                        .then(async r => {
+                            if (!r.ok) throw new Error(await r.text());
+                            return r.json();
+                        }),
+            ]);
+            if (task !== codeTaskId) return;
+            codeChatModel.title = '';
+            if (chosen && chosen.from_seat) {
+                const kind = codeTaskKinds.find(k => k.kind === chosen.kind);
+                codeChatModel.textContent = `answering: ${chosen.model} (earmarked for ${kind ? kind.label.toLowerCase() : chosen.kind})`;
+                codeChatModel.className = 'text-slate-400 truncate';
+                return;
+            }
             if (!advice || !advice.model_installed) {
                 codeChatModel.textContent = advice && advice.model
                     ? `no coding model downloaded yet -- ${advice.model} is the one for this machine`
                     : 'no coding model downloaded yet';
                 codeChatModel.className = 'text-amber-400/80 truncate';
+                return;
+            }
+            if (chosen && chosen.note) {
+                codeChatModel.textContent = `answering: ${chosen.model} -- ${chosen.note}`;
+                codeChatModel.className = 'text-amber-400/80 truncate';
+                codeChatModel.title = chosen.note;
                 return;
             }
             codeChatModel.textContent = `answering: ${advice.model}`;
@@ -5879,14 +5913,31 @@ document.addEventListener('DOMContentLoaded', () => {
             : codeTaskCall(null, '/api/code/tasks/pin', { id, on });
     const codeTaskDelete = (id) =>
         codeTaskCall('code_task_delete_rust', '/api/code/tasks/delete', { id });
+    /* An empty kind clears it, and the task runs on the coding model again. */
+    const codeTaskKind = (id, kind) =>
+        codeTaskCall('code_task_kind_rust', '/api/code/tasks/kind', { id, kind: kind || null });
+
+    async function loadCodeTaskKinds() {
+        try {
+            const seats = IS_TAURI
+                ? await tauriInvoke('task_seats_rust')
+                : await (await apiFetch('/api/task/models')).json();
+            codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
+        } catch (e) {
+            codeTaskKinds = [];
+        }
+    }
 
     /* One line under a task's name. The state is not repeated here: the list is grouped
        under headings that already say it, and a row reading "open" inside a group headed
        OPEN is a word the eye has to skip. What is left is the one fact the heading cannot
        carry. */
     function codeTaskSubtitle(task) {
-        if (!task.messages) return 'nothing asked yet';
-        return task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        const said = !task.messages
+            ? 'nothing asked yet'
+            : task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        /* The kind first, because it is what the task is; the count is how far it has got. */
+        return task.kind_label ? `${task.kind_label} · ${said}` : said;
     }
 
     /* The list broken into its three groups, in the order they are drawn, with the empty
@@ -6062,6 +6113,34 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (next === null) return;
                     codeTaskAction(() => codeTaskRename(task.id, next));
                 });
+                /* What kind of work this is, which picks the model it runs on. A select
+                   rather than a verb, because the answer is one of five and a prompt box
+                   would invite typing a sixth. Each option names what is earmarked for it,
+                   so choosing a kind says what choosing it does. */
+                if (codeTaskKinds.length) {
+                    const pick = document.createElement('select');
+                    pick.className = 'bg-transparent text-[10px] text-slate-500 hover:text-cyan-300 max-w-[16rem]';
+                    pick.setAttribute('aria-label', 'What kind of work this is');
+                    pick.title = 'What kind of work this is. The kind picks the model it runs on.';
+                    const none = document.createElement('option');
+                    none.value = '';
+                    none.textContent = 'any kind';
+                    pick.appendChild(none);
+                    codeTaskKinds.forEach(kind => {
+                        const option = document.createElement('option');
+                        option.value = kind.kind;
+                        option.textContent = kind.model
+                            ? `${kind.label} (${kind.model})`
+                            : kind.label;
+                        pick.appendChild(option);
+                    });
+                    pick.value = task.kind || '';
+                    /* The row switches task on click; choosing from this must not. */
+                    pick.addEventListener('click', ev => ev.stopPropagation());
+                    pick.addEventListener('change', () =>
+                        codeTaskAction(() => codeTaskKind(task.id, pick.value)));
+                    tools.appendChild(pick);
+                }
                 /* `main` is the conversation AETHER CODE had before it had tasks, and the
                    backend will not remove it -- asking empties it instead. Saying so on the
                    button is better than offering a delete that quietly does something
@@ -6120,7 +6199,8 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadCodeTasks(opts) {
         const keep = opts && opts.keepTranscript;
         try {
-            codeTasks = await codeTasksFetch() || [];
+            [codeTasks] = await Promise.all([codeTasksFetch(), loadCodeTaskKinds()]);
+            codeTasks = codeTasks || [];
         } catch (e) {
             codeTasks = [];
         }
@@ -6131,6 +6211,9 @@ document.addEventListener('DOMContentLoaded', () => {
         paintCodeTaskMenu();
         paintCodeTaskRail();
         loadCodeJournal();
+        /* The open task's kind decides the model, so the strip is redrawn whenever the list
+           is: after a switch, and after the kind itself changed. */
+        refreshCodeChatModel();
         if (!keep || moved) await loadCodeChatMessages();
     }
 

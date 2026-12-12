@@ -109,6 +109,10 @@ pub struct CodeReply {
     /// What the reply cites, by number, in the shape the companion's answers carry them
     /// (`sources::to_json`), so the panel can link each `[n]` to what it was.
     pub sources: serde_json::Value,
+    /// The model that answered, and why it was not the one the task's kind earmarked when it
+    /// was not. Filled in by the caller, which is where the choice is made.
+    pub model: String,
+    pub model_note: Option<String>,
 }
 
 /// What the coding model is told it is, before anything the operator says.
@@ -737,6 +741,8 @@ pub fn ask_in_session(
         text,
         commands,
         sources: sources::to_json(&cited),
+        model: model.to_string(),
+        model_note: None,
     })
 }
 

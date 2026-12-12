@@ -437,6 +437,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/journal", get(code_journal))
         .route("/api/code/tasks/focus", post(code_task_focus))
         .route("/api/code/tasks/rename", post(code_task_rename))
+        .route("/api/code/tasks/kind", post(code_task_kind))
+        .route("/api/code/tasks/model", get(code_task_model))
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
@@ -2018,6 +2020,14 @@ struct TaskTitleRequest {
 }
 
 #[derive(Deserialize)]
+struct TaskKindRequest {
+    id: String,
+    /// Absent, null or empty clears the kind.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TaskFlagRequest {
     id: String,
     #[serde(default)]
@@ -2151,6 +2161,33 @@ async fn code_task_rename(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(task))
+}
+
+async fn code_task_kind(
+    State(state): State<AppState>,
+    Json(req): Json<TaskKindRequest>,
+) -> Result<Json<crate::code_tasks::Task>, (StatusCode, String)> {
+    let task = tokio::task::spawn_blocking(move || {
+        commands::code_task_set_kind(&state.engine, &req.id, req.kind.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(task))
+}
+
+/// What a task's next turn will run on, for the strip above the composer.
+async fn code_task_model(
+    State(state): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Result<Json<crate::code_tasks::TaskModel>, (StatusCode, String)> {
+    let chosen = tokio::task::spawn_blocking(move || {
+        commands::code_task_model(&state.engine, query.task.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(chosen))
 }
 
 async fn code_task_done(
