@@ -463,7 +463,14 @@ fn epoch_of_http_date(text: &str) -> Option<i64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year = parts.next()?.parse::<i64>().ok()?;
+    // Four digits and no more, as the form has it. A longer year would parse, and then
+    // overflow the arithmetic below -- a panic in a debug build, a nonsense wait in a
+    // release one -- so it is refused here rather than trusted.
+    let year = parts.next()?;
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
     let mut clock = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
     if clock.next().is_some() || parts.next()? != "GMT" || parts.next().is_some() {
@@ -730,6 +737,12 @@ mod tests {
         assert_eq!(epoch_of_http_date("Fri Nov 20 13:45:00 2026"), None);
         assert_eq!(epoch_of_http_date("Fri, 20 Nov 2026 13:45:00 PST"), None);
         assert_eq!(epoch_of_http_date("Fri, 20 Nov 2026 13:45 GMT"), None);
+        // A year the form does not allow is refused before it can overflow anything.
+        assert_eq!(
+            epoch_of_http_date("Fri, 20 Nov 999999999999 13:45:00 GMT"),
+            None
+        );
+        assert_eq!(epoch_of_http_date("Fri, 20 Nov -2026 13:45:00 GMT"), None);
     }
 
     #[test]
