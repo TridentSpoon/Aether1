@@ -80,7 +80,7 @@ const MAX_CLAIM_RETRIES: usize = 1;
 /// Where the operator changes what this panel may do, in the words on the buttons, so the
 /// model can point at them instead of saying "set the project folder" and leaving the
 /// operator to guess how. `paintCodeStartChoices` in app.js draws these two buttons.
-const WHERE_GRANTS_ARE_SET: &str = "the buttons at the top of this AETHER CODE panel      (\"Let it change files\" turns on Edit, \"Choose folder...\" sets the project      folder), or AETHER CODE in Settings";
+const WHERE_GRANTS_ARE_SET: &str = "the buttons at the top of this AETHER CODE panel      (\"Let it change files\" turns on Edit, \"Choose folder...\" sets the project      folder, \"New project...\" makes one under ~/Projects), or AETHER CODE in Settings";
 
 /// What the citation rule means in this panel, on top of the companion's own wording of it.
 ///
@@ -161,6 +161,11 @@ pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
          fetch_url reads from its page, usually a title and a description, so say that is all \
          you saw. Never say you watched, read, opened, checked or changed anything you did not \
          call a tool for in this conversation.\n\n\
+         The operator keeps coding projects in ~/Projects. When they want a new project, \
+         tell them to press \"New project...\" at the top of this panel: it makes \
+         ~/Projects/NAME and makes that the project folder. Do not suggest mkdir for it. \
+         Every command they approve, and every line To terminal types, runs in the project \
+         folder, so write paths relative to it and do not suggest cd into it.\n\n\
          When the next step is something to run, put it in a fenced block tagged `bash`, \
          one command per line, with no prompt marker and no line continuations. Each line \
          becomes a button that types that command into the operator's terminal, so a line \
@@ -1853,6 +1858,8 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("cannot watch a video"), "{prompt}");
+        assert!(prompt.contains("New project..."), "{prompt}");
+        assert!(prompt.contains("~/Projects"), "{prompt}");
     }
 
     #[test]

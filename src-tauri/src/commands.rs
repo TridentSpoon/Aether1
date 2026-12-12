@@ -2860,6 +2860,123 @@ pub fn code_run_approved(
     )
 }
 
+/// Where new coding projects go, under the home folder. The operator's own words, on
+/// 2026-12-12: "I like coding projects to live in the ~\projects folder" (their folder is
+/// `~/Projects`, which Graft already looks in).
+const PROJECTS_HOME: &str = "Projects";
+
+/// Makes `~/Projects/<name>` and makes it the AETHER CODE project folder, so edits,
+/// approved commands and To terminal all work there. A folder of that name already there
+/// is chosen as it is, never emptied. Edit stays as it was: making a folder is not a grant.
+pub fn code_new_project(engine: &LlmEngine, name: &str) -> Result<String, String> {
+    let name = valid_project_name(name)?;
+    let home = crate::paths::home_dir().ok_or("there is no home folder to put it in")?;
+    let dir = home.join(PROJECTS_HOME).join(name);
+    if dir.exists() && !dir.is_dir() {
+        return Err(format!("{} is a file, not a folder", shown_path(&dir)));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not make {}: {e}", shown_path(&dir)))?;
+    let db = engine.db();
+    db.set_setting(
+        crate::code_workspace::ROOT_SETTING,
+        &serde_json::json!(dir.to_string_lossy().to_string()),
+    )
+    .map_err(|e| format!("the folder was made but not saved as the project folder: {e}"))?;
+    // Checked the way every later use will check it, so a folder the workspace would refuse
+    // is said now rather than at the first command.
+    let root = crate::code_workspace::root(db)?;
+    Ok(shown_path(&root))
+}
+
+/// A project's folder name: one plain name, not a path, and nothing a shell or a file
+/// manager would read as more than a name.
+fn valid_project_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    let plain = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '));
+    if plain {
+        Ok(name)
+    } else {
+        Err(
+            "Give the project a plain name of up to 64 letters, digits, spaces, dots, \
+             dashes or underscores, not starting with a dot."
+                .to_string(),
+        )
+    }
+}
+
+/// Where an approved command runs, and the line To terminal types so the terminal runs it
+/// in the same place.
+///
+/// From the operator's session of 2026-12-12: Run with Aurora1 made `my-html-project` in
+/// the project folder, and To terminal then typed `cd my-html-project` into a shell that
+/// starts in the home folder, which said the folder did not exist. Both buttons now work
+/// in the project folder, and the run card says which folder that is.
+pub fn code_run_folder(engine: &LlmEngine, command: &str) -> Value {
+    match crate::code_workspace::root(engine.db()) {
+        Ok(root) => match terminal_line_in(&root, command) {
+            Some(line) => serde_json::json!({
+                "folder": shown_path(&root),
+                "terminal_line": line,
+            }),
+            // Typed without the change of folder it would run in the home folder while the
+            // card promises the project folder, so nothing is typed at all.
+            None => serde_json::json!({
+                "folder": shown_path(&root),
+                "terminal_line": Value::Null,
+                "why": "the project folder's name has a quote or backslash in it, which \
+                        cannot be typed safely in front of a command",
+            }),
+        },
+        Err(why) => serde_json::json!({
+            "folder": Value::Null,
+            "terminal_line": command,
+            "why": why,
+        }),
+    }
+}
+
+/// A path as the operator would write it: on Windows without the `\\?\` that
+/// `canonicalize` puts in front, which neither they nor `cd` would.
+fn shown_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// `command`, preceded by a change into `root` in the shell the terminal runs. The whole
+/// line is typed and nothing more: it still runs only when the operator presses Return, and
+/// they can see the folder it will run in before they do. None for a path the quoting
+/// cannot carry: typed wrong it would run somewhere else, and typed without it, in the
+/// home folder.
+fn terminal_line_in(root: &std::path::Path, command: &str) -> Option<String> {
+    let path = shown_path(root);
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // cmd.exe, which is what the terminal opens on Windows. `/d` changes drive as well.
+        if path.contains('"') {
+            return None;
+        }
+        Some(format!("cd /d \"{path}\" && {command}"))
+    }
+    #[cfg(not(windows))]
+    {
+        // Single quotes mean the same in sh, bash, zsh and fish as long as the path holds
+        // no quote or backslash of its own, and `&&` is understood by all four.
+        if path.contains(['\'', '\\']) {
+            return None;
+        }
+        Some(format!("cd '{path}' && {command}"))
+    }
+}
+
 /// Why a shell's own word cannot be run on its own, or None when `program` is a program.
 ///
 /// An approved command is argv handed to the sandbox, never a shell, so `cd` reached bwrap
@@ -4205,6 +4322,34 @@ mod tests {
         assert!(shell_builtin_refusal("export").is_some());
         assert!(shell_builtin_refusal("cargo").is_none());
         assert!(shell_builtin_refusal("mkdir").is_none());
+    }
+
+    #[test]
+    fn a_project_name_is_one_plain_name_not_a_path() {
+        assert_eq!(
+            valid_project_name(" my-html-project "),
+            Ok("my-html-project")
+        );
+        assert!(valid_project_name("site 2").is_ok());
+        assert!(valid_project_name("../escape").is_err());
+        assert!(valid_project_name("a/b").is_err());
+        assert!(valid_project_name(".hidden").is_err());
+        assert!(valid_project_name("").is_err());
+        assert!(valid_project_name("x;rm").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_terminal_line_runs_in_the_project_folder() {
+        let root = std::path::Path::new("/home/someone/Projects/site");
+        assert_eq!(
+            terminal_line_in(root, "cd my-html-project").as_deref(),
+            Some("cd '/home/someone/Projects/site' && cd my-html-project")
+        );
+        // A path the quotes cannot carry is not typed at all: without the change of folder
+        // the command would run in the home folder.
+        let odd = std::path::Path::new("/home/someone/it's here");
+        assert_eq!(terminal_line_in(odd, "ls"), None);
     }
 
     #[test]
