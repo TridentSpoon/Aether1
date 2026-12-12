@@ -15,7 +15,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -59,20 +59,19 @@ struct AppState {
 /// On `--lan`, `require_lan_token` has already identified the device the token belongs to
 /// and left a `members::Caller` in the request's extensions; this reads it back.
 ///
-/// On loopback there is no middleware at all, because there is no credential: the operating
-/// system refuses every connection that is not from this machine, which is the whole reason
-/// `--serve` on its own needs none. A request that arrives there is somebody sitting at the
-/// machine, so it resolves to the owner. That is what keeps a single-operator install
-/// behaving exactly as it did before members existed -- the desktop sees no change at all,
-/// which was a requirement of this change rather than a happy accident.
+/// On loopback the same middleware runs, with one device behind it: this computer, whose key
+/// is the owner's (see `serve_auth::load_local`). So a request there resolves to the owner
+/// too, through the gate rather than around it, and a single-operator install behaves
+/// exactly as it did before members existed. The desktop shell does not use this server at
+/// all -- it calls the engine through `invoke` -- so it sees no change either.
 ///
 /// Note the direction of the failure, because it is the one thing here worth being uneasy
-/// about: a missing extension is read as *loopback*, and loopback answers the owner. That is
-/// safe only for as long as the extension is missing exactly when there was no network to
-/// come in from -- which is to say, for as long as every `--lan` API route goes through
-/// `require_lan_token`. Today they do: the layer is applied with `route_layer` to the whole
-/// `/api` router in one place (see `run`), so a new route is behind it by construction and
-/// a route could only escape by being added to a different router. One router deliberately
+/// about: a missing extension is read as the owner. That is safe only for as long as no
+/// route reaches a handler without passing `require_lan_token` -- in either mode now, since
+/// loopback has a key to check as well. Today none does: the layer is applied with
+/// `route_layer` to the whole `/api` router in one place (see `run`), so a new route is
+/// behind it by construction and a route could only escape by being added to a different
+/// router. One router deliberately
 /// is outside it -- `/api/pair`, which is how a device with no token gets one -- and neither
 /// of its two handlers asks for a caller, which is the property to keep.
 ///
@@ -222,9 +221,11 @@ fn is_loopback_host(host: &str) -> bool {
 /// Why a request to the loopback server should be refused as coming from somebody else's
 /// page, or None when it is fine.
 ///
-/// Loopback has no token because nothing off this machine can reach it -- but a web page
-/// open in this machine's browser is *on* this machine, and can be made to send requests
-/// here. Two things tell such a page from the HUD:
+/// Nothing off this machine can reach loopback -- but a web page open in this machine's
+/// browser is *on* this machine, and can be made to send requests here. Loopback has its own
+/// key now (see `serve_auth::load_local`), which such a page does not have; this check is the
+/// layer in front of it, and refuses the page before the key is even looked at. Two things
+/// tell such a page from the HUD:
 ///
 /// - **Host.** A page that reaches this port by pointing its own domain at 127.0.0.1 (DNS
 ///   rebinding) still sends its own name in Host. The HUD is only ever opened by a loopback
@@ -232,7 +233,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// - **Origin.** A browser attaches the calling page's origin to every cross-origin request,
 ///   every POST and every WebSocket upgrade. When it is present it has to be this server (the
 ///   same authority as Host) or the desktop shell. A request with no Origin at all is not a
-///   cross-site browser request -- it is curl, a script, or a same-origin GET -- and passes.
+///   cross-site browser request -- it is curl, a script, or a same-origin GET -- and passes
+///   this check. A *write* with no Origin is turned away by the one after it, `unsigned_write`.
 ///
 /// `--lan` is left alone: its Host is whatever name the operator's network gives the machine,
 /// and every route there is already behind the pairing token.
@@ -258,7 +260,41 @@ fn foreign_page(lan: bool, host: Option<&str>, origin: Option<&str>) -> Option<&
     }
 }
 
-/// Turns away requests that another site's page sent. See foreign_page.
+/// Why a request to the loopback server should be refused as a write that names no page,
+/// or None when it is fine.
+///
+/// Every browser puts an Origin on a POST, PUT, PATCH or DELETE, same-origin ones included,
+/// so the HUD always sends one. A write that arrives without one was sent by a program --
+/// curl, a script, or something that has no business changing settings. The HUD is only a
+/// window; it has no reason to be driven by anything that is not a browser.
+///
+/// Said plainly, because it is easy to overrate: this is a speed bump, not a lock. Origin is
+/// a header like any other to a program, and a program that sets it passes. What actually
+/// stops a program is the key, which it has to read out of a file only this user can read.
+/// What this adds is that a program has to *mean* it -- a stray tool that POSTs to every
+/// open port, or a script written before the key existed, is turned away with a reason
+/// rather than allowed through on a key it happened to find.
+///
+/// Reads are left alone: a GET with no Origin is how a browser loads the page and how a
+/// WebSocket starts, and neither changes anything. `--lan` is left alone too, because its
+/// paired peers are AETHER1 instances talking Rust to Rust, which send no Origin and are
+/// already behind their own tokens.
+fn unsigned_write(lan: bool, method: &Method, origin: Option<&str>) -> Option<&'static str> {
+    if lan || origin.is_some() {
+        return None;
+    }
+    if [Method::GET, Method::HEAD, Method::OPTIONS].contains(method) {
+        return None;
+    }
+    Some(
+        "changes are only accepted from the AETHER1 page. A script on this computer has to \
+         send `Origin: http://localhost:8378` as well as `Authorization: Bearer` with the key \
+         in backend/serve_local_token",
+    )
+}
+
+/// Turns away requests that another site's page sent, and writes that came from no page at
+/// all. See foreign_page and unsigned_write.
 async fn refuse_foreign_pages(State(lan): State<bool>, request: Request, next: Next) -> Response {
     let refusal = {
         // A header that is not text is not one of ours either: it reads as a name that
@@ -269,7 +305,9 @@ async fn refuse_foreign_pages(State(lan): State<bool>, request: Request, next: N
                 .get(name)
                 .map(|value| value.to_str().unwrap_or("\u{0}"))
         };
-        foreign_page(lan, text(header::HOST), text(header::ORIGIN))
+        let origin = text(header::ORIGIN);
+        foreign_page(lan, text(header::HOST), origin)
+            .or_else(|| unsigned_write(lan, request.method(), origin))
     };
     if let Some(reason) = refusal {
         return (StatusCode::FORBIDDEN, reason).into_response();
@@ -361,7 +399,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
     let static_service =
         ServeDir::new(project_root().join("frontend")).append_index_html_on_directories(true);
 
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/api/static-info", get(static_info))
         .route("/api/chat", post(chat))
         .route("/api/agent/genesis", post(genesis))
@@ -507,16 +545,21 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/ws/telemetry", get(ws_telemetry))
         .with_state(state);
 
-    // Loopback mode needs none of this: the operating system already refuses every
-    // connection that isn't from this machine, so a second "type a phrase in" gate on top
-    // would be friction with nothing behind it. --lan is where an actual network boundary
-    // exists, so it's the only mode that gets one.
+    // Both modes go through the same token gate, with different credentials behind it.
+    // --lan answers to the devices that paired. Loopback answers to one key, this computer's,
+    // kept in a file only this user can read (see `serve_auth::load_local`). It used to have
+    // none, on the reasoning that reaching 127.0.0.1 already meant being on this machine --
+    // true, but every program on the machine is on it too, and with no key any of them could
+    // write `/api/settings` as the owner, sandbox switch included. Pairing, the certificate
+    // and the network announcement stay --lan's alone: nothing pairs with loopback.
     //
     // `_announcement` is never read again -- its only job is to stay alive (keeping the
     // mDNS daemon answering queries) for as long as `run()`'s stack frame does, which is
     // the life of the server.
     let mut _announcement = None;
     let mut tls = None;
+    let gate_state;
+    let mut pairing = None;
     if lan {
         let (auth, setup) =
             serve_auth::load_or_create().expect("could not set up the --lan pairing token");
@@ -543,12 +586,9 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             fingerprint: Arc::new(certificate.fingerprint.clone()),
             engine: engine.clone(),
         };
-        // `/api/ws-ticket` is merged *before* the token layer and `/api/pair` after it, which
-        // is the whole difference between them: asking for a ticket requires a device token,
-        // and asking to be paired is how a device gets one.
-        let ticket_router = Router::new()
-            .route("/api/ws-ticket", post(ws_ticket))
-            .with_state(lan_state.clone());
+        // `/api/pair` is outside the token layer, which is the whole point of it: asking to be
+        // paired is how a device gets a token. So it is kept aside here and merged only after
+        // the layer has been applied, below.
         let pair_router = Router::new()
             // GET says which certificate this machine identifies itself by, POST pairs. The
             // GET is deliberately open: it tells a caller nothing the TLS handshake has not
@@ -557,10 +597,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             // thing an operator can read back and compare by eye.
             .route("/api/pair", get(pairing_identity).post(pair))
             .with_state(lan_state.clone());
-        app = app
-            .merge(ticket_router)
-            .route_layer(middleware::from_fn_with_state(lan_state, require_lan_token))
-            .merge(pair_router);
+        pairing = Some(pair_router);
+        gate_state = lan_state;
 
         println!(
             "\n[AETHER1] --lan certificate fingerprint (SHA-256):\n\n    {}\n\n\
@@ -577,7 +615,46 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             Ok(guard) => _announcement = Some(guard),
             Err(e) => eprintln!("[AETHER1] could not announce on the LAN: {e} (still serving)"),
         }
+    } else {
+        let auth = serve_auth::load_local().expect("could not set up this computer's key");
+        gate_state = LanState {
+            auth: Arc::new(auth),
+            limiter: Arc::new(AttemptLimiter::new()),
+            tickets: Arc::new(TicketStore::new()),
+            // Nothing pairs with loopback, so there is no proof to salt and no certificate.
+            fingerprint: Arc::new(String::new()),
+            engine: engine.clone(),
+        };
+        // The path, never the key: this line ends up in logs/aether1.log under
+        // start_daemon.sh, and a key in a log is a key anyone who reads logs holds.
+        println!(
+            "[AETHER1] this computer's key is in {} -- open {} to reach the HUD with it.",
+            project_root()
+                .join("backend")
+                .join("serve_local_token")
+                .display(),
+            serve_auth::local_open_path().display()
+        );
     }
+
+    // One gate, applied once, for both modes: `/api/ws-ticket` is merged before it so that
+    // buying a ticket needs a token, and `/api/pair` (--lan only) is merged after it so that
+    // pairing does not. The `route_layer` covers every `/api` and `/ws` route already on
+    // `app`, which is what lets `CallerOf` treat a missing caller as the owner: there is no
+    // route left that reaches a handler without going through here.
+    let ticket_router = Router::new()
+        .route("/api/ws-ticket", post(ws_ticket))
+        .with_state(gate_state.clone());
+    let app = app
+        .merge(ticket_router)
+        .route_layer(middleware::from_fn_with_state(
+            gate_state,
+            require_lan_token,
+        ));
+    let app = match pairing {
+        Some(pair_router) => app.merge(pair_router),
+        None => app,
+    };
 
     let app = app
         .fallback_service(static_service)
@@ -737,10 +814,12 @@ fn unauthorized() -> Response {
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({
             "error": "pairing required",
-            "hint": "POST your pairing phrase to /api/pair to get a token, then send it back \
-                      as `Authorization: Bearer <token>`. For a WebSocket, POST to \
-                      /api/ws-ticket with that token and offer the ticket it returns as the \
-                      `aether1.ticket.<ticket>` subprotocol"
+            "hint": "Send a token as `Authorization: Bearer <token>`. Over --lan a device gets \
+                      one by pairing at /api/pair. On this computer the token is the key in \
+                      backend/serve_local_token, and opening backend/serve_local_open.html \
+                      gives it to a browser. For a WebSocket, POST to /api/ws-ticket with that \
+                      token and offer the ticket it returns as the `aether1.ticket.<ticket>` \
+                      subprotocol"
         })),
     )
         .into_response()
@@ -3678,6 +3757,39 @@ mod foreign_page_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod unsigned_write_tests {
+    use super::unsigned_write;
+    use axum::http::Method;
+
+    #[test]
+    fn a_write_with_no_origin_is_refused_on_loopback() {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(unsigned_write(false, &method, None).is_some(), "{method}");
+        }
+    }
+
+    #[test]
+    fn the_hud_and_plain_reads_pass() {
+        // The HUD's own writes carry its origin; whether it is the right one is foreign_page's
+        // question, asked first.
+        assert_eq!(
+            unsigned_write(false, &Method::POST, Some("http://localhost:8378")),
+            None
+        );
+        // Loading the page, a WebSocket upgrade, and a preflight send no Origin or don't need
+        // one, and change nothing.
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert_eq!(unsigned_write(false, &method, None), None, "{method}");
+        }
+    }
+
+    #[test]
+    fn lan_peers_which_send_no_origin_are_left_to_their_tokens() {
+        assert_eq!(unsigned_write(true, &Method::POST, None), None);
     }
 }
 

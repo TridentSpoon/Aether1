@@ -102,6 +102,27 @@ function apiFetch(path, options) {
         });
 }
 
+/* A clip the server synthesized, as something an `<audio>` element can play.
+ *
+ * The server hands back a path under `/api/audio`, which is behind the token like every other
+ * route. A media element cannot attach a header to the request it makes, so pointing one at
+ * that path is a 401 on any server that asks for a token -- every `--lan` server always, and
+ * loopback now too. So the clip is fetched here, through `apiFetch` and its credential, and
+ * played from a blob URL, which is this page's own origin and needs no header at all.
+ *
+ * Resolves to null when there is no clip or it could not be fetched; callers already treat
+ * a missing URL as "nothing to play". */
+async function apiAudioUrl(path) {
+    if (!path) return null;
+    try {
+        const response = await apiFetch(path);
+        if (!response.ok) return null;
+        return URL.createObjectURL(await response.blob());
+    } catch (e) {
+        return null;
+    }
+}
+
 /* The credential for the `/ws/*` routes. Not the same one: a socket is opened with a
  * single-use ticket, bought with the device token at `/api/ws-ticket`, so a handshake that
  * ends up in a log is worth nothing a minute later. It travels as a WebSocket subprotocol
@@ -117,6 +138,18 @@ function apiWsProtocols() {
 document.addEventListener('DOMContentLoaded', () => {
     const hologram = new HologramAvatar('hologram-viewport');
     const voiceEngine = new VoiceAudioEngine();
+
+    /* Plays a clip that nothing will play again -- a voice test, a voice preview -- and lets
+       go of it afterwards. A blob URL keeps its clip in memory until it is revoked, so one
+       made per test and never revoked would pile up for as long as the page is open. Clips
+       a message keeps for its replay button are not played through here. */
+    async function playOnce(url) {
+        try {
+            return await voiceEngine.playTTSAudio(url);
+        } finally {
+            if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+        }
+    }
 
     /* Which turn's speech is allowed to reach the queue.
        A reply is spoken sentence by sentence as it streams, so at any moment some of it is
@@ -4235,7 +4268,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const audioUrl = IS_TAURI
                 ? (autoSpeak ? await synthesizeSpeechUrl(data.greeting, data.voice) : null)
-                : (data.audio_url ? API_BASE + data.audio_url : null);
+                : await apiAudioUrl(data.audio_url);
             updateAgentNameDisplay(data.name);
 
             if (data.name.includes("R.E.D.")) { applyAvatar('red'); applyThemePreset('red'); }
@@ -9143,7 +9176,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const resp = await apiFetch('/api/voice/test', { method: 'POST' });
                 if (!resp.ok) throw new Error(`voice test failed: ${resp.status}`);
                 report = await resp.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
 
             renderVoiceAttempts(report.attempts);
@@ -9153,7 +9186,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // audible too -- a separate player would only prove that a separate player
                 // works. It supersedes any reply still being spoken rather than queueing
                 // behind it, which is what you want from a button marked "test".
-                await voiceEngine.playTTSAudio(url);
+                await playOnce(url);
                 setVoiceStatus(`It spoke, using ${report.engine}. If you heard nothing, the problem is this computer's sound rather than Aurora1 -- check the volume and which output device is selected.`, 'good');
             } else {
                 setVoiceStatus(`Nothing could speak. ${report.why || 'No engine reported a reason.'}`, 'bad');
@@ -10028,11 +10061,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
                 report = await response.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
             renderVoiceAttempts(report.attempts);
             if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
-            await voiceEngine.playTTSAudio(url);
+            await playOnce(url);
             return { ok: true, message: `That is ${voice}. If you heard nothing, the voice worked and the speaker did not.` };
         } catch (error) {
             return { ok: false, message: `Preview failed: ${error.message || error}` };
@@ -13957,7 +13990,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             if (!resp.ok) throw new Error(`tts request failed: ${resp.status}`);
             const data = await resp.json();
-            return data.audio_url ? API_BASE + data.audio_url : null;
+            return apiAudioUrl(data.audio_url);
         } catch (e) {
             console.warn('TTS synthesis failed', e);
             showVoiceFailedCard(e);

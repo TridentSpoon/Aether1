@@ -1136,7 +1136,17 @@
             return global.__TAURI__.core.invoke('desktop_theme_rust').catch(() => null);
         }
         if (typeof global.fetch !== 'function') return Promise.resolve(null);
-        return global.fetch('/api/desktop/theme')
+        /* The served HUD asks for a key on every route, loopback included. The main page has
+           lan-auth.js to attach it; the workbench and the other small pages do not load it,
+           so the key is read from the same per-origin storage lan-auth.js keeps it in. */
+        const headers = {};
+        try {
+            const key = global.localStorage && global.localStorage.getItem('aether1-lan-token');
+            if (key) headers.Authorization = `Bearer ${key}`;
+        } catch (e) {
+            /* storage blocked: the request goes without, and the designed palette stands */
+        }
+        return global.fetch('/api/desktop/theme', { headers })
             .then((resp) => (resp.ok ? resp.json() : null))
             .catch(() => null);
     }

@@ -769,6 +769,148 @@ pub fn load_or_create() -> Result<(ServeAuth, Setup), String> {
     load_or_create_at(&hash_path(), &devices_path())
 }
 
+/// The name the one loopback device goes by, in refusals and action records.
+pub const LOCAL_DEVICE_LABEL: &str = "this computer";
+
+/// Where loopback's own token is kept in the clear, readable by this user alone. The one
+/// credential in this module that is stored as itself rather than as a hash, and why: a
+/// browser on this machine has to be handed it, and the only thing that can hand it over is
+/// something that can read it back -- `start.sh`, through the open page below.
+fn local_token_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_token")
+}
+
+/// The device list loopback answers to: one entry, this computer, the owner's. Its own file,
+/// never `serve_devices.json`, so the loopback key is never a way in over `--lan`.
+fn local_devices_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_device.json")
+}
+
+/// A small page, readable by this user alone, that sends a browser to the HUD with the key
+/// in the address's fragment. `start.sh` opens this file rather than the address, because an
+/// address handed to `xdg-open` sits in the process list for anyone on the machine to read,
+/// and a browser launched with it keeps it there for its whole life. A fragment is never sent
+/// to any server, and the page strips it the moment it has read it.
+pub fn local_open_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_open.html")
+}
+
+/// The fragment key the HUD looks for. Shared with `frontend/js/lan-auth.js`.
+pub const LOCAL_KEY_FRAGMENT: &str = "aether1-key";
+
+/// The key loopback asks for, and the gate that checks it.
+///
+/// Loopback used to have no credential at all, on the reasoning that reaching 127.0.0.1
+/// already meant being on this machine. True, and not enough: a request with no `Origin`
+/// passes `refuse_foreign_pages`, so any program on the machine could write `/api/settings`
+/// as the owner, `code_run_unconfined` included -- and so could a browser that had been
+/// talked into opening this server's own page, which is same-origin. So loopback now goes
+/// through the same gate as `--lan`, with the same token check and the same socket tickets,
+/// and with exactly one device on its list: this computer, the owner's.
+///
+/// The token is kept, not minted per run, so a tab that has it keeps working across a
+/// restart. Delete `serve_local_token` to make a new one; every tab then has to be opened
+/// through `start.sh` or the open page again.
+///
+/// The `ServeAuth` this returns has no phrase and no pairing code -- both of its files are
+/// names that are never written -- and `/api/pair` is not mounted on loopback, so the only
+/// thing it will ever accept is the token in `serve_local_token`.
+pub fn load_local() -> Result<ServeAuth, String> {
+    load_local_at(
+        &local_token_path(),
+        &local_devices_path(),
+        &local_open_path(),
+    )
+}
+
+fn load_local_at(
+    token_file: &Path,
+    devices_file: &Path,
+    open_file: &Path,
+) -> Result<ServeAuth, String> {
+    let kept = std::fs::read_to_string(token_file)
+        .ok()
+        .map(|found| found.trim().to_string())
+        .filter(|found| {
+            found.len() == TOKEN_BYTES * 2 && found.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let listed = load_devices(devices_file);
+    let token = match kept {
+        // Kept, and still the one the device file answers to.
+        Some(token) if listed.len() == 1 && listed[0].token_hash == hash_token(&token) => token,
+        // Missing, mangled, or out of step with the device file: start again. A tab holding
+        // the old one is told to open the HUD through start.sh again.
+        _ => {
+            let token = mint_token()?;
+            if let Some(parent) = token_file.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+            crate::paths::write_private(token_file, &token).map_err(|e| {
+                format!(
+                    "could not save this computer's key to {}: {e}",
+                    token_file.display()
+                )
+            })?;
+            let token_hash = hash_token(&token);
+            let device = Device {
+                id: device_id(&token_hash),
+                label: LOCAL_DEVICE_LABEL.to_string(),
+                token_hash,
+                paired_at: now_seconds(),
+                belongs: DeviceOwner::Owner,
+            };
+            save_devices(devices_file, &[device])?;
+            token
+        }
+    };
+    crate::paths::write_private(open_file, local_open_page(&token)).map_err(|e| {
+        format!(
+            "could not write the page that opens the HUD to {}: {e}",
+            open_file.display()
+        )
+    })?;
+    let dir = devices_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let no_phrase = dir.join("serve_local_has_no_phrase");
+    Ok(ServeAuth {
+        // Empty, and never read from disk: `no_phrase` is a name nothing writes, so its stamp
+        // stays `None` and the reload never runs. An empty hash matches no presented hash,
+        // which is always 64 hex characters.
+        phrase_hash: Mutex::new(String::new()),
+        hash_stamp: Mutex::new(stamp(&no_phrase)),
+        hash_file: no_phrase,
+        code_file: dir.join("serve_local_has_no_code.json"),
+        devices: Mutex::new(load_devices(devices_file)),
+        stamp: Mutex::new(stamp(devices_file)),
+        devices_file: devices_file.to_path_buf(),
+    })
+}
+
+/// The open page: nothing but a redirect to the HUD with the key in the fragment. No script,
+/// so a file that only this user can read is all the key ever sits in.
+fn local_open_page(token: &str) -> String {
+    let address = format!(
+        "http://localhost:{}/#{LOCAL_KEY_FRAGMENT}={token}",
+        crate::server::SERVE_PORT
+    );
+    format!(
+        "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"referrer\" content=\"no-referrer\">\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={address}\">\n\
+         <title>Opening AETHER1</title>\n\
+         <p>Opening AETHER1&hellip; If nothing happens, <a href=\"{address}\">open it here</a>.</p>\n"
+    )
+}
+
 /// Generates a brand new phrase and overwrites the stored token, invalidating whatever
 /// devices were paired with the old one. Used by `aether1 pair` when the operator wants to
 /// revoke access rather than just add a device (adding a device re-uses the existing phrase
@@ -2374,5 +2516,102 @@ mod tests {
             1,
             "only the fresh ticket should be left"
         );
+    }
+
+    /// The three files loopback's key lives in, fresh, in a directory of this test's own.
+    fn local_paths(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = temp_path(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory for the test's own files");
+        (
+            dir.join("serve_local_token"),
+            dir.join("serve_local_device.json"),
+            dir.join("serve_local_open.html"),
+        )
+    }
+
+    #[test]
+    fn this_computers_key_is_the_owners_and_is_the_only_thing_loopback_accepts() {
+        let (token_file, devices_file, open_file) = local_paths("local_key");
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        assert_eq!(token.len(), TOKEN_BYTES * 2);
+
+        let found = auth
+            .identify(&token)
+            .expect("the key in the file is accepted");
+        assert_eq!(found.owner, DeviceOwner::Owner);
+        assert_eq!(found.label, LOCAL_DEVICE_LABEL);
+
+        assert!(auth.identify("not the key").is_none());
+        assert!(auth.identify("").is_none());
+        // No phrase and no code stand behind it: nothing pairs with loopback.
+        assert!(!auth.phrase_matches(&token));
+        assert!(!auth.phrase_matches(""));
+        assert!(!auth.code_matches("ABCD1234"));
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn the_key_survives_a_restart_so_an_open_tab_keeps_working() {
+        let (token_file, devices_file, open_file) = local_paths("local_key_kept");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let first = std::fs::read_to_string(&token_file).unwrap();
+        let again = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), first);
+        assert!(again.identify(&first).is_some());
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_key_file_out_of_step_with_the_device_file_is_replaced_not_trusted() {
+        let (token_file, devices_file, open_file) = local_paths("local_key_mismatch");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        // Somebody writes a key of their choosing over the file. It is well formed, but the
+        // device file does not answer to it, so it must not become the key.
+        let planted = "ab".repeat(TOKEN_BYTES);
+        std::fs::write(&token_file, &planted).unwrap();
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let now = std::fs::read_to_string(&token_file).unwrap();
+        assert_ne!(now, planted);
+        assert!(auth.identify(&planted).is_none());
+        assert!(auth.identify(&now).is_some());
+
+        // A mangled file is started again from scratch too.
+        std::fs::write(&token_file, "not hex at all").unwrap();
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let fresh = std::fs::read_to_string(&token_file).unwrap();
+        assert_eq!(fresh.len(), TOKEN_BYTES * 2);
+        assert!(auth.identify(&fresh).is_some());
+        assert!(
+            auth.identify(&now).is_none(),
+            "the replaced key stops working"
+        );
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn the_open_page_carries_the_key_in_the_fragment_and_runs_no_script() {
+        let (token_file, devices_file, open_file) = local_paths("local_open_page");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let page = std::fs::read_to_string(&open_file).unwrap();
+        assert!(page.contains(&format!("/#{LOCAL_KEY_FRAGMENT}={token}")));
+        assert!(page.contains("no-referrer"));
+        assert!(!page.to_ascii_lowercase().contains("<script"));
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_and_the_open_page_are_readable_by_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (token_file, devices_file, open_file) = local_paths("local_key_mode");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        for file in [&token_file, &devices_file, &open_file] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} should be 0600", file.display());
+        }
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
     }
 }
