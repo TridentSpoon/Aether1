@@ -84,6 +84,28 @@ impl Kind {
         ]
     }
 
+    /// The jobs a piece of work in AETHER CODE can be, in the order a picker should offer
+    /// them.
+    ///
+    /// Step B of the seat design: a task gets one of these as its kind, and the kind picks
+    /// the model. The other four are not offered, because none of them is a piece of coding
+    /// work -- a task is never "transcribing speech", and a task marked "judging where a
+    /// question goes" would hand the coding model's job to the router's classifier.
+    pub fn work() -> [Kind; 5] {
+        [
+            Kind::ReadCode,
+            Kind::WriteCode,
+            Kind::Review,
+            Kind::Plan,
+            Kind::Summarise,
+        ]
+    }
+
+    /// Whether a task may have this as its kind. See `work`.
+    pub fn is_work(self) -> bool {
+        Kind::work().contains(&self)
+    }
+
     /// The stable key. Hyphenated and lowercase, because it is stored and sent over HTTP.
     pub fn key(self) -> &'static str {
         match self {
@@ -175,6 +197,9 @@ pub struct Seat {
     /// `set` will refuse it, naming where to go.
     pub owned: bool,
     pub note: &'static str,
+    /// Whether a task in AETHER CODE can be this kind of work, so the panel's kind picker is
+    /// drawn from this listing rather than from a list of its own -- see `Kind::work`.
+    pub work: bool,
 }
 
 /// The picks this module owns, as stored.
@@ -268,6 +293,7 @@ pub fn listing(db: &MemoryDb) -> Vec<Seat> {
             setting: kind.home().unwrap_or(SETTING),
             owned: kind.settable_here(),
             note: kind.note(),
+            work: kind.is_work(),
         })
         .collect()
 }
@@ -446,6 +472,36 @@ mod tests {
             7,
             "every job but transcription and the voice is set here"
         );
+    }
+
+    /// A task can be the five pieces of coding work and nothing else, and the listing says
+    /// which those are so the panel need not keep its own copy.
+    #[test]
+    fn only_the_coding_jobs_can_be_a_task_kind() {
+        let work: Vec<&str> = Kind::work().iter().map(|kind| kind.key()).collect();
+        assert_eq!(
+            work,
+            ["read-code", "write-code", "review", "plan", "summarise"]
+        );
+        for kind in [
+            Kind::Transcribe,
+            Kind::Speak,
+            Kind::DescribeImage,
+            Kind::Judge,
+        ] {
+            assert!(
+                !kind.is_work(),
+                "{} is not a piece of coding work",
+                kind.key()
+            );
+        }
+        let db = db();
+        let marked: Vec<&str> = listing(&db)
+            .into_iter()
+            .filter(|seat| seat.work)
+            .map(|seat| seat.kind)
+            .collect();
+        assert_eq!(marked, work);
     }
 
     /// Keys are stable, because they are stored and sent over HTTP.
