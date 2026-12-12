@@ -102,6 +102,27 @@ function apiFetch(path, options) {
         });
 }
 
+/* A clip the server synthesized, as something an `<audio>` element can play.
+ *
+ * The server hands back a path under `/api/audio`, which is behind the token like every other
+ * route. A media element cannot attach a header to the request it makes, so pointing one at
+ * that path is a 401 on any server that asks for a token -- every `--lan` server always, and
+ * loopback now too. So the clip is fetched here, through `apiFetch` and its credential, and
+ * played from a blob URL, which is this page's own origin and needs no header at all.
+ *
+ * Resolves to null when there is no clip or it could not be fetched; callers already treat
+ * a missing URL as "nothing to play". */
+async function apiAudioUrl(path) {
+    if (!path) return null;
+    try {
+        const response = await apiFetch(path);
+        if (!response.ok) return null;
+        return URL.createObjectURL(await response.blob());
+    } catch (e) {
+        return null;
+    }
+}
+
 /* The credential for the `/ws/*` routes. Not the same one: a socket is opened with a
  * single-use ticket, bought with the device token at `/api/ws-ticket`, so a handshake that
  * ends up in a log is worth nothing a minute later. It travels as a WebSocket subprotocol
@@ -117,6 +138,18 @@ function apiWsProtocols() {
 document.addEventListener('DOMContentLoaded', () => {
     const hologram = new HologramAvatar('hologram-viewport');
     const voiceEngine = new VoiceAudioEngine();
+
+    /* Plays a clip that nothing will play again -- a voice test, a voice preview -- and lets
+       go of it afterwards. A blob URL keeps its clip in memory until it is revoked, so one
+       made per test and never revoked would pile up for as long as the page is open. Clips
+       a message keeps for its replay button are not played through here. */
+    async function playOnce(url) {
+        try {
+            return await voiceEngine.playTTSAudio(url);
+        } finally {
+            if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+        }
+    }
 
     /* Which turn's speech is allowed to reach the queue.
        A reply is spoken sentence by sentence as it streams, so at any moment some of it is
@@ -4235,7 +4268,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const audioUrl = IS_TAURI
                 ? (autoSpeak ? await synthesizeSpeechUrl(data.greeting, data.voice) : null)
-                : (data.audio_url ? API_BASE + data.audio_url : null);
+                : await apiAudioUrl(data.audio_url);
             updateAgentNameDisplay(data.name);
 
             if (data.name.includes("R.E.D.")) { applyAvatar('red'); applyThemePreset('red'); }
@@ -5069,6 +5102,11 @@ document.addEventListener('DOMContentLoaded', () => {
        nothing would land in whichever was switched to last. */
     let codeTasks = [];
     let codeTaskId = null;
+    /* The kinds a task can be, each with what is earmarked for it, read from the same seat
+       listing The Brain draws. Kept here so the rail does not carry a second copy of the
+       five names that could drift from the backend's. Empty until read, and an empty list
+       draws no picker rather than a broken one. */
+    let codeTaskKinds = [];
 
     /* Set by the terminal block below. A tab's view has no layout box while it is hidden,
        so xterm measures zero there and the shell would keep that size once it is shown --
@@ -5274,14 +5312,43 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshCodeChatModel() {
         if (!codeChatModel) return;
         try {
-            const advice = IS_TAURI
-                ? await tauriInvoke('code_advice_rust')
-                : await (await apiFetch('/api/code/advice')).json();
+            /* Which model the next turn goes to is asked of the backend, because the turn asks
+               the same function and the strip must not name one model while the turn goes to
+               another. Asked first: a task whose kind has its earmarked model installed can be
+               answered even when no coding model is downloaded, and the strip must say so
+               rather than claim there is nothing to answer with. */
+            const task = codeTaskId;
+            const [advice, chosen] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('code_advice_rust')
+                    : apiFetch('/api/code/advice').then(r => r.json()),
+                IS_TAURI
+                    ? tauriInvoke('code_task_model_rust', { task })
+                    : apiFetch(`/api/code/tasks/model?task=${encodeURIComponent(task || '')}`)
+                        .then(async r => {
+                            if (!r.ok) throw new Error(await r.text());
+                            return r.json();
+                        }),
+            ]);
+            if (task !== codeTaskId) return;
+            codeChatModel.title = '';
+            if (chosen && chosen.from_seat) {
+                const kind = codeTaskKinds.find(k => k.kind === chosen.kind);
+                codeChatModel.textContent = `answering: ${chosen.model} (earmarked for ${kind ? kind.label.toLowerCase() : chosen.kind})`;
+                codeChatModel.className = 'text-slate-400 truncate';
+                return;
+            }
             if (!advice || !advice.model_installed) {
                 codeChatModel.textContent = advice && advice.model
                     ? `no coding model downloaded yet -- ${advice.model} is the one for this machine`
                     : 'no coding model downloaded yet';
                 codeChatModel.className = 'text-amber-400/80 truncate';
+                return;
+            }
+            if (chosen && chosen.note) {
+                codeChatModel.textContent = `answering: ${chosen.model} -- ${chosen.note}`;
+                codeChatModel.className = 'text-amber-400/80 truncate';
+                codeChatModel.title = chosen.note;
                 return;
             }
             codeChatModel.textContent = `answering: ${advice.model}`;
@@ -5846,14 +5913,31 @@ document.addEventListener('DOMContentLoaded', () => {
             : codeTaskCall(null, '/api/code/tasks/pin', { id, on });
     const codeTaskDelete = (id) =>
         codeTaskCall('code_task_delete_rust', '/api/code/tasks/delete', { id });
+    /* An empty kind clears it, and the task runs on the coding model again. */
+    const codeTaskKind = (id, kind) =>
+        codeTaskCall('code_task_kind_rust', '/api/code/tasks/kind', { id, kind: kind || null });
+
+    async function loadCodeTaskKinds() {
+        try {
+            const seats = IS_TAURI
+                ? await tauriInvoke('task_seats_rust')
+                : await (await apiFetch('/api/task/models')).json();
+            codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
+        } catch (e) {
+            codeTaskKinds = [];
+        }
+    }
 
     /* One line under a task's name. The state is not repeated here: the list is grouped
        under headings that already say it, and a row reading "open" inside a group headed
        OPEN is a word the eye has to skip. What is left is the one fact the heading cannot
        carry. */
     function codeTaskSubtitle(task) {
-        if (!task.messages) return 'nothing asked yet';
-        return task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        const said = !task.messages
+            ? 'nothing asked yet'
+            : task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        /* The kind first, because it is what the task is; the count is how far it has got. */
+        return task.kind_label ? `${task.kind_label} · ${said}` : said;
     }
 
     /* The list broken into its three groups, in the order they are drawn, with the empty
@@ -6029,6 +6113,34 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (next === null) return;
                     codeTaskAction(() => codeTaskRename(task.id, next));
                 });
+                /* What kind of work this is, which picks the model it runs on. A select
+                   rather than a verb, because the answer is one of five and a prompt box
+                   would invite typing a sixth. Each option names what is earmarked for it,
+                   so choosing a kind says what choosing it does. */
+                if (codeTaskKinds.length) {
+                    const pick = document.createElement('select');
+                    pick.className = 'bg-transparent text-[10px] text-slate-500 hover:text-cyan-300 max-w-[16rem]';
+                    pick.setAttribute('aria-label', 'What kind of work this is');
+                    pick.title = 'What kind of work this is. The kind picks the model it runs on.';
+                    const none = document.createElement('option');
+                    none.value = '';
+                    none.textContent = 'any kind';
+                    pick.appendChild(none);
+                    codeTaskKinds.forEach(kind => {
+                        const option = document.createElement('option');
+                        option.value = kind.kind;
+                        option.textContent = kind.model
+                            ? `${kind.label} (${kind.model})`
+                            : kind.label;
+                        pick.appendChild(option);
+                    });
+                    pick.value = task.kind || '';
+                    /* The row switches task on click; choosing from this must not. */
+                    pick.addEventListener('click', ev => ev.stopPropagation());
+                    pick.addEventListener('change', () =>
+                        codeTaskAction(() => codeTaskKind(task.id, pick.value)));
+                    tools.appendChild(pick);
+                }
                 /* `main` is the conversation AETHER CODE had before it had tasks, and the
                    backend will not remove it -- asking empties it instead. Saying so on the
                    button is better than offering a delete that quietly does something
@@ -6087,7 +6199,8 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadCodeTasks(opts) {
         const keep = opts && opts.keepTranscript;
         try {
-            codeTasks = await codeTasksFetch() || [];
+            [codeTasks] = await Promise.all([codeTasksFetch(), loadCodeTaskKinds()]);
+            codeTasks = codeTasks || [];
         } catch (e) {
             codeTasks = [];
         }
@@ -6098,6 +6211,9 @@ document.addEventListener('DOMContentLoaded', () => {
         paintCodeTaskMenu();
         paintCodeTaskRail();
         loadCodeJournal();
+        /* The open task's kind decides the model, so the strip is redrawn whenever the list
+           is: after a switch, and after the kind itself changed. */
+        refreshCodeChatModel();
         if (!keep || moved) await loadCodeChatMessages();
     }
 
@@ -9060,7 +9176,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const resp = await apiFetch('/api/voice/test', { method: 'POST' });
                 if (!resp.ok) throw new Error(`voice test failed: ${resp.status}`);
                 report = await resp.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
 
             renderVoiceAttempts(report.attempts);
@@ -9070,7 +9186,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // audible too -- a separate player would only prove that a separate player
                 // works. It supersedes any reply still being spoken rather than queueing
                 // behind it, which is what you want from a button marked "test".
-                await voiceEngine.playTTSAudio(url);
+                await playOnce(url);
                 setVoiceStatus(`It spoke, using ${report.engine}. If you heard nothing, the problem is this computer's sound rather than Aurora1 -- check the volume and which output device is selected.`, 'good');
             } else {
                 setVoiceStatus(`Nothing could speak. ${report.why || 'No engine reported a reason.'}`, 'bad');
@@ -9945,11 +10061,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
                 report = await response.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
             renderVoiceAttempts(report.attempts);
             if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
-            await voiceEngine.playTTSAudio(url);
+            await playOnce(url);
             return { ok: true, message: `That is ${voice}. If you heard nothing, the voice worked and the speaker did not.` };
         } catch (error) {
             return { ok: false, message: `Preview failed: ${error.message || error}` };
@@ -13874,7 +13990,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             if (!resp.ok) throw new Error(`tts request failed: ${resp.status}`);
             const data = await resp.json();
-            return data.audio_url ? API_BASE + data.audio_url : null;
+            return apiAudioUrl(data.audio_url);
         } catch (e) {
             console.warn('TTS synthesis failed', e);
             showVoiceFailedCard(e);

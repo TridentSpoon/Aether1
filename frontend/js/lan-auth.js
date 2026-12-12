@@ -20,8 +20,8 @@
  *    people end up leaving the phrase in a note next to the machine. It is scoped to the
  *    server's own origin, cleared the moment the server stops honouring it, and revocable
  *    from the other end at any time (`aether1 revoke <id>`, or Revoke in the pane).
- * 3. **The desktop shell never sees any of this.** It talks to loopback, which needs no
- *    token at all, so `IS_TAURI` short-circuits every path here rather than the app
+ * 3. **The desktop shell never sees any of this.** It reaches the engine through `invoke`,
+ *    not this server, so `IS_TAURI` short-circuits every path here rather than the app
  *    carrying a credential it has no use for.
  *
  * What changed since: a one-time code is all this prompt can pair with now. The standing
@@ -31,6 +31,15 @@
  * that answered. The app's own pairing binds its proof and is where a phrase belongs; a
  * code is single-use and ten minutes long, so it stays typeable here. A correct phrase
  * typed in anyway is refused in words that say what to do instead, rather than as "wrong".
+ *
+ * And since: loopback has a key too. `aether1 --serve` without --lan used to take any request
+ * from this machine, which let any program on it change settings as the owner, so it now
+ * goes through the same token check as --lan with one device behind it: this computer. A
+ * browser gets that key from `backend/serve_local_open.html`, which start.sh opens. That page
+ * sends the browser here with the key in the address's fragment -- never sent to a server,
+ * never in the process list -- and this file takes it, stores it like a paired token and
+ * strips it from the address before anything else runs. There is nothing to type on
+ * loopback, so the gate there says where the key comes from instead of asking for a code.
  */
 
 (function () {
@@ -54,6 +63,17 @@
      * able to pair -- it just pairs again next reload. Every access is guarded rather than
      * assuming localStorage is there and writable. */
     let memoryToken = null;
+
+    /* The fragment key `serve_auth::LOCAL_KEY_FRAGMENT` names, and the shape of the key itself:
+     * 32 random bytes as hex. Anything else in the fragment is left alone. */
+    const LOCAL_KEY_FRAGMENT = 'aether1-key';
+    const KEY_SHAPE = /^[0-9a-f]{64}$/i;
+
+    /* Whether this page is the loopback server's: plain http on one of this machine's own
+     * names. `--lan` is always https, so the two never look alike. */
+    const IS_LOOPBACK_PAGE = !IS_TAURI
+        && window.location.protocol === 'http:'
+        && ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname);
 
     function readToken() {
         try {
@@ -81,9 +101,30 @@
         }
     }
 
+    /* Takes this computer's key out of the address, if the open page put it there, and
+     * stores it. Run once, now, before app.js exists: the key has to be in hand before the
+     * first request goes out, and out of the address before anything can read it from there
+     * -- a bookmark, the history list, a screenshot of the address bar. */
+    function adoptKeyFromAddress() {
+        if (!IS_LOOPBACK_PAGE) return;
+        const hash = window.location.hash || '';
+        const prefix = `#${LOCAL_KEY_FRAGMENT}=`;
+        if (!hash.startsWith(prefix)) return;
+        const key = hash.slice(prefix.length);
+        if (KEY_SHAPE.test(key)) writeToken(key);
+        try {
+            window.history.replaceState(
+                null, '', window.location.pathname + window.location.search
+            );
+        } catch (e) {
+            window.location.hash = '';
+        }
+    }
+    adoptKeyFromAddress();
+
     /* Adds the credential to a fetch's options without disturbing whatever headers the
      * caller set. Returns the options unchanged when there is nothing to add, so the desktop
-     * app and a loopback browser tab send exactly the bytes they always did. */
+     * app sends exactly the bytes it always did. */
     function authorize(options) {
         if (IS_TAURI) return options;
         const token = readToken();
@@ -115,16 +156,15 @@
      * the array fails in a way that takes an afternoon to read. There is no synchronous way
      * to do this: a ticket has to be asked for, and asking is a round trip.
      *
-     * Falls back to the plain subprotocol alone whenever there is no ticket to be had. On
-     * loopback and in the desktop shell that is the right answer and always was, because
-     * neither is behind the token layer. On a LAN origin it means the handshake is refused,
-     * which is the same refusal the page is already showing a prompt about. */
+     * Falls back to the plain subprotocol alone whenever there is no ticket to be had. In
+     * the desktop shell that is the right answer, because it does not use these sockets. On
+     * a LAN or loopback origin it means the handshake is refused, which is the same refusal
+     * the page is already showing a prompt about. */
     async function wsProtocols() {
         if (IS_TAURI) return [WS_PROTOCOL];
         const token = readToken();
-        /* No token means not paired, which means there is nothing to buy a ticket with.
-         * It also covers loopback in a browser, where `/api/ws-ticket` is not even
-         * mounted -- the route only exists under `--lan`. */
+        /* No token means not paired (or, on loopback, not opened through the open page),
+         * which means there is nothing to buy a ticket with. */
         if (!token) return [WS_PROTOCOL];
         try {
             const response = await fetch('/api/ws-ticket', authorize({ method: 'POST' }));
@@ -174,6 +214,10 @@
      * request 401s is worse than a prompt that says why. */
     function showGate(message) {
         if (IS_TAURI) return;
+        if (IS_LOOPBACK_PAGE) {
+            showLocalGate();
+            return;
+        }
         if (gate) {
             if (message) setNote(message, 'bad');
             return;
@@ -242,6 +286,51 @@
         sync();
         field.focus();
         if (message) setNote(message, 'bad');
+    }
+
+    /* The loopback version of the gate. Nothing to type: the key is in a file on this
+     * computer, and the way to hand it to a browser is to open the page start.sh opens. Built
+     * with text nodes rather than markup because there is nothing here that needs markup. */
+    function showLocalGate() {
+        if (gate) return;
+        gate = document.createElement('div');
+        gate.id = 'lan-pair-gate';
+        gate.setAttribute(
+            'style',
+            'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;'
+            + 'justify-content:center;padding:24px;background:rgba(6,10,16,0.94);'
+            + 'backdrop-filter:blur(6px);font-family:system-ui,-apple-system,sans-serif;'
+            + 'color:#dbeafe;overflow:auto;'
+        );
+        const card = document.createElement('div');
+        card.setAttribute(
+            'style',
+            'width:100%;max-width:30rem;border:1px solid rgba(56,189,248,0.35);'
+            + 'border-radius:12px;background:rgba(8,15,26,0.96);padding:22px;'
+            + 'box-shadow:0 18px 50px rgba(0,0,0,0.5)'
+        );
+        const title = document.createElement('h1');
+        title.setAttribute(
+            'style',
+            'margin:0 0 10px;font-size:1.05rem;letter-spacing:0.04em;'
+            + 'text-transform:uppercase;color:#7dd3fc'
+        );
+        title.textContent = "Open AETHER1 with this computer's key";
+        const body = document.createElement('p');
+        body.setAttribute('style', 'margin:0 0 10px;font-size:0.85rem;line-height:1.5;color:#94a3b8');
+        body.textContent = 'This tab does not have the key the server asks for. Start AETHER1 '
+            + 'with start.sh, which opens it for you, or open the file '
+            + 'backend/serve_local_open.html in the AETHER1 folder. The key itself is in '
+            + 'backend/serve_local_token, readable only by you.';
+        const why = document.createElement('p');
+        why.setAttribute('style', 'margin:0;font-size:0.8rem;line-height:1.45;color:#64748b');
+        why.textContent = 'Without a key, any program on this computer could change your '
+            + 'settings through this server, sandbox switch included.';
+        card.appendChild(title);
+        card.appendChild(body);
+        card.appendChild(why);
+        gate.appendChild(card);
+        document.body.appendChild(gate);
     }
 
     function setNote(text, tone) {
@@ -318,13 +407,15 @@
         if (IS_TAURI) return;
         const had = !!readToken();
         clearToken();
+        /* On loopback a refused key is one that was replaced (the token file was deleted or
+         * rewritten), and the local gate says how to get the new one. */
         showGate(had ? 'That device is no longer paired. Pair it again to carry on.' : '');
     }
 
     /* Asked once at load, so the prompt is up before the interface starts failing behind it
      * rather than after. `/api/static-info` is the cheapest route behind the token wall and
-     * says nothing itself; loopback answers it without a token, which is exactly the case
-     * that must see no prompt. */
+     * says nothing itself. On loopback it is behind the same wall now, and a tab opened
+     * through the open page has the key by this point, so it sees no prompt. */
     async function probe() {
         if (IS_TAURI) return;
         try {

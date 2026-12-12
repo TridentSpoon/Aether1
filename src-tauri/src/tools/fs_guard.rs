@@ -143,6 +143,11 @@ const DENIED_NAMES: &[&str] = &[
     "serve_pair_code.json",
     "serve_peers.json",
     "serve_key.pem",
+    // This computer's key for the loopback server, stored as itself, the device file that
+    // answers to it, and the page that carries it to a browser.
+    "serve_local_token",
+    "serve_local_device.json",
+    "serve_local_open.html",
     "github_token",
     "id_rsa",
     "id_ed25519",
