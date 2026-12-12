@@ -2834,6 +2834,9 @@ pub fn code_run_approved(
     }
     let argv = split_approved_command(command)?;
     let first = argv.first().map(String::as_str).unwrap_or("");
+    if let Some(refusal) = shell_builtin_refusal(first) {
+        return Err(refusal);
+    }
     if first == "gh" {
         if remember_similar {
             return Err("GitHub changes are always approved one at a time.".to_string());
@@ -2855,6 +2858,28 @@ pub fn code_run_approved(
         engine.db(),
         &serde_json::json!({ "argv": argv, "timeout_secs": 300 }),
     )
+}
+
+/// Why a shell's own word cannot be run on its own, or None when `program` is a program.
+///
+/// An approved command is argv handed to the sandbox, never a shell, so `cd` reached bwrap
+/// as a program to execute and came back as `bwrap: execvp cd: No such file or directory`
+/// -- true, and no help to anyone. Even run through a shell it would do nothing: each
+/// approved command starts afresh in the project folder, so a change of folder, a variable
+/// or an alias would be gone before the next one ran.
+fn shell_builtin_refusal(program: &str) -> Option<String> {
+    const BUILTINS: &[&str] = &[
+        "cd", "pushd", "popd", "export", "source", ".", "alias", "unalias", "set", "unset", "exit",
+    ];
+    if !BUILTINS.contains(&program) {
+        return None;
+    }
+    Some(format!(
+        "`{program}` is part of a shell rather than a program, so Aurora1 has nothing to run. \
+         Each approved command starts on its own in the project folder, so it would not carry \
+         over to the next one either. Use To terminal for it, or give the next command the \
+         path it needs."
+    ))
 }
 
 /// A small shell-word reader for one-time approvals. Shell operators and expansions are
@@ -4170,6 +4195,16 @@ mod tests {
         assert!(split_approved_command("cargo test; rm -rf /").is_err());
         assert!(split_approved_command("gh pr create $(touch /tmp/x)").is_err());
         assert!(split_approved_command("cargo test 'unfinished").is_err());
+    }
+
+    /// `cd my-html-project` came back as "bwrap: execvp cd: No such file or directory".
+    #[test]
+    fn a_shell_word_is_refused_in_words_before_the_sandbox() {
+        let refusal = shell_builtin_refusal("cd").unwrap();
+        assert!(refusal.contains("To terminal"), "{refusal}");
+        assert!(shell_builtin_refusal("export").is_some());
+        assert!(shell_builtin_refusal("cargo").is_none());
+        assert!(shell_builtin_refusal("mkdir").is_none());
     }
 
     #[test]

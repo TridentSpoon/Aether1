@@ -5709,6 +5709,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         row.appendChild(button);
 
+        /* `cd`, `export` and the like are words a shell understands, not programs, and every
+           approved command starts afresh in the project folder, so running one alone does
+           nothing. The terminal button stays: in a terminal they mean what they say. */
+        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)) {
+            wrapper.appendChild(row);
+            return wrapper;
+        }
         const githubCommand = /^\s*gh\s+/.test(command);
         const externalWrite = /^\s*(?:gh\s+pr\s+(?:create|merge)|git\s+push)\b/.test(command);
         const approve = document.createElement('button');
@@ -5760,10 +5767,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function runApprovedCodeCommand(command, rememberSimilar, approval, choices) {
         choices.querySelectorAll('button').forEach(button => { button.disabled = true; });
-        const output = document.createElement('pre');
-        output.className = 'mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-[10px] font-mono text-slate-200';
+        /* One result per command, replaced by the next run rather than stacked under it. The
+           buttons stay live after a run, so the command can be run again on purpose, but on
+           2026-12-12 a stack of three results under one `mkdir` read as one press having run
+           it three times. The first button now says Run again once it has run. */
+        let output = approval.querySelector('pre.code-run-output');
+        if (!output) {
+            output = document.createElement('pre');
+            output.className = 'code-run-output mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-[10px] font-mono text-slate-200';
+            approval.appendChild(output);
+        }
+        output.classList.remove('text-amber-300');
         output.textContent = 'Running the approved command…';
-        approval.appendChild(output);
         try {
             let result;
             if (IS_TAURI) {
@@ -5777,11 +5792,13 @@ document.addEventListener('DOMContentLoaded', () => {
             output.classList.add('text-amber-300');
         } finally {
             choices.querySelectorAll('button').forEach(button => { button.disabled = false; });
+            const first = choices.querySelector('button');
+            if (first && !rememberSimilar) first.textContent = 'Run again';
             approval.classList.remove('hidden');
         }
     }
 
-    function appendCodeMessage(sender, text, commands) {
+    function appendCodeMessage(sender, text, commands, stamp) {
         if (!codeChatMessages) return null;
         const isUser = sender === 'user';
         const msgDiv = document.createElement('div');
@@ -5793,7 +5810,11 @@ document.addEventListener('DOMContentLoaded', () => {
         who.innerHTML = isUser ? '👤 <strong>OPERATOR</strong>' : '⌨ <strong>AETHER CODE</strong>';
         header.appendChild(who);
         const when = document.createElement('span');
-        when.textContent = new Date().toLocaleTimeString();
+        /* When it was said, as the main conversation does (see storedTime). With `new Date()`
+           a reopened transcript came back with every message stamped the moment it was
+           reopened, which on 2026-12-12 read as a whole afternoon's conversation having
+           happened at 11:51:28. */
+        when.textContent = (storedTime(stamp) || new Date()).toLocaleTimeString();
         header.appendChild(when);
         msgDiv.appendChild(header);
 
@@ -6243,7 +6264,7 @@ document.addEventListener('DOMContentLoaded', () => {
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
             (history || []).forEach(m => {
-                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands);
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp);
                 if (msgDiv) attachSources(msgDiv, m.sources);
             });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;

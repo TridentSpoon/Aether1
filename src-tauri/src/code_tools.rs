@@ -117,6 +117,14 @@ pub fn catalog(db: &MemoryDb) -> Vec<&'static str> {
         .collect()
 }
 
+/// The name of every tool there is, granted or not: what a call written as plain text is
+/// recognised by (`code_chat::bare_calls`). A name the operator has switched off still
+/// counts, because `call` refuses it in words, and that refusal is more use to the model
+/// than its line being offered as a shell command.
+pub fn names() -> Vec<&'static str> {
+    CAPABILITIES.iter().map(|cap| cap.name).collect()
+}
+
 /// Whether anything at all is available. An empty catalog means the tool instructions are
 /// left out of the prompt entirely -- telling a model about a protocol it has no tools for
 /// is a way to get it calling tools that do not exist.
