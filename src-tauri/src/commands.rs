@@ -2919,10 +2919,20 @@ fn valid_project_name(name: &str) -> Result<&str, String> {
 /// in the project folder, and the run card says which folder that is.
 pub fn code_run_folder(engine: &LlmEngine, command: &str) -> Value {
     match crate::code_workspace::root(engine.db()) {
-        Ok(root) => serde_json::json!({
-            "folder": shown_path(&root),
-            "terminal_line": terminal_line_in(&root, command),
-        }),
+        Ok(root) => match terminal_line_in(&root, command) {
+            Some(line) => serde_json::json!({
+                "folder": shown_path(&root),
+                "terminal_line": line,
+            }),
+            // Typed without the change of folder it would run in the home folder while the
+            // card promises the project folder, so nothing is typed at all.
+            None => serde_json::json!({
+                "folder": shown_path(&root),
+                "terminal_line": Value::Null,
+                "why": "the project folder's name has a quote or backslash in it, which \
+                        cannot be typed safely in front of a command",
+            }),
+        },
         Err(why) => serde_json::json!({
             "folder": Value::Null,
             "terminal_line": command,
@@ -2940,29 +2950,30 @@ fn shown_path(path: &std::path::Path) -> String {
 
 /// `command`, preceded by a change into `root` in the shell the terminal runs. The whole
 /// line is typed and nothing more: it still runs only when the operator presses Return, and
-/// they can see the folder it will run in before they do. A path the quoting cannot carry
-/// is left out rather than typed wrong, and the command goes in as it was.
-fn terminal_line_in(root: &std::path::Path, command: &str) -> String {
+/// they can see the folder it will run in before they do. None for a path the quoting
+/// cannot carry: typed wrong it would run somewhere else, and typed without it, in the
+/// home folder.
+fn terminal_line_in(root: &std::path::Path, command: &str) -> Option<String> {
     let path = shown_path(root);
     if path.contains(['\n', '\r']) {
-        return command.to_string();
+        return None;
     }
     #[cfg(windows)]
     {
         // cmd.exe, which is what the terminal opens on Windows. `/d` changes drive as well.
         if path.contains('"') {
-            return command.to_string();
+            return None;
         }
-        format!("cd /d \"{path}\" && {command}")
+        Some(format!("cd /d \"{path}\" && {command}"))
     }
     #[cfg(not(windows))]
     {
         // Single quotes mean the same in sh, bash, zsh and fish as long as the path holds
         // no quote or backslash of its own, and `&&` is understood by all four.
         if path.contains(['\'', '\\']) {
-            return command.to_string();
+            return None;
         }
-        format!("cd '{path}' && {command}")
+        Some(format!("cd '{path}' && {command}"))
     }
 }
 
@@ -4332,12 +4343,13 @@ mod tests {
     fn the_terminal_line_runs_in_the_project_folder() {
         let root = std::path::Path::new("/home/someone/Projects/site");
         assert_eq!(
-            terminal_line_in(root, "cd my-html-project"),
-            "cd '/home/someone/Projects/site' && cd my-html-project"
+            terminal_line_in(root, "cd my-html-project").as_deref(),
+            Some("cd '/home/someone/Projects/site' && cd my-html-project")
         );
-        // A path the quotes cannot carry is not typed wrong: the command goes in alone.
+        // A path the quotes cannot carry is not typed at all: without the change of folder
+        // the command would run in the home folder.
         let odd = std::path::Path::new("/home/someone/it's here");
-        assert_eq!(terminal_line_in(odd, "ls"), "ls");
+        assert_eq!(terminal_line_in(odd, "ls"), None);
     }
 
     #[test]

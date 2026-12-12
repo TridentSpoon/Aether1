@@ -5770,6 +5770,14 @@ document.addEventListener('DOMContentLoaded', () => {
                folder that mkdir made. On 2026-12-12 the terminal was in the home folder and
                said it did not exist. Still only typed: Return is the operator's. */
             const place = await codeRunFolder(command);
+            /* A project folder whose name cannot be typed in front of the command: typing
+               the command alone would run it in the home folder, so nothing is typed. */
+            if (place.folder && !place.terminal_line) {
+                button.textContent = '⚠ folder name';
+                button.title = place.why || 'The project folder name cannot be typed safely.';
+                setTimeout(() => { button.textContent = '⌨ To terminal'; }, 2500);
+                return;
+            }
             const typed = await sendToTerminal(place.terminal_line || command);
             /* Said on the button rather than in the conversation: the operator is looking
                at the button they just pressed, and the terminal is where the answer is. */
