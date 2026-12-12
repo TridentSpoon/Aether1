@@ -370,9 +370,15 @@ pub fn commands_in(markdown: &str) -> Vec<String> {
             if bare_call_on(&command, &code_tools::names()).is_some() {
                 continue;
             }
-            // A model asked twice in one reply to `cd` somewhere repeats itself, and two
-            // identical buttons are a worse answer than one.
-            if !found.iter().any(|have| have == &command) {
+            // Two identical buttons are a worse answer than one -- except for a change of
+            // folder, which the panel carries to the lines after it (`carried_folder` in
+            // commands.rs). `cd sub`, `cd ..`, `cd sub`, `cat notes.txt` with the second
+            // `cd sub` dropped would run `cat` one folder too high.
+            let changes_folder = matches!(
+                command.split_whitespace().next(),
+                Some("cd" | "pushd" | "popd")
+            );
+            if changes_folder || !found.iter().any(|have| have == &command) {
                 found.push(command);
             }
             if found.len() == MAX_COMMANDS {
@@ -1374,6 +1380,16 @@ mod tests {
     fn the_same_command_twice_is_one_button() {
         let reply = "```bash\ncargo test\n```\nthen again\n```bash\ncargo test\n```";
         assert_eq!(commands_in(reply), vec!["cargo test"]);
+    }
+
+    /// A repeated cd is kept, because later lines run in the folder it leaves them in.
+    #[test]
+    fn a_repeated_change_of_folder_is_kept_in_order() {
+        let reply = "```bash\ncd sub\ncd ..\ncd sub\ncat notes.txt\ncat notes.txt\n```";
+        assert_eq!(
+            commands_in(reply),
+            vec!["cd sub", "cd ..", "cd sub", "cat notes.txt"]
+        );
     }
 
     /// A forty-line script is a file, not forty buttons.

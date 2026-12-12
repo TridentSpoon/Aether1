@@ -3169,6 +3169,17 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
                     })
                 }
             };
+            // The words stay inside the project folder, but a link inside it can point out
+            // of it, and the terminal follows links. Run with Aurora1 is checked for this by
+            // `code_workspace::resolve`; To terminal is checked here. A folder that is not
+            // there yet has no link to follow, and the run refuses it until it is.
+            if let Some(why) = leaves_through_a_link(&root, &folder) {
+                return serde_json::json!({
+                    "folder": Value::Null,
+                    "terminal_line": Value::Null,
+                    "why": why,
+                });
+            }
             let missing = split_approved_command(command.trim())
                 .map(|argv| missing_inputs(&folder, &argv))
                 .unwrap_or_default();
@@ -3198,6 +3209,23 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
             "why": why,
         }),
     }
+}
+
+/// Why `folder`, which is inside `root` by its words, is somewhere else on disk: a link or
+/// junction on the way that points out of the project folder. None when it stays inside,
+/// or is not there yet. `root` is already canonical (`code_workspace::root`).
+fn leaves_through_a_link(root: &std::path::Path, folder: &std::path::Path) -> Option<String> {
+    let real = folder.canonicalize().ok()?;
+    if real.starts_with(root) {
+        return None;
+    }
+    Some(format!(
+        "{} is a link to {}, outside the project folder, so neither button will run the \
+         lines below the cd there. Use a folder inside the project, or run them in the \
+         terminal yourself.",
+        shown_path(folder),
+        shown_path(&real)
+    ))
 }
 
 /// A path as the operator would write it: on Windows without the `\\?\` that
@@ -4729,6 +4757,24 @@ mod tests {
         assert!(
             missing_inputs(&dir.path().join("later"), &words("xdg-open index.html")).is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_carried_folder_that_links_out_of_the_project_is_refused() {
+        let base = std::env::temp_dir().join(format!("aether1_link_{}", std::process::id()));
+        let root = base.join("project");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("out")).unwrap();
+        let base = Scratch(base);
+        let root = root.canonicalize().unwrap();
+        assert!(leaves_through_a_link(&root, &root.join("inside")).is_none());
+        assert!(leaves_through_a_link(&root, &root.join("not-yet")).is_none());
+        let why = leaves_through_a_link(&root, &root.join("out")).unwrap();
+        assert!(why.contains("outside the project folder"), "{why}");
+        drop(base);
     }
 
     /// A folder that goes when the test ends.
