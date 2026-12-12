@@ -139,6 +139,18 @@ document.addEventListener('DOMContentLoaded', () => {
     const hologram = new HologramAvatar('hologram-viewport');
     const voiceEngine = new VoiceAudioEngine();
 
+    /* Plays a clip that nothing will play again -- a voice test, a voice preview -- and lets
+       go of it afterwards. A blob URL keeps its clip in memory until it is revoked, so one
+       made per test and never revoked would pile up for as long as the page is open. Clips
+       a message keeps for its replay button are not played through here. */
+    async function playOnce(url) {
+        try {
+            return await voiceEngine.playTTSAudio(url);
+        } finally {
+            if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+        }
+    }
+
     /* Which turn's speech is allowed to reach the queue.
        A reply is spoken sentence by sentence as it streams, so at any moment some of it is
        still inside a synthesizer and has no clip yet. `stopSpeech()` can only drop what has
@@ -9091,7 +9103,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // audible too -- a separate player would only prove that a separate player
                 // works. It supersedes any reply still being spoken rather than queueing
                 // behind it, which is what you want from a button marked "test".
-                await voiceEngine.playTTSAudio(url);
+                await playOnce(url);
                 setVoiceStatus(`It spoke, using ${report.engine}. If you heard nothing, the problem is this computer's sound rather than Aurora1 -- check the volume and which output device is selected.`, 'good');
             } else {
                 setVoiceStatus(`Nothing could speak. ${report.why || 'No engine reported a reason.'}`, 'bad');
@@ -9970,7 +9982,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             renderVoiceAttempts(report.attempts);
             if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
-            await voiceEngine.playTTSAudio(url);
+            await playOnce(url);
             return { ok: true, message: `That is ${voice}. If you heard nothing, the voice worked and the speaker did not.` };
         } catch (error) {
             return { ok: false, message: `Preview failed: ${error.message || error}` };
