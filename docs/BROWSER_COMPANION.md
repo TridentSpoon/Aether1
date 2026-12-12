@@ -1,8 +1,8 @@
 # The browser companion
 
 Aurora working on the web in a browser window that is visibly hers, on sites behind the
-operator's logins, while he watches and can take over or stop her. Designed, not built.
-Nothing in `src-tauri/` or `frontend/` implements any of this yet.
+operator's logins, while he watches and can take over or stop her. Designed; on
+2026-12-12 Trident said to start building it.
 
 ## Decided
 
@@ -37,14 +37,16 @@ What that choice means for the build:
 
 ## Before it is built
 
-The plan has always been to close the loopback settings write first:
-`aether1 --serve` on `127.0.0.1:8378` takes any request that carries no `Origin` header, with
-no token, and `/api/settings` can turn the coding sandbox off (`code_run_unconfined`).
+The plan has always been to close the loopback settings write first: `aether1 --serve` on
+`127.0.0.1:8378` took any request that carried no `Origin` header, with no token, and
+`/api/settings` can turn the coding sandbox off (`code_run_unconfined`).
 
 Two different exposures, kept apart because they have different fixes:
 
-* **Another program on this machine.** curl, a script, anything that sends no `Origin`. The
-  browser companion does not change this one; it is open today.
+* **Another program on this machine.** curl, a script, anything that sends no `Origin`.
+  **Closed 2026-12-12 (#345), Trident's choice:** loopback now asks for this computer's key
+  through the same token gate as `--lan`, and refuses a write with no `Origin` as well. See
+  `docs/SECURITY_MODEL.md` §5.
 * **Aurora's own browser.** A page on another site cannot do it: a browser sends `Origin` on
   every POST, and `refuse_foreign_pages` turns away any origin that is not this server or the
   desktop shell. But if Aurora is steered (by page text, say) into opening
@@ -52,11 +54,10 @@ Two different exposures, kept apart because they have different fixes:
   same-origin, and they pass as the owner. So her browser must not be able to open this
   machine's own addresses at all, whatever fix is chosen for the first exposure.
 
-Which fix to take for the first is waiting on Trident's choice.
+The second still has to be built into the companion itself, and is part of its first version.
 
 ## Still open
 
-* The fix for the loopback settings write (above).
 * Which browser binary: a Chromium the operator already has, or one Aether1 downloads with a
   progress bar the way it installs Graft. Ego Lite, the browser this was modelled on, does not
   run on Linux.
