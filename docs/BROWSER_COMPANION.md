@@ -1,8 +1,9 @@
 # The browser companion
 
 Aurora working on the web in a browser window that is visibly hers, on sites behind the
-operator's logins, while he watches and can take over or stop her. Designed; on
-2026-12-12 Trident said to start building it.
+operator's logins, while they watch and can take over or stop her. On 2026-12-12 Trident
+said to start building it; the first version is in `src-tauri/src/browser/` and
+`src-tauri/src/tools/browser.rs`.
 
 ## Decided
 
@@ -54,12 +55,61 @@ Two different exposures, kept apart because they have different fixes:
   same-origin, and they pass as the owner. So her browser must not be able to open this
   machine's own addresses at all, whatever fix is chosen for the first exposure.
 
-The second still has to be built into the companion itself, and is part of its first version.
+The second is built into the companion: see "How the first version keeps her off this
+machine" below.
+
+## The first version
+
+**Built:**
+
+* `browser::binary` finds a Chromium-family browser that is already installed (Chromium,
+  Chrome, Brave, Edge), or the one `AETHER1_BROWSER` names. Nothing is downloaded.
+* `browser::spawn` starts it with `--remote-debugging-pipe` on descriptors 3 and 4 and its
+  own `--user-data-dir` (`companion-browser-profile` in the data directory, denied to every
+  read tool by `fs_guard`). Downloads are turned off. It closes when Aether1 exits.
+* One tool, `browser`, with twelve actions: open, go, look, click, type, fill, scroll, tabs,
+  switch_tab, new_tab, screenshot, close. `look` is the accessibility tree with a reference
+  on each thing she can act on (`e512`, the element's backend node id, so it stays the same
+  between looks). Click is a real mouse event at the element's centre, typing is
+  `Input.insertText`. No action runs script on a page or sends a protocol command of her
+  choosing.
+* Per-site consent. The tool is mutating and can never be always-allowed as a whole, so every
+  call is a card, except on a site on the operator's list. The band in the HUD has *Let her
+  use this site* and *Ask me on this site*; the list is the setting
+  `browser_companion_sites`, which nothing Aurora can call writes. Allowing `example.com`
+  covers `mail.example.com`. Only the owner's own conversations use the list: the browser
+  holds the owner's logins, so a household member's turn gets a card every time.
+* The band: shown while her window is open, with the site she is on, *Take over* (she is
+  refused until it is handed back), *Stop*, and the site button above. Over `--serve` it is
+  only shown to someone who may approve.
+* Page text is marked as written by the page, not the operator, at the top of every `look`.
+* Local-only mode and the web tools switch both stop it, as they stop `fetch_url`.
+
+**How the first version keeps her off this machine.** Every page, frame and worker the
+browser opens is attached with `waitForDebuggerOnStart`, and request interception is turned
+on before it is let go, so every request it makes is checked by `browser::guard` first:
+http and https only, nothing on loopback, the private or link-local ranges, `localhost`,
+`.local` or a bare name, and nothing whose name resolves to one of those. A refused request
+fails as blocked; a refused address Aurora asked for is refused with the reason. With
+local-only mode on, every request fails.
+
+**Not yet:**
+
+* Windows. The pipe is two inherited file descriptors on Linux and macOS; on Windows it is
+  handles passed another way, and the action says so instead of starting.
+* Driven for real. The pipe, the guard, the page reader and the tool are unit-tested against
+  a fake browser on the other end of the pipe; no real Chromium was available where it was
+  built. The first real run is on the operator's machine, on one site behind a login.
+* Frames from another site (out-of-process iframes) are guarded but not read by `look`.
+* A service worker's own requests may not pass the interception; Chromium's own Private
+  Network Access rules are what stand behind that.
+* A name that answers with a public address when checked and a local one a moment later can
+  slip between the two lookups. Since #345 such a page would still need this computer's key.
 
 ## Still open
 
 * Which browser binary: a Chromium the operator already has, or one Aether1 downloads with a
   progress bar the way it installs Graft. Ego Lite, the browser this was modelled on, does not
   run on Linux.
-* The first version is meant to be small: the window, the band with *Take over* and *Stop*,
-  the operation set, and one site behind a login, driven for real.
+* Whether her browser should also be kept off the rest of the local network (a router's
+  page, a NAS) or only off this machine. The first version keeps her off all of it.

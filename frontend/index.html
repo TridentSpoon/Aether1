@@ -15,6 +15,7 @@
     <link rel="stylesheet" href="css/layout.css?v=4">
     <link rel="stylesheet" href="css/agent-browser.css?v=2">
     <link rel="stylesheet" href="css/studio.css?v=9">
+    <link rel="stylesheet" href="css/browser-band.css?v=1">
     <!-- Solo-panel mode: a window opened by open_panel_window_rust loads this exact file with
          `?panel=<id>` on the URL. Stamping the id onto <html> here, before body exists, lets
          layout.css hide everything but that one panel with no flash of the full panel grid
@@ -345,6 +346,15 @@
             <button id="btn-studio-settings" type="button" class="studio-icon-btn" title="Settings" aria-label="Settings">&#9881;</button>
         </div>
     </aside>
+
+    <!-- Aurora's own browser: shown only while her window is open (js/browser-band.js). -->
+    <div id="browser-band" class="browser-band hidden" role="status" aria-live="polite">
+        <span class="browser-band-dot" aria-hidden="true"></span>
+        <span id="browser-band-text" class="browser-band-text">Aurora's browser is open</span>
+        <button id="browser-band-site" type="button" class="hidden">Let her use this site</button>
+        <button id="browser-band-take" type="button">Take over</button>
+        <button id="browser-band-stop" type="button" class="browser-band-stop">Stop</button>
+    </div>
 
     <main id="hud-layout" class="flex-1 p-4 overflow-auto z-10">
         <!-- THE MODEL PICKER, where the Unsloth layout puts it: top left of the stage, one
@@ -4052,6 +4062,7 @@
     <script src="js/agent-browser.js?v=3"></script>
     <script src="vendor/qrcode/qrcode.js?v=1"></script>
     <script src="js/app.js?v=77"></script>
+    <script src="js/browser-band.js?v=1"></script>
     <!-- After app.js: the layout only rearranges boxes app.js has already wired up. -->
     <script src="js/layout.js?v=5"></script>
 </body>

@@ -22,6 +22,7 @@ mod agents;
 mod ask;
 mod audio_devices;
 mod background_services;
+mod browser;
 mod cli;
 mod clipboard;
 mod code_chat;
@@ -2629,6 +2630,34 @@ fn check_connector_rust(
     commands::probe_connector(&engine, &name)
 }
 
+/// Rust-native equivalent of GET /api/browser/status.
+#[tauri::command(async)]
+fn browser_status_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
+    commands::browser_status(&engine)
+}
+
+/// Rust-native equivalent of POST /api/browser/take-over.
+#[tauri::command(async)]
+fn browser_take_over_rust(engine: tauri::State<LlmEngine>, taken: bool) -> browser::Status {
+    commands::browser_take_over(&engine, taken)
+}
+
+/// Rust-native equivalent of POST /api/browser/stop.
+#[tauri::command(async)]
+fn browser_stop_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
+    commands::browser_stop(&engine)
+}
+
+/// Rust-native equivalent of POST /api/browser/sites.
+#[tauri::command(async)]
+fn browser_allow_site_rust(
+    engine: tauri::State<LlmEngine>,
+    site: String,
+    allowed: bool,
+) -> Result<browser::Status, String> {
+    commands::browser_allow_site(&engine, &site, allowed)
+}
+
 /// Rust-native equivalent of POST /api/connectors/allow.
 #[tauri::command(async)]
 fn allow_connector_tool_rust(
@@ -4215,6 +4244,10 @@ fn main() {
             save_connectors_rust,
             check_connector_rust,
             allow_connector_tool_rust,
+            browser_status_rust,
+            browser_take_over_rust,
+            browser_stop_rust,
+            browser_allow_site_rust,
             vault_notes_rust,
             vault_note_rust,
             vault_save_note_rust,
@@ -5002,6 +5035,8 @@ fn main() {
             // ExitRequested rather than Exit: it arrives while the app's managed state is
             // still readable, which is where the handles live.
             if let tauri::RunEvent::ExitRequested { .. } = event {
+                // Aurora's browser is a child of this process, like Ollama, and goes with it.
+                browser::COMPANION.stop();
                 background_services::stop_managed_ollama(
                     &app_handle.state::<background_services::ManagedOllama>(),
                 );
