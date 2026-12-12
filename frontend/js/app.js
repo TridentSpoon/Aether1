@@ -5279,9 +5279,32 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshCodeChatModel() {
         if (!codeChatModel) return;
         try {
-            const advice = IS_TAURI
-                ? await tauriInvoke('code_advice_rust')
-                : await (await apiFetch('/api/code/advice')).json();
+            /* Which model the next turn goes to is asked of the backend, because the turn asks
+               the same function and the strip must not name one model while the turn goes to
+               another. Asked first: a task whose kind has its earmarked model installed can be
+               answered even when no coding model is downloaded, and the strip must say so
+               rather than claim there is nothing to answer with. */
+            const task = codeTaskId;
+            const [advice, chosen] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('code_advice_rust')
+                    : apiFetch('/api/code/advice').then(r => r.json()),
+                IS_TAURI
+                    ? tauriInvoke('code_task_model_rust', { task })
+                    : apiFetch(`/api/code/tasks/model?task=${encodeURIComponent(task || '')}`)
+                        .then(async r => {
+                            if (!r.ok) throw new Error(await r.text());
+                            return r.json();
+                        }),
+            ]);
+            if (task !== codeTaskId) return;
+            codeChatModel.title = '';
+            if (chosen && chosen.from_seat) {
+                const kind = codeTaskKinds.find(k => k.kind === chosen.kind);
+                codeChatModel.textContent = `answering: ${chosen.model} (earmarked for ${kind ? kind.label.toLowerCase() : chosen.kind})`;
+                codeChatModel.className = 'text-slate-400 truncate';
+                return;
+            }
             if (!advice || !advice.model_installed) {
                 codeChatModel.textContent = advice && advice.model
                     ? `no coding model downloaded yet -- ${advice.model} is the one for this machine`
@@ -5289,29 +5312,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 codeChatModel.className = 'text-amber-400/80 truncate';
                 return;
             }
-            codeChatModel.textContent = `answering: ${advice.model}`;
-            codeChatModel.className = 'text-slate-400 truncate';
-            codeChatModel.title = '';
-            /* A task with a kind runs on what is earmarked for that kind. Asked of the
-               backend rather than worked out here, because the turn asks the same function
-               and the strip must not name one model while the turn goes to another. */
-            const task = codeTaskId;
-            const chosen = IS_TAURI
-                ? await tauriInvoke('code_task_model_rust', { task })
-                : await (async () => {
-                    const response = await apiFetch(`/api/code/tasks/model?task=${encodeURIComponent(task || '')}`);
-                    if (!response.ok) throw new Error(await response.text());
-                    return response.json();
-                })();
-            if (task !== codeTaskId || !chosen) return;
-            const kind = codeTaskKinds.find(k => k.kind === chosen.kind);
-            if (chosen.from_seat) {
-                codeChatModel.textContent = `answering: ${chosen.model} (earmarked for ${kind ? kind.label.toLowerCase() : chosen.kind})`;
-            } else if (chosen.note) {
+            if (chosen && chosen.note) {
                 codeChatModel.textContent = `answering: ${chosen.model} -- ${chosen.note}`;
                 codeChatModel.className = 'text-amber-400/80 truncate';
                 codeChatModel.title = chosen.note;
+                return;
             }
+            codeChatModel.textContent = `answering: ${advice.model}`;
+            codeChatModel.className = 'text-slate-400 truncate';
         } catch (e) {
             codeChatModel.textContent = 'could not reach the model server';
             codeChatModel.className = 'text-amber-400/80 truncate';

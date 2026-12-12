@@ -2756,6 +2756,37 @@ fn coding_server_models(scan: &model_scanner::ScanResult) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What the engine's own model server has: the scanned server on the port `llm_endpoint`
+/// names. The engine dials that address, not the first server the scan found, so a seat
+/// model is only honoured when the server it will actually reach has it -- with Ollama and
+/// LM Studio both running, the first one found may not be the one configured.
+///
+/// The scan only knows this machine's ports, so an endpoint elsewhere on the network, or one
+/// that will not parse, has nothing to check against and gets an empty list: the task falls
+/// back to the coding model rather than asking a server for a model it may not have.
+fn engine_server_models(scan: &model_scanner::ScanResult, endpoint: &str) -> Vec<String> {
+    let Ok(parsed) = url::Url::parse(endpoint.trim()) else {
+        return Vec::new();
+    };
+    let on_this_machine = match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return Vec::new();
+    };
+    if !on_this_machine {
+        return Vec::new();
+    }
+    scan.local_servers
+        .iter()
+        .find(|server| server.port == port)
+        .map(|server| server.models.clone())
+        .unwrap_or_default()
+}
+
 /// Which model this task's next turn goes to: the one earmarked for its kind when the server
 /// has it, the coding model otherwise. See `code_tasks::choose_model`.
 fn task_model_on(
@@ -3184,7 +3215,10 @@ pub fn code_engine_run(
     // disagree about which model this machine writes code with -- or the one earmarked for
     // the task's kind, when it has one and the server has that model.
     let advice = code_advice(engine);
-    let installed = coding_server_models(&model_scanner::scan_all());
+    let endpoint = engine
+        .db()
+        .get_setting_string("llm_endpoint", "http://localhost:11434");
+    let installed = engine_server_models(&model_scanner::scan_all(), &endpoint);
     let chosen = task_model_on(engine, &task, &installed, &advice);
     if !chosen.from_seat && !advice.model_installed {
         return Err(no_coding_model(&advice));
@@ -3659,6 +3693,60 @@ pub fn forget_graft_install() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan_of(servers: &[(u16, &[&str])]) -> model_scanner::ScanResult {
+        let local_servers = servers
+            .iter()
+            .map(|(port, models)| model_scanner::LocalServer {
+                endpoint: format!("http://localhost:{port}"),
+                port: *port,
+                api: model_scanner::LocalApi::Native,
+                provider_key: model_scanner::LocalApi::Native.provider_key(),
+                models: models.iter().map(|m| m.to_string()).collect(),
+                label: format!("Local server on port {port}"),
+            })
+            .collect();
+        model_scanner::ScanResult {
+            cloud_keys: model_scanner::CloudKeys::default(),
+            ollama: model_scanner::OllamaStatus {
+                available: false,
+                cli_installed: false,
+                endpoint: "http://localhost:11434".to_string(),
+                models: Vec::new(),
+                recommended_model: String::new(),
+            },
+            lmstudio: model_scanner::LmStudioStatus {
+                available: false,
+                endpoint: "http://localhost:1234/v1".to_string(),
+                models: Vec::new(),
+                recommended_model: String::new(),
+            },
+            local_servers,
+            has_local_provider: true,
+            has_cloud_key: false,
+        }
+    }
+
+    #[test]
+    fn the_engine_checks_seat_models_on_the_server_it_dials() {
+        let scan = scan_of(&[(11434, &["qwen-a"]), (1234, &["qwen-b"])]);
+        assert_eq!(
+            engine_server_models(&scan, "http://127.0.0.1:1234/v1"),
+            vec!["qwen-b".to_string()]
+        );
+        assert_eq!(
+            engine_server_models(&scan, "http://localhost:11434"),
+            vec!["qwen-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_endpoint_the_scan_cannot_see_has_no_models_to_offer() {
+        let scan = scan_of(&[(11434, &["qwen-a"])]);
+        assert!(engine_server_models(&scan, "http://192.168.1.9:11434").is_empty());
+        assert!(engine_server_models(&scan, "http://localhost:8080").is_empty());
+        assert!(engine_server_models(&scan, "not a url").is_empty());
+    }
 
     fn resume_engine(name: &str) -> LlmEngine {
         let path =
