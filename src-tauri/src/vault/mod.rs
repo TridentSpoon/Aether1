@@ -86,8 +86,16 @@ const DAILY_BEFORE_CONSOLIDATING: usize = 14;
 /// should have been split, and truncating is better than crowding out the conversation.
 const MAX_PRIMED_BYTES: usize = 16 * 1024;
 
-/// The configured vault location.
+/// The configured vault location -- for whoever this turn is speaking for.
+///
+/// The owner's vault is where it always was. A member's, or the household's on a shared
+/// screen, is their own folder beside the database (`crate::spaces`), so every caller of
+/// this function -- priming, the note tools, search, the Memories pane -- reads and writes
+/// the right person's notes without being told whose they are.
 pub fn vault_path(db: &MemoryDb) -> PathBuf {
+    if let Some(theirs) = crate::spaces::current().vault_root(db) {
+        return theirs;
+    }
     let configured = db.get_setting_string(VAULT_PATH_SETTING, "");
     if configured.trim().is_empty() {
         // No home found (neither HOME nor USERPROFILE) is rare but real; putting the vault
@@ -216,7 +224,12 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         }
     }
 
-    import_old_memories(db, &root)?;
+    // The old key-value rows are the owner's -- they were written before anybody else
+    // could talk to this machine -- so only the owner's vault is given a copy of them. A
+    // member's first note must not arrive with the owner's history already in it.
+    if crate::spaces::current() == crate::spaces::Space::Owner {
+        import_old_memories(db, &root)?;
+    }
     Ok(root)
 }
 

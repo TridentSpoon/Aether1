@@ -312,7 +312,12 @@ impl Tool for SearchMemory {
         creates one, since `ensure` copies those rows into imported-memories.md and after
         that the vault search covers them. Reading both would mean answering the same fact
         twice under two names. */
-        if crate::vault::vault_path(ctx.db).exists() {
+        /* And the table is the owner's: it was written before anybody else could talk to
+        this machine. A member's turn searches their own vault whether or not it has a note
+        in it yet, rather than falling back to the owner's old facts. */
+        if crate::vault::vault_path(ctx.db).exists()
+            || crate::spaces::current() != crate::spaces::Space::Owner
+        {
             let results = crate::vault::search::search(ctx.db, query);
             return Ok(Outcome::text(crate::vault::search::render(
                 ctx.db, query, &results,

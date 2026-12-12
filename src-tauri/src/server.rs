@@ -450,6 +450,17 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/members/rename", post(rename_member))
         .route("/api/members/authority", post(set_member_authority))
         .route("/api/members/remove", post(remove_member))
+        .route("/api/members/age", post(set_member_age))
+        .route(
+            "/api/household/rules",
+            get(house_rules).post(save_house_rules),
+        )
+        .route("/api/household/flags", get(household_flags))
+        .route("/api/household/flags/dismiss", post(dismiss_household_flag))
+        .route("/api/household/child/sessions", get(child_sessions))
+        .route("/api/household/child/messages", get(child_messages))
+        .route("/api/household/child/notes", get(child_notes))
+        .route("/api/household/child/note", get(child_note))
         .route("/api/devices/owner", post(set_device_owner))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/new", post(new_session))
@@ -798,16 +809,33 @@ async fn require_lan_token(
     // decoration rather than a boundary.
     if is_socket_route(&request) {
         return match ticket_from_subprotocol(&request) {
-            Some(ticket) if lan.tickets.spend(&ticket) => {
-                lan.limiter.record_success(ip);
-                next.run(request).await
-            }
-            // A ticket that does not match is either a guess at 256 bits of randomness or a
-            // replay of one already spent. Both are worth counting.
-            Some(_) => {
-                lan.limiter.record_failure(ip);
-                stale_ticket()
-            }
+            Some(ticket) => match lan.tickets.redeem(&ticket) {
+                serve_auth::Redeemed::Accepted(holder) => {
+                    lan.limiter.record_success(ip);
+                    // The socket is the device's that asked for the ticket, resolved now the
+                    // way its token would be, so a member's socket speaks in their space and
+                    // not the owner's. A ticket that names no device is from a build that
+                    // did not record one; the household is the space that can be trusted
+                    // with least, so that is what it gets rather than the owner's.
+                    let caller = match holder {
+                        Some(holder) => {
+                            members::resolve(&holder.owner, &holder.label, lan.engine.db())
+                        }
+                        None => members::Caller::Shared {
+                            device: "a socket".to_string(),
+                        },
+                    };
+                    let mut request = request;
+                    request.extensions_mut().insert(caller);
+                    next.run(request).await
+                }
+                // A ticket that does not match is either a guess at 256 bits of randomness or
+                // a replay of one already spent. Both are worth counting.
+                serve_auth::Redeemed::Refused => {
+                    lan.limiter.record_failure(ip);
+                    stale_ticket()
+                }
+            },
             // A device token offered here is a client that predates tickets, not a guess, so
             // it costs no attempts -- it would otherwise lock out a stale tab on reload.
             None if offered_device_token(&request) => token_not_accepted_on_socket(),
@@ -830,6 +858,12 @@ async fn require_lan_token(
             let caller = members::resolve(&device.owner, &device.label, lan.engine.db());
             let mut request = request;
             request.extensions_mut().insert(caller);
+            // And the device itself, for `/api/ws-ticket`: a socket cannot carry this token,
+            // so the ticket it is opened with has to remember whose it is.
+            request.extensions_mut().insert(serve_auth::TicketHolder {
+                owner: device.owner.clone(),
+                label: device.label.clone(),
+            });
             next.run(request).await
         }
         // A request carrying no credential at all is *not* counted, which is a change from
@@ -920,8 +954,14 @@ async fn pairing_identity(State(lan): State<LanState>) -> Response {
 /// short-lived one goes into a handshake. A device that can reach this route can already
 /// read everything a socket carries, so issuing a ticket grants nothing new -- it narrows
 /// what the handshake is worth to anyone who reads it later.
-async fn ws_ticket(State(lan): State<LanState>) -> Response {
-    match lan.tickets.mint() {
+async fn ws_ticket(
+    State(lan): State<LanState>,
+    holder: Option<axum::Extension<serve_auth::TicketHolder>>,
+) -> Response {
+    match lan
+        .tickets
+        .mint_for(holder.map(|axum::Extension(holder)| holder))
+    {
         Ok(ticket) => (
             // A ticket is a credential with a one-minute life; a cache holding one is a
             // cache handing out a credential, and a revalidation is cheaper than a socket.
@@ -1071,6 +1111,7 @@ struct ChatRequest {
 /// matching what the old Python /api/chat did and what app.js's non-Tauri branch reads.
 async fn chat(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     headers: header::HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
@@ -1092,6 +1133,9 @@ async fn chat(
             // Held for the whole answer: the flag is thread-local, and this is the thread
             // the answer is produced on.
             let _relaying = relayed.then(crate::peers::Relaying::begin);
+            // Whose conversation and whose vault this answer reads and writes -- see
+            // `crate::spaces`. Opened on this thread for the same reason as the flag above.
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
             commands::generate_response_streamed_with_media(
                 &engine,
                 message,
@@ -1144,9 +1188,13 @@ struct ActionsQuery {
 
 async fn get_actions(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<ActionsQuery>,
 ) -> Json<Vec<llm::ActionRecord>> {
-    Json(commands::recent_actions(&state.engine, q.limit))
+    Json(visible_actions(
+        &caller,
+        commands::recent_actions(&state.engine, q.limit),
+    ))
 }
 
 /// Takes a WAV recording made in the page and returns what was said. The body is raw
@@ -1340,8 +1388,52 @@ async fn clear_persona_voice(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
-async fn get_pending_actions(State(state): State<AppState>) -> Json<Vec<llm::ActionRecord>> {
-    Json(commands::pending_actions(&state.engine))
+async fn get_pending_actions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<Vec<llm::ActionRecord>> {
+    Json(visible_actions(
+        &caller,
+        commands::pending_actions(&state.engine),
+    ))
+}
+
+/// The action log as one caller may see it.
+///
+/// Somebody who may approve sees every proposal in the house, because answering them is
+/// their job -- and what a card shows is the request itself, which the approver has to read
+/// to say yes to it. Anybody else sees only what was asked for in their own space
+/// (`crate::spaces`): the log carries a tool's arguments and output, and a note somebody's
+/// companion wrote is theirs.
+///
+/// Either way a conversation is named only to the space it belongs to, by the id that space
+/// knows it by. An approver looking at Millie's proposal is not handed Millie's
+/// conversation key, which is what `resume_after_action` would carry on.
+fn visible_actions(
+    caller: &members::Caller,
+    records: Vec<llm::ActionRecord>,
+) -> Vec<llm::ActionRecord> {
+    let mine = crate::spaces::Space::of(caller);
+    let approver = caller.may_approve();
+    records
+        .into_iter()
+        .filter_map(|mut record| {
+            let theirs = record
+                .session_id
+                .as_deref()
+                .map(crate::spaces::Space::of_key)
+                .unwrap_or(crate::spaces::Space::Owner);
+            if theirs != mine && !approver {
+                return None;
+            }
+            record.session_id = record
+                .session_id
+                .as_deref()
+                .and_then(|key| mine.client_id(key))
+                .map(str::to_string);
+            Some(record)
+        })
+        .collect()
 }
 
 async fn approve_action(
@@ -1363,11 +1455,16 @@ async fn approve_action(
     let engine = state.engine.clone();
     let approver = caller.describe();
     // Blocking: approving runs the tool, and a tool can take as long as the work takes.
-    tokio::task::spawn_blocking(move || commands::approve_action(&engine, id, &approver))
-        .await
-        .map_err(internal_error)?
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+    tokio::task::spawn_blocking(move || {
+        // The approver's own space, so `approve_action` can tell whether the conversation it
+        // resumes is theirs; the tool itself runs in the space of whoever asked for it.
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::approve_action(&engine, id, &approver)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// The browser twin of `resume_after_action_rust`. It waits for the whole answer rather than
@@ -1375,10 +1472,14 @@ async fn approve_action(
 /// resumed turn is short enough that buffering it is not the thing worth fixing here.
 async fn resume_after_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
+        // Only the conversation's own space may carry it on -- `resume_after_action` refuses
+        // anybody else's, and this is what tells it who is asking.
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
         commands::resume_after_action(&engine, id, &mut |_delta| {}, &mut |_delta| {})
     })
     .await
@@ -1387,10 +1488,42 @@ async fn resume_after_action(
     .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+/// Whether this caller may undo or decline action `id`.
+///
+/// Their own, always: it was asked for in their conversation. Anybody else's only if they are
+/// somebody the owner lets approve things, the same people who could have said yes to it.
+/// Without this a member could decline or undo what was asked for in another member's
+/// conversation by counting up action ids, which `get_actions` no longer shows them.
+fn may_answer_action(
+    caller: &members::Caller,
+    engine: &llm::LlmEngine,
+    id: i64,
+) -> Result<(), (StatusCode, String)> {
+    let theirs = engine
+        .db()
+        .get_action(id)
+        .ok()
+        .flatten()
+        .and_then(|record| record.session_id)
+        .map(|key| crate::spaces::Space::of_key(&key))
+        .unwrap_or(crate::spaces::Space::Owner);
+    if theirs == crate::spaces::Space::of(caller) || caller.may_approve() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "That was asked for in somebody else's conversation, so it is theirs to answer."
+                .to_string(),
+        ))
+    }
+}
+
 async fn undo_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    may_answer_action(&caller, &state.engine, id)?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::undo_action(&engine, id))
         .await
@@ -1401,8 +1534,10 @@ async fn undo_action(
 
 async fn reject_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    may_answer_action(&caller, &state.engine, id)?;
     commands::reject_action(&state.engine, id)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1524,14 +1659,18 @@ struct GenesisRequest {
 /// non-Tauri branch expects audio_url straight back in the response -- so do that here too.
 async fn genesis(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<GenesisRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let mut result =
-        tokio::task::spawn_blocking(move || commands::agent_genesis(&engine, req.purpose))
-            .await
-            .map_err(internal_error)?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // The greeting is stored in the caller's own default conversation, not the owner's.
+    let mut result = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::agent_genesis(&engine, req.purpose)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let greeting = result
         .get("greeting")
@@ -2405,27 +2544,34 @@ struct LimitQuery {
 
 async fn get_messages(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Vec<llm::Message>>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let rows =
-        tokio::task::spawn_blocking(move || commands::get_messages(&engine, q.limit, q.session_id))
-            .await
-            .map_err(internal_error)?
-            // A refused conversation id is the caller's mistake, not the server's.
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let rows = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::get_messages(&engine, q.limit, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused conversation id is the caller's mistake, not the server's.
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(rows))
 }
 
 async fn clear_messages(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || commands::clear_messages(&engine, q.session_id))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::clear_messages(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "cleared" })))
 }
 
@@ -2444,8 +2590,20 @@ struct SessionBody {
 ///
 /// Readable by anybody, because the answer is about the caller and tells them nothing they
 /// could not find out by trying.
-async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
-    Json(members::whoami(&caller))
+async fn whoami(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<serde_json::Value> {
+    let mut who = members::whoami(&caller);
+    // A child's or teen's own screen says their messages are checked, so it says so before
+    // they find out from a held message. The age group comes from the database, which
+    // `members::whoami` does not read.
+    let group = match &caller {
+        members::Caller::Member(member) => state.engine.db().age_group(&member.id),
+        members::Caller::Shared { .. } => members::AgeGroup::Adult,
+    };
+    who["age_group"] = serde_json::json!(group);
+    Json(who)
 }
 
 /// Who lives here.
@@ -2453,15 +2611,15 @@ async fn whoami(CallerOf(caller): CallerOf) -> Json<serde_json::Value> {
 /// Readable by anybody who got through the door, including a shared screen: a household
 /// list is not a secret from the household, and the kitchen screen has to be able to show
 /// whose turn it is to do something. Nothing here is a credential -- see `members::new_id`.
-async fn list_members(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<members::Member>>, (StatusCode, String)> {
+async fn list_members(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || engine.db().members())
+    // With each member's age group, so Household can draw it. An age group is not a
+    // secret from the household any more than a name is.
+    tokio::task::spawn_blocking(move || commands::household(&engine))
         .await
         .map_err(internal_error)?
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]
@@ -2535,6 +2693,9 @@ async fn set_member_authority(
     Json(req): Json<MemberAuthority>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     the_owner_alone(&caller, "Changing what somebody may do")?;
+    // A child or a teen is never raised to admin; the window refuses the same way.
+    commands::may_take_authority(&state.engine, &req.id, req.authority)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let engine = state.engine.clone();
     let changed = tokio::task::spawn_blocking(move || {
         engine.db().set_member_authority(&req.id, req.authority)
@@ -2647,6 +2808,149 @@ fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, S
 /// An admin runs the machine; the owner decides who may run it. The two directions an admin
 /// could otherwise take the house away from the person whose house it is are making more
 /// admins, and `revoke` with `id: "all"`, which cuts off every paired device at once.
+#[derive(Deserialize)]
+struct MemberAge {
+    id: String,
+    group: members::AgeGroup,
+}
+
+/// Marks a member as an adult, a teen or a child. The owner's call: it decides whose
+/// messages are checked and whose conversations the owner can read.
+async fn set_member_age(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberAge>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying how old somebody is")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_age_group(&engine, &req.id, req.group))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The house rules, and which local model would check against them now. Readable by the
+/// whole household: a teen whose messages are checked can see what they are checked for.
+async fn house_rules(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    // Blocking: looking for a running model probes the machine's ports.
+    tokio::task::spawn_blocking(move || commands::house_rules(&engine))
+        .await
+        .map_err(internal_error)
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct HouseRules {
+    rules: Vec<String>,
+}
+
+async fn save_house_rules(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<HouseRules>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Changing the house rules")?;
+    commands::save_house_rules(&state.engine, req.rules)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// What the house-rule check found. The owner's alone: a teen's flag goes to the owner and
+/// to nobody else in the house.
+async fn household_flags(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading the house-rule flags")?;
+    commands::household_flags(&state.engine)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(Deserialize)]
+struct FlagId {
+    id: i64,
+}
+
+async fn dismiss_household_flag(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<FlagId>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Dismissing a house-rule flag")?;
+    commands::dismiss_flag(&state.engine, req.id)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct ChildQuery {
+    id: String,
+    session: Option<String>,
+    name: Option<String>,
+}
+
+/// A child's conversations and notes, for the owner. The owner check is here, on the door;
+/// the child check is `spaces::Speaking::for_child`, which refuses a teen's or an adult's.
+async fn child_sessions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_sessions(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_messages(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::Message>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_messages(&engine, &q.id, q.session))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_notes(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_notes(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(|notes| Json(serde_json::json!(notes)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_note(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let name = q.name.unwrap_or_default();
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_note(&engine, &q.id, &name))
+        .await
+        .map_err(internal_error)?
+        .map(|note| Json(serde_json::json!(note)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
 fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
     if caller.may_change_the_household() {
         return Ok(());
@@ -2656,12 +2960,16 @@ fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCo
 
 async fn list_sessions(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let rows = tokio::task::spawn_blocking(move || commands::list_sessions(&engine))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let rows = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::list_sessions(&engine)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(rows))
 }
 
@@ -2675,27 +2983,35 @@ async fn new_session() -> Json<Value> {
 
 async fn rename_session(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<SessionBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     let title = req.title.unwrap_or_default();
-    tokio::task::spawn_blocking(move || commands::rename_session(&engine, req.session_id, title))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::rename_session(&engine, req.session_id, title)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "renamed" })))
 }
 
 async fn delete_session(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<SessionBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     let id = req.session_id.unwrap_or_default();
-    tokio::task::spawn_blocking(move || commands::delete_session(&engine, id))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::delete_session(&engine, id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
@@ -2715,12 +3031,16 @@ async fn reset_benchmarks(
 /// under `--lan`.
 async fn open_vault_folder(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || commands::open_vault_folder(&engine))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::open_vault_folder(&engine)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::json!({ "status": "opened" })))
 }
 
@@ -2796,12 +3116,18 @@ async fn connectors_allow(
     Ok(Json(server))
 }
 
-async fn vault_notes(State(state): State<AppState>) -> Json<Vec<vault::reader::NoteSummary>> {
+async fn vault_notes(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<Vec<vault::reader::NoteSummary>> {
     let engine = state.engine.clone();
     Json(
-        tokio::task::spawn_blocking(move || commands::vault_notes(&engine))
-            .await
-            .unwrap_or_default(),
+        tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+            commands::vault_notes(&engine)
+        })
+        .await
+        .unwrap_or_default(),
     )
 }
 
@@ -2812,16 +3138,20 @@ struct NoteQuery {
 
 async fn vault_note(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<NoteQuery>,
 ) -> Result<Json<vault::reader::NoteView>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let view = tokio::task::spawn_blocking(move || commands::vault_note(&engine, &q.name))
-        .await
-        .map_err(internal_error)?
-        // A refused name is the caller's mistake, not the server's: 404 rather than 500,
-        // and the same answer whether the note is missing or the path was never allowed,
-        // so a probe cannot use the difference to map the disk.
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let view = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_note(&engine, &q.name)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused name is the caller's mistake, not the server's: 404 rather than 500,
+    // and the same answer whether the note is missing or the path was never allowed,
+    // so a probe cannot use the difference to map the disk.
+    .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     Ok(Json(view))
 }
 
@@ -2839,10 +3169,12 @@ struct SaveNote {
 /// and `vault::save_note` says at length why that is right rather than an oversight.
 async fn vault_save_note(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<SaveNote>,
 ) -> Result<Json<vault::Saved>, (StatusCode, String)> {
     let engine = state.engine.clone();
     let saved = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
         commands::vault_save_note(&engine, &body.name, &body.content)
     })
     .await
@@ -2861,14 +3193,17 @@ struct UndoNote {
 /// Puts back what the last save replaced.
 async fn vault_restore_note(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<UndoNote>,
 ) -> Result<Json<vault::Saved>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let saved =
-        tokio::task::spawn_blocking(move || commands::vault_restore_note(&engine, &body.name))
-            .await
-            .map_err(internal_error)?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let saved = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_restore_note(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(saved))
 }
 
@@ -2884,14 +3219,18 @@ struct RelatedQuery {
 /// Which notes are near this one, or how two notes connect when `to` is given.
 async fn vault_related(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<RelatedQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let answer = tokio::task::spawn_blocking(move || match q.to {
-        Some(ref to) if !to.trim().is_empty() => commands::vault_between(&engine, &q.note, to)
-            .map(|route| serde_json::json!({ "route": route })),
-        _ => commands::vault_related(&engine, &q.note, q.depth.unwrap_or(2))
-            .and_then(|found| serde_json::to_value(found).map_err(|e| e.to_string())),
+    let answer = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        match q.to {
+            Some(ref to) if !to.trim().is_empty() => commands::vault_between(&engine, &q.note, to)
+                .map(|route| serde_json::json!({ "route": route })),
+            _ => commands::vault_related(&engine, &q.note, q.depth.unwrap_or(2))
+                .and_then(|found| serde_json::to_value(found).map_err(|e| e.to_string())),
+        }
     })
     .await
     .map_err(internal_error)?
@@ -2901,18 +3240,26 @@ async fn vault_related(
     Ok(Json(answer))
 }
 
-async fn vault_graph(State(state): State<AppState>) -> Json<Value> {
+async fn vault_graph(State(state): State<AppState>, CallerOf(caller): CallerOf) -> Json<Value> {
     let engine = state.engine.clone();
-    let graph = tokio::task::spawn_blocking(move || commands::vault_graph(&engine)).await;
+    let graph = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_graph(&engine)
+    })
+    .await;
     Json(match graph {
         Ok(g) => serde_json::to_value(g).unwrap_or_else(|_| serde_json::json!({})),
         Err(_) => serde_json::json!({}),
     })
 }
 
-async fn vault_review(State(state): State<AppState>) -> Json<Value> {
+async fn vault_review(State(state): State<AppState>, CallerOf(caller): CallerOf) -> Json<Value> {
     let engine = state.engine.clone();
-    let review = tokio::task::spawn_blocking(move || commands::vault_review(&engine)).await;
+    let review = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_review(&engine)
+    })
+    .await;
     Json(match review {
         Ok(r) => serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})),
         Err(_) => serde_json::json!({}),
@@ -2924,12 +3271,19 @@ struct SearchQuery {
     q: String,
 }
 
-async fn vault_search(State(state): State<AppState>, Query(sq): Query<SearchQuery>) -> Json<Value> {
+async fn vault_search(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(sq): Query<SearchQuery>,
+) -> Json<Value> {
     let engine = state.engine.clone();
     Json(
-        tokio::task::spawn_blocking(move || commands::vault_search(&engine, &sq.q))
-            .await
-            .unwrap_or_else(|_| serde_json::json!({})),
+        tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+            commands::vault_search(&engine, &sq.q)
+        })
+        .await
+        .unwrap_or_else(|_| serde_json::json!({})),
     )
 }
 
@@ -3035,12 +3389,18 @@ async fn tts(
     ))
 }
 
-async fn ws_chat(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_chat(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Response {
+    // The caller is read from the upgrade request, which passed the token layer like any
+    // other: a socket is the same person as the request that opened it.
     ws.protocols([WS_PROTOCOL])
-        .on_upgrade(move |socket| chat_socket(socket, state))
+        .on_upgrade(move |socket| chat_socket(socket, state, caller))
 }
 
-async fn chat_socket(mut socket: WebSocket, state: AppState) {
+async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Caller) {
     let Some(Ok(Message::Text(raw))) = socket.recv().await else {
         return;
     };
@@ -3090,6 +3450,7 @@ async fn chat_socket(mut socket: WebSocket, state: AppState) {
         let handover_tx = tx.clone();
         let thought_tx = tx.clone();
         tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
             commands::generate_response_streamed_with_media(
                 &engine,
                 message,

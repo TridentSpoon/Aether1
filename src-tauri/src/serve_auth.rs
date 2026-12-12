@@ -1173,6 +1173,32 @@ struct Ticket {
     /// kind of place a live credential should not be sitting in plain text.
     hash: String,
     expires: Instant,
+    /// Which device asked for it, so the socket it opens is that device's and not the
+    /// owner's. See `TicketHolder`.
+    holder: Option<TicketHolder>,
+}
+
+/// The device a socket ticket was issued to.
+///
+/// A socket handshake carries a ticket and no device token, so before members existed the
+/// ticket could be anonymous: every caller was the owner. Now the token is what says whose a
+/// request is, and a socket opened with a ticket that remembered nothing would be answered
+/// as the owner's -- the household's chats through the one door that skipped the question.
+/// So the ticket remembers the device it was minted for, and the socket is resolved from
+/// that exactly as a request carrying the token would have been.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketHolder {
+    pub owner: DeviceOwner,
+    pub label: String,
+}
+
+/// What presenting a ticket came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Redeemed {
+    /// Unknown, expired, or already spent.
+    Refused,
+    /// Good, and spent now. Carries the device it was minted for, when there was one.
+    Accepted(Option<TicketHolder>),
 }
 
 /// The tickets a `/ws/*` handshake can be opened with: single-use, one minute old at most,
@@ -1203,15 +1229,26 @@ impl TicketStore {
         }
     }
 
-    /// Mints a ticket and returns it. Only the hash is kept, so this is the one and only
-    /// moment the ticket itself exists on this side.
+    /// Mints a ticket for no device in particular. What the tests of the store itself use.
+    #[cfg(test)]
     pub fn mint(&self) -> Result<String, String> {
         self.mint_at(Instant::now())
     }
 
-    /// `mint` with the clock passed in, so expiry can be tested without a test that sleeps
-    /// for a minute -- the same split the attempt limiter uses for the same reason.
+    #[cfg(test)]
     fn mint_at(&self, now: Instant) -> Result<String, String> {
+        self.mint_held_at(now, None)
+    }
+
+    /// Mints a ticket for one device and returns it. Only the hash is kept, so this is the
+    /// one and only moment the ticket itself exists on this side.
+    pub fn mint_for(&self, holder: Option<TicketHolder>) -> Result<String, String> {
+        self.mint_held_at(Instant::now(), holder)
+    }
+
+    /// `mint_for` with the clock passed in, so expiry can be tested without a test that
+    /// sleeps for a minute -- the same split the attempt limiter uses for the same reason.
+    fn mint_held_at(&self, now: Instant, holder: Option<TicketHolder>) -> Result<String, String> {
         let ticket = mint_secret("a socket ticket")?;
         let mut live = self.lock();
         Self::sweep(&mut live, now);
@@ -1223,6 +1260,7 @@ impl TicketStore {
         live.push(Ticket {
             hash: hash_token(&ticket),
             expires: now + TICKET_TTL,
+            holder,
         });
         Ok(ticket)
     }
@@ -1230,11 +1268,22 @@ impl TicketStore {
     /// Verifies a ticket and consumes it. True at most once per ticket, and only inside the
     /// TTL -- a replayed handshake gets `false` from the same call that let the first one
     /// through.
+    #[cfg(test)]
     pub fn spend(&self, presented: &str) -> bool {
         self.spend_at(presented, Instant::now())
     }
 
+    #[cfg(test)]
     fn spend_at(&self, presented: &str, now: Instant) -> bool {
+        matches!(self.redeem_at(presented, now), Redeemed::Accepted(_))
+    }
+
+    /// `spend`, saying which device the ticket was minted for.
+    pub fn redeem(&self, presented: &str) -> Redeemed {
+        self.redeem_at(presented, Instant::now())
+    }
+
+    fn redeem_at(&self, presented: &str, now: Instant) -> Redeemed {
         let presented = hash_token(presented);
         let mut live = self.lock();
         // Swept before the comparison, not after: an expired ticket must not match even for
@@ -1249,11 +1298,8 @@ impl TicketStore {
             found = if matches { Some(index) } else { found };
         }
         match found {
-            Some(index) => {
-                live.remove(index);
-                true
-            }
-            None => false,
+            Some(index) => Redeemed::Accepted(live.remove(index).holder),
+            None => Redeemed::Refused,
         }
     }
 
@@ -1352,7 +1398,7 @@ mod tests {
         let (hash_file, devices_file) = temp_paths("identify_says_whose");
         let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
         let mine = auth.add_device("my phone", DeviceOwner::Owner).unwrap();
-        let hers = auth
+        let theirs = auth
             .add_device("Millie's tablet", DeviceOwner::Member("m1".to_string()))
             .unwrap();
         let screen = auth
@@ -1361,7 +1407,7 @@ mod tests {
 
         assert_eq!(auth.identify(&mine).unwrap().owner, DeviceOwner::Owner);
         assert_eq!(
-            auth.identify(&hers).unwrap().owner,
+            auth.identify(&theirs).unwrap().owner,
             DeviceOwner::Member("m1".to_string())
         );
         assert_eq!(auth.identify(&screen).unwrap().owner, DeviceOwner::Shared);
@@ -2198,6 +2244,22 @@ mod tests {
     /// request headers, a network trace in a bug report -- used to carry the device token,
     /// which opened everything until it was revoked. Replaying it now opens nothing, because
     /// the first socket spent the ticket.
+    #[test]
+    fn a_ticket_remembers_the_device_it_was_minted_for() {
+        // A socket is opened with a ticket and no token, so the ticket is the only thing that
+        // can say whose the socket is. Without this a member's socket is the owner's.
+        let store = TicketStore::new();
+        let theirs = TicketHolder {
+            owner: DeviceOwner::Member("m1".to_string()),
+            label: "Millie's tablet".to_string(),
+        };
+        let ticket = store
+            .mint_for(Some(theirs.clone()))
+            .expect("a ticket to mint");
+        assert_eq!(store.redeem(&ticket), Redeemed::Accepted(Some(theirs)));
+        assert_eq!(store.redeem(&ticket), Redeemed::Refused, "and only once");
+    }
+
     #[test]
     fn a_ticket_opens_one_socket_and_a_replay_opens_none() {
         let store = TicketStore::new();

@@ -220,12 +220,24 @@ pub fn check(reply: &str, find: impl FnOnce() -> Option<Checker>) -> String {
 
 /// One question to the checking model, answered in full before anything is done with it.
 fn ask(checker: &Checker, prompt: &str) -> Result<String, String> {
+    ask_with(checker, INSTRUCTIONS, "source check", prompt)
+}
+
+/// One question to a model on this machine, with its own instructions. Shared with the
+/// house-rule check (`moderation`), which has the same rule about where it may ask: only a
+/// `Checker`, and a `Checker` is only ever a local model.
+pub(crate) fn ask_with(
+    checker: &Checker,
+    instructions: &str,
+    agent_name: &str,
+    prompt: &str,
+) -> Result<String, String> {
     let ctx = ChatContext {
-        system_prompt: INSTRUCTIONS,
+        system_prompt: instructions,
         history: &[],
         prompt,
         images: &[],
-        agent_name: "source check",
+        agent_name,
         tools: &[],
         exchanges: &[],
         reasoning: providers::Reasoning::Off,

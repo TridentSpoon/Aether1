@@ -28,9 +28,19 @@ use crate::paths;
 /// `Windows\Logs` holds setup and servicing logs. The registry hives next door in
 /// `System32\config` are not included, and are denied outright below in case a link ever
 /// leads there.
+///
+/// **Not the home directory, for a turn spoken by anybody but the owner.** The home
+/// directory is the owner's: their vault, their documents, and the folder the database sits
+/// in. A member's or a shared screen's turn (`crate::spaces`) reads its own vault in its
+/// place, so "read ~/Aether1Vault/profile.md" asked from a child's phone is outside the
+/// paths it may read rather than a tour of the owner's memory. The system roots below are
+/// the machine's, not the owner's, and stay readable to everybody: "why is the wifi slow"
+/// is a fair question from anyone in the house.
 fn allowed_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(home) = paths::home_dir() {
+    if let Some(theirs) = crate::spaces::fenced_vault() {
+        roots.push(theirs);
+    } else if let Some(home) = paths::home_dir() {
         roots.push(home);
     }
     if cfg!(unix) {
@@ -314,17 +324,37 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    let Some(home) = paths::home_dir() else {
-        return Err(
-            "no home directory could be found (neither HOME nor USERPROFILE is set)".to_string(),
-        );
+    // Fenced, outside the owner's space, to the one folder that turn may change: its own
+    // vault. See `allowed_roots` for why the home directory is not that folder.
+    let (area, area_root, why) = match crate::spaces::fenced_vault() {
+        Some(theirs) => {
+            let root = comparable_root(&theirs);
+            (
+                theirs,
+                root,
+                "and a member's companion only writes in their own notes",
+            )
+        }
+        None => {
+            let Some(home) = paths::home_dir() else {
+                return Err(
+                    "no home directory could be found (neither HOME nor USERPROFILE is set)"
+                        .to_string(),
+                );
+            };
+            let root = comparable_root(&home);
+            (
+                home,
+                root,
+                "and Aether1 only writes inside the operator's home directory",
+            )
+        }
     };
-    let home_root = comparable_root(&home);
-    if !resolved.starts_with(&home_root) {
+    if !resolved.starts_with(&area_root) {
         return Err(format!(
-            "{} is outside {}, and Aether1 only writes inside the operator's home directory",
+            "{} is outside {}, {why}",
             resolved.display(),
-            home.display()
+            area.display()
         ));
     }
 
@@ -334,7 +364,7 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         let target = resolved
             .canonicalize()
             .map_err(|e| format!("cannot resolve the symlink {}: {e}", resolved.display()))?;
-        if denied(&target) || !target.starts_with(&home_root) {
+        if denied(&target) || !target.starts_with(&area_root) {
             return Err(format!(
                 "{} is a symlink pointing outside the writable area ({})",
                 resolved.display(),
@@ -710,6 +740,43 @@ mod tests {
                 resolve_readable(fine.to_str().unwrap()).is_ok(),
                 "an ordinary dotfile should still be readable"
             );
+        });
+    }
+
+    #[test]
+    fn a_members_turn_reads_and_writes_its_own_vault_and_not_the_owners_home() {
+        with_home(|home| {
+            // The owner's vault and documents, under the owner's home.
+            let owners_note = home.join("Aether1Vault").join("profile.md");
+            write(&owners_note, "the owner's profile");
+            let data = home.join("member-fence-data");
+            std::fs::create_dir_all(&data).unwrap();
+            let db = crate::llm::MemoryDb::open(data.join("memory.db")).unwrap();
+
+            // The owner, outside any guard, reads it exactly as before.
+            assert!(resolve_readable(owners_note.to_str().unwrap()).is_ok());
+
+            let _speaking = crate::spaces::Speaking::begin(
+                crate::spaces::Space::Member("m1f".to_string()),
+                &db,
+            );
+            let theirs = crate::spaces::fenced_vault().unwrap();
+            let own_note = theirs.join("profile.md");
+            write(&own_note, "Millie's profile");
+
+            let refused = resolve_readable(owners_note.to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("outside the paths"), "{refused}");
+            assert!(resolve_readable("~/Aether1Vault/profile.md").is_err());
+            assert!(resolve_readable(own_note.to_str().unwrap()).is_ok());
+
+            assert!(resolve_writable(own_note.to_str().unwrap()).is_ok());
+            let refused = resolve_writable(home.join("new.txt").to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("their own notes"), "{refused}");
+
+            // The machine's own folders are not the owner's, and stay readable.
+            if cfg!(unix) && Path::new("/etc/hostname").exists() {
+                assert!(resolve_readable("/etc/hostname").is_ok());
+            }
         });
     }
 }

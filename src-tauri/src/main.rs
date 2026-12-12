@@ -60,6 +60,7 @@ mod local_only;
 mod local_server;
 mod members;
 mod model_scanner;
+mod moderation;
 mod net;
 mod paths;
 mod peers;
@@ -73,6 +74,7 @@ mod serve_auth;
 mod serve_tls;
 mod server;
 mod setup;
+mod spaces;
 mod speech_words;
 mod terminal;
 mod tools;
@@ -625,11 +627,8 @@ fn whoami_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
 
 #[tauri::command(async)]
 fn members_list_rust(engine: tauri::State<LlmEngine>) -> Result<serde_json::Value, String> {
-    engine
-        .db()
-        .members()
-        .map(|members| serde_json::json!(members))
-        .map_err(|e| e.to_string())
+    // With each member's age group, the same rows `/api/members` answers with.
+    commands::household(&engine)
 }
 
 #[tauri::command(async)]
@@ -669,6 +668,8 @@ fn member_authority_rust(
     authority: String,
 ) -> Result<(), String> {
     let authority = members::Authority::from_key(&authority);
+    // A child or a teen is never raised to admin; the route refuses the same way.
+    commands::may_take_authority(&engine, &id, authority)?;
     match engine
         .db()
         .set_member_authority(&id, authority)
@@ -677,6 +678,77 @@ fn member_authority_rust(
         true => Ok(()),
         false => Err("no such member, or that is the owner's own row".to_string()),
     }
+}
+
+/// Marks a member as an adult, a teen or a child (`members::AgeGroup`). The word arrives as
+/// the database stores it and is read by `AgeGroup::from_key`, which reads a word it does
+/// not know as a child -- the group that is checked most.
+#[tauri::command(async)]
+fn member_age_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    group: String,
+) -> Result<(), String> {
+    commands::set_age_group(&engine, &id, members::AgeGroup::from_key(&group))
+}
+
+#[tauri::command(async)]
+fn house_rules_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    commands::house_rules(&engine)
+}
+
+#[tauri::command(async)]
+fn house_rules_save_rust(
+    engine: tauri::State<LlmEngine>,
+    rules: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    commands::save_house_rules(&engine, rules)
+}
+
+#[tauri::command(async)]
+fn household_flags_rust(engine: tauri::State<LlmEngine>) -> Result<serde_json::Value, String> {
+    commands::household_flags(&engine)
+}
+
+#[tauri::command(async)]
+fn household_flag_dismiss_rust(engine: tauri::State<LlmEngine>, id: i64) -> Result<(), String> {
+    commands::dismiss_flag(&engine, id)
+}
+
+/// A child's conversations and notes, for the owner at the window. `Speaking::for_child`
+/// refuses anybody who is not a child.
+#[tauri::command(async)]
+fn child_sessions_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+) -> Result<Vec<llm::SessionSummary>, String> {
+    commands::child_sessions(&engine, &id)
+}
+
+#[tauri::command(async)]
+fn child_messages_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    session: Option<String>,
+) -> Result<Vec<llm::Message>, String> {
+    commands::child_messages(&engine, &id, session)
+}
+
+#[tauri::command(async)]
+fn child_notes_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    commands::child_notes(&engine, &id).map(|notes| serde_json::json!(notes))
+}
+
+#[tauri::command(async)]
+fn child_note_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    commands::child_note(&engine, &id, &name).map(|note| serde_json::json!(note))
 }
 
 #[tauri::command(async)]
@@ -4197,6 +4269,15 @@ fn main() {
             member_add_rust,
             member_rename_rust,
             member_authority_rust,
+            member_age_rust,
+            house_rules_rust,
+            house_rules_save_rust,
+            household_flags_rust,
+            household_flag_dismiss_rust,
+            child_sessions_rust,
+            child_messages_rust,
+            child_notes_rust,
+            child_note_rust,
             member_remove_rust,
             device_owner_rust,
             lan_status_rust,

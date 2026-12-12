@@ -7,7 +7,7 @@
 // rather than holding one open across the app's lifetime -- SQLite handles that fine at
 // this traffic level, and it sidesteps any Send/Sync ceremony around a shared handle.
 
-use crate::members::{self, Authority, Member};
+use crate::members::{self, AgeGroup, Authority, Member};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -33,6 +33,19 @@ pub struct Message {
 ///
 /// `title` is the operator's own name for the conversation when they set one, and the
 /// opening line of it when they haven't. Nothing here is written by the model.
+/// One thing the house-rule check found, for the owner (`moderation`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HouseholdFlag {
+    pub id: i64,
+    pub member_id: String,
+    pub at: String,
+    /// `broke_rule` for a message that broke a house rule, `unchecked` for messages held
+    /// because no local model could check them.
+    pub kind: String,
+    pub rule: String,
+    pub line: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -319,6 +332,36 @@ impl MemoryDb {
             conn.execute("ALTER TABLE action_log ADD COLUMN session_id TEXT", [])?;
         }
 
+        // How old each member is, for child and teen accounts (`members::AgeGroup`).
+        // Everybody is an adult until the owner says otherwise, which is what the default
+        // on the column says for every row written before it existed.
+        let member_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(members)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !member_columns.iter().any(|c| c == "age_group") {
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN age_group TEXT NOT NULL DEFAULT 'adult'",
+                [],
+            )?;
+        }
+
+        // What the house-rule check found, for the owner to read in Household. A flag
+        // carries who, when, which rule and one line -- never the conversation -- because
+        // that is the whole of what Trident asked a teen's flag to be.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS household_flags (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                member_id TEXT NOT NULL,
+                at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                kind TEXT NOT NULL,
+                rule TEXT NOT NULL DEFAULT '',
+                line TEXT NOT NULL DEFAULT '',
+                dismissed INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )?;
+
         // The owner's row. Every database must have one -- it is what everything written
         // before members existed belongs to, and what the loopback path resolves to -- so
         // it is created here rather than by whichever screen first asks for a member list.
@@ -399,7 +442,29 @@ impl MemoryDb {
     /// source of truth and sessions only supplies a title, because a title is the one
     /// thing that can't be recovered from the transcript. A session row without messages
     /// is not a conversation yet and deliberately doesn't appear.
+    /// The owner's conversations. What the tests written before spaces existed read; the
+    /// program itself always asks `list_sessions_in` for the space it is in.
+    #[cfg(test)]
     pub fn list_sessions(&self, limit: u32) -> rusqlite::Result<Vec<SessionSummary>> {
+        self.list_sessions_in(None, limit)
+    }
+
+    /// The history list of one space (see `crate::spaces`): the owner's when `prefix` is
+    /// `None`, otherwise only the conversations whose stored key starts with `prefix`.
+    ///
+    /// The prefix is an argument and not a filter applied afterwards, because this is the
+    /// one query in the conversation store that reads across keys -- every other one is
+    /// handed a single key that was derived from the caller, and so cannot reach anybody
+    /// else's conversation. The ids come back as stored; `commands::list_sessions` turns them
+    /// back into the ids the client knows.
+    ///
+    /// The owner's list leaves out every key that starts with the sigil rather than every key
+    /// that has a member's prefix, so a member added tomorrow is already out of it.
+    pub fn list_sessions_in(
+        &self,
+        prefix: Option<&str>,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<SessionSummary>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT m.session_id, \
@@ -412,10 +477,12 @@ impl MemoryDb {
                       ORDER BY f.id LIMIT 1 ) \
              FROM messages m \
              LEFT JOIN sessions s ON s.id = m.session_id \
+             WHERE CASE WHEN ?2 IS NULL THEN substr(m.session_id, 1, 1) <> '@' \
+                        ELSE substr(m.session_id, 1, length(?2)) = ?2 END \
              GROUP BY m.session_id \
              ORDER BY MAX(m.id) DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let rows = stmt.query_map(params![limit, prefix], |row| {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let first: Option<String> = row.get(5)?;
@@ -559,6 +626,126 @@ impl MemoryDb {
         let changed = self.connect()?.execute(
             "UPDATE members SET authority = ?2 WHERE id = ?1",
             params![id, authority.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// How old a member is. The owner is always an adult, whatever a hand-edited row says,
+    /// and somebody who is not a member any more is nobody's child.
+    pub fn age_group(&self, id: &str) -> AgeGroup {
+        if id == members::OWNER_ID {
+            return AgeGroup::Adult;
+        }
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT age_group FROM members WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .map(|key| AgeGroup::from_key(&key))
+            .unwrap_or(AgeGroup::Adult)
+    }
+
+    /// Every member's age group, by id, for the Household list.
+    pub fn age_groups(&self) -> rusqlite::Result<std::collections::HashMap<String, AgeGroup>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT id, age_group FROM members")?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let key: String = row.get(1)?;
+            Ok((id, key))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, key) = row?;
+            let group = if id == members::OWNER_ID {
+                AgeGroup::Adult
+            } else {
+                AgeGroup::from_key(&key)
+            };
+            out.insert(id, group);
+        }
+        Ok(out)
+    }
+
+    /// Sets how old a member is. Refuses the owner's own row, who is the adult in charge
+    /// of the rest, and answers whether a row changed.
+    pub fn set_age_group(&self, id: &str, group: AgeGroup) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let changed = self.connect()?.execute(
+            "UPDATE members SET age_group = ?2 WHERE id = ?1",
+            params![id, group.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records what the house-rule check found and returns the flag's id.
+    pub fn add_flag(
+        &self,
+        member_id: &str,
+        kind: &str,
+        rule: &str,
+        line: &str,
+    ) -> rusqlite::Result<i64> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO household_flags (member_id, kind, rule, line) VALUES (?1, ?2, ?3, ?4)",
+            params![member_id, kind, rule, line],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Whether a member already has a flag of this kind the owner has not dismissed. Used so
+    /// that a check that cannot run says so once rather than once per message.
+    pub fn has_open_flag(&self, member_id: &str, kind: &str) -> bool {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM household_flags WHERE member_id = ?1 AND kind = ?2 \
+                     AND dismissed = 0 LIMIT 1",
+                    params![member_id, kind],
+                    |_| Ok(()),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// The flags the owner has not dismissed, newest first.
+    pub fn open_flags(&self, limit: u32) -> rusqlite::Result<Vec<HouseholdFlag>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, member_id, at, kind, rule, line FROM household_flags \
+             WHERE dismissed = 0 ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(HouseholdFlag {
+                id: row.get(0)?,
+                member_id: row.get(1)?,
+                at: row.get(2)?,
+                kind: row.get(3)?,
+                rule: row.get(4)?,
+                line: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Dismisses a flag. Kept rather than deleted, so a flag the owner cleared by mistake
+    /// is still in the database.
+    pub fn dismiss_flag(&self, id: i64) -> rusqlite::Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE household_flags SET dismissed = 1 WHERE id = ?1",
+            params![id],
         )?;
         Ok(changed > 0)
     }
@@ -1547,6 +1734,35 @@ mod tests {
             db.get_messages("c2", 50).unwrap().is_empty(),
             "a conversation asked to be gone leaves no transcript behind"
         );
+    }
+
+    #[test]
+    fn each_space_lists_only_its_own_conversations() {
+        // The one query that reads across stored keys, so the one that has to be shown to
+        // keep a member's history out of the owner's list and the owner's out of theirs.
+        let db = temp_db("sessions_spaces");
+        db.add_message("default", "user", "the owner's").unwrap();
+        db.add_message("@m1f/default", "user", "Millie's").unwrap();
+        db.add_message("@m2a/default", "user", "Ben's").unwrap();
+        db.add_message("@household/default", "user", "the kitchen's")
+            .unwrap();
+
+        let owner = db.list_sessions(50).unwrap();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].title, "the owner's");
+
+        let millie = db.list_sessions_in(Some("@m1f/"), 50).unwrap();
+        assert_eq!(millie.len(), 1);
+        assert_eq!(millie[0].id, "@m1f/default");
+        assert_eq!(millie[0].title, "Millie's");
+
+        let house = db.list_sessions_in(Some("@household/"), 50).unwrap();
+        assert_eq!(house.len(), 1);
+        assert_eq!(house[0].title, "the kitchen's");
+
+        // A prefix is matched as text, not as a pattern: `_` and `%` mean nothing here.
+        assert!(db.list_sessions_in(Some("@m_f/"), 50).unwrap().is_empty());
+        assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
     }
 
     #[test]

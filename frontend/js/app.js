@@ -3404,6 +3404,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = IS_TAURI
                     ? await tauriInvoke('approve_action_rust', { id: action.id })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
+                /* Asked for in another household member's conversation. The tool ran in
+                   their space and the answer went back into their conversation, which is
+                   theirs alone, so this card says where it went rather than what it said. */
+                if (data && data.answered_in) {
+                    const whose = data.answered_in === 'the household'
+                        ? "the household's"
+                        : `${data.answered_in}'s`;
+                    settle(`✔ Done — the answer went to ${whose} conversation`, 'text-emerald-300');
+                    return;
+                }
                 settle(`✔ Done — ${data && data.result ? data.result : 'no output'}`, 'text-emerald-300');
                 /* The half that was missing. Printing the output into this card and
                    stopping is what made approving pointless: the model's own tool result
@@ -7499,6 +7509,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const meta = document.createElement('div');
             meta.className = 'household-member-meta';
             meta.textContent = authorityWords(member.authority, isOwner);
+            /* Said in the list for everybody to read, because whose messages are checked is
+               not a secret from the person being checked. */
+            if (member.age_group === 'child') meta.textContent += ' \u00b7 child: checked, and the owner can read their conversations';
+            if (member.age_group === 'teen') meta.textContent += ' \u00b7 teen: checked against the house rules, conversations private';
             text.append(name, meta);
             row.appendChild(text);
 
@@ -7595,6 +7609,44 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 buttons.appendChild(authority);
 
+                /* Adult, teen or child. The backend refuses a child or teen who is an
+                   admin, with the step that comes first, and that sentence is shown. */
+                const age = document.createElement('select');
+                age.className = 'cyber-btn household-age py-1 px-2';
+                age.setAttribute('aria-label', `How old ${member.name} is`);
+                [['adult', 'Adult'], ['teen', 'Teen'], ['child', 'Child']].forEach(([value, label]) => {
+                    const option = document.createElement('option');
+                    option.value = value;
+                    option.textContent = label;
+                    age.appendChild(option);
+                });
+                age.value = member.age_group || 'adult';
+                age.addEventListener('change', async () => {
+                    voiceEngine.playSFX('click');
+                    const group = age.value;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/age', 'member_age_rust', { id: member.id, group });
+                        await refreshHousehold();
+                    } catch (e) {
+                        age.value = member.age_group || 'adult';
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(age);
+
+                if (member.age_group === 'child') {
+                    const read = document.createElement('button');
+                    read.type = 'button';
+                    read.className = 'cyber-btn text-[10px] py-1 px-2';
+                    read.textContent = 'Read';
+                    read.addEventListener('click', () => {
+                        voiceEngine.playSFX('click');
+                        openChildView(member);
+                    });
+                    buttons.appendChild(read);
+                }
+
                 buttons.append(rename, remove);
                 row.appendChild(buttons);
             }
@@ -7661,7 +7713,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     // half is why they were given the rung.
                     ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
                     : 'It can talk, and anything that changes the machine waits for the owner.';
-        householdWhoamiEl.textContent = `${whose} ${may}`;
+        /* A child or a teen is told on their own screen that their messages are checked,
+           before they find out from a held message. */
+        const checked = callerState.age_group === 'child'
+            ? ' Your messages are checked against the house rules on this computer, and the owner can read your conversations.'
+            : callerState.age_group === 'teen'
+                ? ' Your messages are checked against the house rules on this computer. Your conversations stay private; a message that breaks a rule tells the owner which rule, not what you said.'
+                : '';
+        householdWhoamiEl.textContent = `${whose} ${may}${checked}`;
     }
 
     async function refreshHousehold() {
@@ -7671,6 +7730,197 @@ document.addEventListener('DOMContentLoaded', () => {
             renderHousehold(await loadHouseholdMembers());
         } catch (e) {
             householdSays(`Could not read the household: ${e.message || e}`);
+        }
+        refreshYoung();
+    }
+
+    /* ---- Children and teens (src-tauri/src/moderation.rs) ---- */
+
+    const householdCheckingEl = document.getElementById('household-checking');
+    const householdFlagsEl = document.getElementById('household-flags');
+    const householdRulesEl = document.getElementById('household-rules');
+    const householdRulesErrorEl = document.getElementById('household-rules-error');
+    const btnHouseholdRulesSave = document.getElementById('btn-household-rules-save');
+    const btnHouseholdRulesDefault = document.getElementById('btn-household-rules-default');
+    const householdChildViewEl = document.getElementById('household-child-view');
+    let houseRulesDefaults = [];
+
+    function rulesSays(text) {
+        if (!householdRulesErrorEl) return;
+        householdRulesErrorEl.textContent = text || '';
+        householdRulesErrorEl.classList.toggle('hidden', !text);
+    }
+
+    async function householdGet(path, tauriCommand, args) {
+        if (IS_TAURI) return tauriInvoke(tauriCommand, args || {});
+        const resp = await apiFetch(path);
+        if (!resp.ok) throw new Error(await resp.text() || `that could not be read: ${resp.status}`);
+        return resp.json();
+    }
+
+    async function refreshYoung() {
+        if (!householdRulesEl) return;
+        const mayEdit = mayChangeHousehold();
+        householdRulesEl.readOnly = !mayEdit;
+        if (btnHouseholdRulesSave) btnHouseholdRulesSave.disabled = !mayEdit;
+        if (btnHouseholdRulesDefault) btnHouseholdRulesDefault.disabled = !mayEdit;
+        try {
+            rulesSays('');
+            const status = await householdGet('/api/household/rules', 'house_rules_rust');
+            houseRulesDefaults = status.default_rules || [];
+            if (document.activeElement !== householdRulesEl) {
+                householdRulesEl.value = (status.rules || []).join('\n');
+            }
+            if (householdCheckingEl) {
+                householdCheckingEl.textContent = status.checker
+                    ? `Checking now with ${status.checker}, on this computer.`
+                    : status.can_start
+                        ? 'No local model is running right now. One will be started the next time a child or teen sends a message.'
+                        : 'No local model is installed, so a child\u2019s or teen\u2019s messages will be held, not answered. Install Ollama or LM Studio and a model under The Brain.';
+            }
+        } catch (e) {
+            rulesSays(`Could not read the house rules: ${e.message || e}`);
+        }
+        if (!householdFlagsEl) return;
+        householdFlagsEl.replaceChildren();
+        if (!mayEdit) return;
+        try {
+            const flags = await householdGet('/api/household/flags', 'household_flags_rust');
+            (flags || []).forEach(flag => {
+                const row = document.createElement('div');
+                row.className = 'household-member';
+                const text = document.createElement('div');
+                const head = document.createElement('div');
+                head.className = 'household-member-name';
+                head.textContent = flag.kind === 'unchecked'
+                    ? `${flag.name}: messages are being held`
+                    : `${flag.name}: ${flag.rule}`;
+                const meta = document.createElement('div');
+                meta.className = 'household-member-meta';
+                meta.textContent = `${flag.at} \u00b7 ${flag.line}`;
+                text.append(head, meta);
+                const dismiss = document.createElement('button');
+                dismiss.type = 'button';
+                dismiss.className = 'cyber-btn text-[10px] py-1 px-2';
+                dismiss.textContent = 'Dismiss';
+                dismiss.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    try {
+                        await householdPost('/api/household/flags/dismiss', 'household_flag_dismiss_rust', { id: flag.id });
+                        refreshYoung();
+                    } catch (e) {
+                        rulesSays(e.message || String(e));
+                    }
+                });
+                row.append(text, dismiss);
+                householdFlagsEl.appendChild(row);
+            });
+        } catch (e) {
+            rulesSays(`Could not read the flags: ${e.message || e}`);
+        }
+    }
+
+    btnHouseholdRulesSave?.addEventListener('click', async () => {
+        voiceEngine.playSFX('click');
+        const rules = (householdRulesEl?.value || '').split('\n');
+        try {
+            rulesSays('');
+            const saved = await householdPost('/api/household/rules', 'house_rules_save_rust', { rules });
+            if (householdRulesEl && Array.isArray(saved)) householdRulesEl.value = saved.join('\n');
+            if (Array.isArray(saved) && !saved.length) {
+                rulesSays('There are no house rules now, so nothing a child or teen sends will be flagged.');
+            }
+        } catch (e) {
+            rulesSays(e.message || String(e));
+        }
+    });
+
+    btnHouseholdRulesDefault?.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        if (householdRulesEl && houseRulesDefaults.length) {
+            householdRulesEl.value = houseRulesDefaults.join('\n');
+            rulesSays('These are the starting rules. Press Save rules to use them.');
+        }
+    });
+
+    /* The owner reading a child's conversations and notes. Read-only, drawn as plain
+       text, and refused by the backend for anybody who is not a child. */
+    async function openChildView(member) {
+        if (!householdChildViewEl) return;
+        const view = householdChildViewEl;
+        view.replaceChildren();
+        view.classList.remove('hidden');
+        const head = document.createElement('div');
+        head.className = 'household-member-name';
+        head.textContent = `${member.name}\u2019s conversations and notes`;
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'cyber-btn text-[10px] py-1 px-2';
+        close.textContent = 'Close';
+        close.addEventListener('click', () => { view.classList.add('hidden'); view.replaceChildren(); });
+        head.appendChild(close);
+        view.appendChild(head);
+        const body = document.createElement('div');
+        view.appendChild(body);
+        const line = (who, words) => {
+            const label = document.createElement('div');
+            label.className = 'household-member-meta';
+            label.textContent = who;
+            const p = document.createElement('p');
+            p.textContent = words;
+            body.append(label, p);
+        };
+        try {
+            const sessions = await householdGet(
+                `/api/household/child/sessions?id=${encodeURIComponent(member.id)}`,
+                'child_sessions_rust', { id: member.id });
+            const notes = await householdGet(
+                `/api/household/child/notes?id=${encodeURIComponent(member.id)}`,
+                'child_notes_rust', { id: member.id });
+            if (!(sessions || []).length && !(notes || []).length) {
+                line('', 'Nothing here yet.');
+                return;
+            }
+            (sessions || []).forEach(session => {
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.className = 'cyber-btn text-[10px] py-1 px-2 mt-1';
+                open.textContent = session.title || session.id;
+                open.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    body.replaceChildren();
+                    try {
+                        const messages = await householdGet(
+                            `/api/household/child/messages?id=${encodeURIComponent(member.id)}&session=${encodeURIComponent(session.id)}`,
+                            'child_messages_rust', { id: member.id, session: session.id });
+                        (messages || []).forEach(m => line(m.sender || m.role || '', m.text || m.content || ''));
+                    } catch (e) {
+                        line('', e.message || String(e));
+                    }
+                });
+                body.appendChild(open);
+            });
+            (notes || []).forEach(note => {
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.className = 'cyber-btn text-[10px] py-1 px-2 mt-1';
+                open.textContent = `Note: ${note.title || note.name}`;
+                open.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    body.replaceChildren();
+                    try {
+                        const opened = await householdGet(
+                            `/api/household/child/note?id=${encodeURIComponent(member.id)}&name=${encodeURIComponent(note.name)}`,
+                            'child_note_rust', { id: member.id, name: note.name });
+                        line(note.title || note.name, opened.body || opened.content || opened.text || '');
+                    } catch (e) {
+                        line('', e.message || String(e));
+                    }
+                });
+                body.appendChild(open);
+            });
+        } catch (e) {
+            line('', e.message || String(e));
         }
     }
 
