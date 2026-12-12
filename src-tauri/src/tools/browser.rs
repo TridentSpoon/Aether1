@@ -104,33 +104,49 @@ pub fn parse(args: &Value) -> Result<Action, String> {
     })
 }
 
-/// The site an action touches: the address it opens, or the page it acts on. None for an
-/// action that touches no site's page -- listing tabs, closing, opening a blank window.
-fn site_touched(action: &Action) -> Option<String> {
+/// The sites an action touches: the address it opens, the page it acts on, or -- for the
+/// tab list -- every tab it would name. Empty for an action that touches no site's page:
+/// closing, or opening a blank window.
+///
+/// Read from the browser at the moment of asking (see `Companion::current_url`). Whatever
+/// cannot be read is named as something to ask about, so not knowing means a card.
+fn sites_touched(action: &Action) -> Vec<String> {
+    const SHOWING: &str = "the page that is showing";
+    let site = |url: &str| guard::site_of(url).unwrap_or_else(|| url.to_string());
     match action {
-        Action::Tabs | Action::Close | Action::Open { url: None } => None,
+        Action::Close | Action::Open { url: None } => Vec::new(),
+        // The list names every tab's title and address, so it shows what is open on every
+        // site. A blank tab names nothing.
+        Action::Tabs => match COMPANION.tab_urls() {
+            Some(urls) => urls
+                .iter()
+                .filter(|url| guard::site_of(url).is_some())
+                .map(|url| site(url))
+                .collect(),
+            None => vec!["the open tabs".to_string()],
+        },
+        // Switching says where it landed, so it touches the tab it switches to.
+        Action::SwitchTab { tab } => vec![COMPANION
+            .tab_urls()
+            .and_then(|urls| urls.get(tab.checked_sub(1)?).cloned())
+            .and_then(|url| guard::site_of(&url))
+            .unwrap_or_else(|| format!("tab {tab}"))],
         _ => match action.url() {
-            Some(url) => guard::site_of(url).or_else(|| Some(url.to_string())),
+            Some(url) => vec![site(url)],
             // Acting on whatever is showing. A page that is not a web page (a blank tab)
             // still counts as touching something, so it is asked about.
-            None => Some(
-                COMPANION
-                    .current_url()
-                    .and_then(|url| guard::site_of(&url))
-                    .unwrap_or_else(|| "the page that is showing".to_string()),
-            ),
+            None => vec![COMPANION
+                .current_url()
+                .and_then(|url| guard::site_of(&url))
+                .unwrap_or_else(|| SHOWING.to_string())],
         },
     }
 }
 
-/// Whether a call runs without a card: the owner's own conversation, and a site on their list
-/// (or no site at all).
-pub fn runs_without_asking(action: &Action, sites: &[String], owners_turn: bool) -> bool {
-    owners_turn
-        && match site_touched(action) {
-            None => true,
-            Some(site) => guard::covered(&site, sites),
-        }
+/// Whether a call runs without a card: the owner's own conversation, and every site it
+/// touches on their list (or no site at all).
+pub fn runs_without_asking(touched: &[String], sites: &[String], owners_turn: bool) -> bool {
+    owners_turn && touched.iter().all(|site| guard::covered(site, sites))
 }
 
 impl Tool for Browser {
@@ -178,7 +194,11 @@ impl Tool for Browser {
             return false;
         };
         let owners_turn = crate::spaces::current() == crate::spaces::Space::Owner;
-        runs_without_asking(&action, &browser::allowed_sites(ctx.db), owners_turn)
+        runs_without_asking(
+            &sites_touched(&action),
+            &browser::allowed_sites(ctx.db),
+            owners_turn,
+        )
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
@@ -195,9 +215,12 @@ impl Tool for Browser {
         let Ok(action) = parse(args) else {
             return format!("Use the browser: {args}");
         };
-        let on = site_touched(&action)
-            .map(|site| format!(" on {site}"))
-            .unwrap_or_default();
+        let touched = sites_touched(&action);
+        let on = if touched.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", touched.join(", "))
+        };
         match action {
             Action::Open { url: None } => "Open Aurora's browser".to_string(),
             Action::Open { url: Some(url) } => format!("Open Aurora's browser at {url}"),
@@ -267,9 +290,17 @@ mod tests {
         assert!(!Browser.always_allowable());
     }
 
+    fn touched(sites: &[&str]) -> Vec<String> {
+        sites.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn an_address_on_the_list_runs_and_one_off_it_is_asked_about() {
-        let go = |url: &str| Action::Go { url: url.into() };
+        let go = |url: &str| sites_touched(&Action::Go { url: url.into() });
+        assert_eq!(
+            go("https://www.mail.example.com/x"),
+            touched(&["mail.example.com"])
+        );
         assert!(runs_without_asking(
             &go("https://mail.example.com/"),
             &sites(),
@@ -285,19 +316,39 @@ mod tests {
 
     #[test]
     fn a_member_is_asked_about_every_site_because_the_logins_are_the_owners() {
-        let go = Action::Go {
-            url: "https://example.com/".into(),
-        };
-        assert!(!runs_without_asking(&go, &sites(), false));
-        assert!(!runs_without_asking(&Action::Tabs, &sites(), false));
+        assert!(!runs_without_asking(
+            &touched(&["example.com"]),
+            &sites(),
+            false
+        ));
+        assert!(!runs_without_asking(&[], &sites(), false));
     }
 
     #[test]
-    fn acting_on_a_page_with_no_browser_open_is_asked_about() {
-        // Nothing is open in a test, so there is no site to find on the list.
-        assert!(!runs_without_asking(&Action::Look, &sites(), true));
-        assert!(runs_without_asking(&Action::Tabs, &sites(), true));
-        assert!(runs_without_asking(&Action::Open { url: None }, &[], true));
+    fn what_cannot_be_read_from_the_browser_is_asked_about() {
+        // Nothing is open in a test, so neither the page nor the tabs can be read.
+        assert!(!runs_without_asking(
+            &sites_touched(&Action::Look),
+            &sites(),
+            true
+        ));
+        assert!(!runs_without_asking(
+            &sites_touched(&Action::Tabs),
+            &sites(),
+            true
+        ));
+        let switch = sites_touched(&Action::SwitchTab { tab: 2 });
+        assert!(!runs_without_asking(&switch, &sites(), true));
+        let blank = sites_touched(&Action::Open { url: None });
+        assert!(runs_without_asking(&blank, &[], true));
+    }
+
+    #[test]
+    fn a_tab_list_runs_only_when_every_site_it_names_is_on_the_list() {
+        let ours = touched(&["example.com", "mail.example.com"]);
+        assert!(runs_without_asking(&ours, &sites(), true));
+        let mixed = touched(&["example.com", "bank.example.net"]);
+        assert!(!runs_without_asking(&mixed, &sites(), true));
     }
 
     #[test]

@@ -190,12 +190,32 @@ impl Companion {
     }
 
     /// The URL of the page Aurora is on, for deciding which site an action touches.
+    ///
+    /// Asked of the browser itself, never answered from the last action: the operator may
+    /// have taken the window over and gone to another site since, and a consent decision
+    /// made on the old address would let her act on a site that is not on the list. None
+    /// when it cannot be known right now -- closed, or busy with another action -- which
+    /// the caller treats as a site that needs asking about.
     pub fn current_url(&self) -> Option<String> {
-        if !self.is_open() {
-            return None;
-        }
-        let url = self.last_page.lock().unwrap().0.clone();
+        let session = self.session.try_lock().ok()?;
+        let session = session.as_ref().filter(|s| !s.cdp.is_closed())?;
+        let (url, title) = session.page_info().ok()?;
+        *self.last_page.lock().unwrap() = (url.clone(), title);
         (!url.is_empty()).then_some(url)
+    }
+
+    /// The address of every open tab, in the order `tabs` lists them, read from the browser
+    /// now. None when that cannot be known right now.
+    pub fn tab_urls(&self) -> Option<Vec<String>> {
+        let session = self.session.try_lock().ok()?;
+        let session = session.as_ref().filter(|s| !s.cdp.is_closed())?;
+        let pages = session.pages().ok()?;
+        Some(
+            pages
+                .iter()
+                .map(|page| page["url"].as_str().unwrap_or("").to_string())
+                .collect(),
+        )
     }
 
     /// Runs one action on the open browser, opening it first for `open`.
@@ -505,10 +525,12 @@ impl Session {
 
     fn run(&mut self, action: &Action) -> Result<String, String> {
         if let Some(url) = action.url() {
+            // The mode first: checking the address can look its name up, and with
+            // local-only mode on not even that question may leave the machine.
+            crate::net::require_forwarding("the page was not opened")?;
             if let Some(reason) = guard::refusal(url, Opening::Page) {
                 return Err(reason);
             }
-            crate::net::require_forwarding("the page was not opened")?;
         }
         match action {
             Action::Open { url: None } => Ok(format!("The browser is open. {}", self.where_now())),
