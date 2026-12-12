@@ -39,9 +39,20 @@ What that choice means for the build:
 
 The plan has always been to close the loopback settings write first:
 `aether1 --serve` on `127.0.0.1:8378` takes any request that carries no `Origin` header, with
-no token, and `/api/settings` can turn the coding sandbox off (`code_run_unconfined`). A browser
-on the same machine that Aurora drives can reach that port, so the companion would add a new
-route to it. Which fix to take is waiting on Trident's choice.
+no token, and `/api/settings` can turn the coding sandbox off (`code_run_unconfined`).
+
+Two different exposures, kept apart because they have different fixes:
+
+* **Another program on this machine.** curl, a script, anything that sends no `Origin`. The
+  browser companion does not change this one; it is open today.
+* **Aurora's own browser.** A page on another site cannot do it: a browser sends `Origin` on
+  every POST, and `refuse_foreign_pages` turns away any origin that is not this server or the
+  desktop shell. But if Aurora is steered (by page text, say) into opening
+  `http://localhost:8378` in her own window, that page *is* this server, its requests are
+  same-origin, and they pass as the owner. So her browser must not be able to open this
+  machine's own addresses at all, whatever fix is chosen for the first exposure.
+
+Which fix to take for the first is waiting on Trident's choice.
 
 ## Still open
 
