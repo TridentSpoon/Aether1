@@ -2705,6 +2705,12 @@ impl LlmEngine {
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
+        /* When the turns that do not fit are named below, they are named by the day they
+        happened on, so the dates have to be taken while the whole history is still here.
+        Timestamps only: the text of a dropped turn is not wanted, and this runs on every
+        turn of every conversation. */
+        let history_stamps: Vec<String> = history.iter().map(|m| m.timestamp.clone()).collect();
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
         let (history, dropped) = match self.window_tokens(&config) {
@@ -2729,6 +2735,17 @@ impl LlmEngine {
         };
         /* Said once a conversation, like the going-online line above it and for the same
         reason: from the turn the window starts cutting, it is true of every turn after. */
+        /* Which notes hold the turns that did not fit. Worked out once and used twice: the
+        operator is told in the trace below, and the model is told in the prompt after it. */
+        let dropped_turns_in = if dropped > 0 {
+            crate::vault::dropped_turns_note(
+                &self.db,
+                &history_stamps[..dropped.min(history_stamps.len())],
+            )
+        } else {
+            None
+        };
+
         let cut_trace = if dropped > 0
             && self
                 .told_history_cut
@@ -2736,14 +2753,61 @@ impl LlmEngine {
                 .unwrap()
                 .insert(session_id.to_string())
         {
-            crate::tools::protocol::trace_of(&format!(
-                "{dropped} older messages did not fit this model's window and were \
-                 not sent with this one"
-            ))
+            /* Where they went, not merely that they went. The operator asked that nothing
+            be culled when a conversation passes its limit, and nothing is: the journal has
+            written every exchange into `daily/` verbatim all along. What was missing was
+            anybody being told so -- this line used to end at "were not sent with this
+            one", which reads exactly like the beginning of the conversation is gone. */
+            /* Both halves agree with the count. "1 older messages" was in the line this
+            replaces, and a conversation crosses the budget one message at a time, so one
+            is the count the operator sees first and most often. */
+            let (said, kept) = if dropped == 1 {
+                (
+                    "1 older message did not fit this model's window and was not sent \
+                     with this one"
+                        .to_string(),
+                    "it is kept in full in",
+                )
+            } else {
+                (
+                    format!(
+                        "{dropped} older messages did not fit this model's window and \
+                         were not sent with this one"
+                    ),
+                    "they are kept in full in",
+                )
+            };
+            crate::tools::protocol::trace_of(&match &dropped_turns_in {
+                Some(notes) => format!("{said} -- {kept} {notes}"),
+                None => said,
+            })
         } else {
             String::new()
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
+
+        /* And the model is told the same thing, because the trace above is the operator's
+        line and the model never sees it. Said on **every** turn the window is cutting,
+        unlike the trace, which is said once: the operator only needs telling that this
+        conversation has started overflowing, while the model needs to know on the turn it
+        is actually asked about something it cannot see.
+
+        Appended here rather than in `per_turn` because `dropped` is not known until the
+        prompt has been assembled and measured -- that is the whole point of budgeting
+        against the finished prompt. It therefore adds a line the budget did not count;
+        `REPLY_RESERVE` holds back a quarter of the window, which absorbs one sentence
+        comfortably. It lands after the telemetry, on the part of the prompt that differs
+        every turn anyway, so it costs the attention cache nothing. */
+        if let Some(notes) = &dropped_turns_in {
+            system_prompt.push_str(&format!(
+                "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
+                 model's window, so its {dropped} oldest messages are not in the history \
+                 above. They are not lost: every exchange is written to the vault word for \
+                 word, and these are in {notes}. If the operator refers to something you \
+                 cannot see, read that with read_file rather than saying you do not recall \
+                 it -- and never answer from a guess about what was said earlier.\n"
+            ));
+        }
         /* What the conversation already vouches for, for the link audit: every link the
         operator typed, and from each earlier answer only the sources it cited -- see
         `sources::vouched` for why an answer's other links are not taken on trust. */
