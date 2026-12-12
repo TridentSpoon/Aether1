@@ -110,6 +110,12 @@ pub fn directories(root: Root, db: &MemoryDb) -> Vec<PathBuf> {
         }
         Root::ProjectTree => project_tree().into_iter().collect(),
         Root::Vault => vec![crate::vault::vault_path(db)],
+        // One directory, and only if it exists: a machine with no skills installed has no
+        // skills root, which is the same answer as an empty one and wants no special case.
+        Root::Skills => crate::tools::skills::root()
+            .into_iter()
+            .filter(|dir| dir.exists())
+            .collect(),
     }
 }
 
@@ -346,6 +352,40 @@ mod tests {
         MemoryDb::open(path).unwrap()
     }
 
+    /// `find_skill` hands the model a `SKILL.md` path and tells it to read the rest, and
+    /// the published skills then point from that body at a `REFERENCE.md` or a `scripts/`
+    /// folder beside it. Every persona must be able to open them, or the tool points at
+    /// files nothing is allowed to read -- which is what driving the app found before this:
+    /// "outside System Diagnosis's field (system logs and service state)".
+    #[test]
+    fn every_persona_can_read_the_skills_it_is_told_to_find() {
+        for persona in Persona::all() {
+            let domain = persona.domain();
+            assert!(
+                domain.allows_tool("find_skill"),
+                "{persona:?} cannot look for a skill"
+            );
+            assert!(
+                domain.roots.contains(&Root::Skills),
+                "{persona:?} may find a skill it cannot then read"
+            );
+        }
+    }
+
+    /// And that root is one directory, not the data directory around it -- the database,
+    /// the LAN key and the peer tokens all live there too.
+    #[test]
+    fn the_skills_root_is_only_the_skills_directory() {
+        let db = temp_db("skills_root");
+        for dir in directories(Root::Skills, &db) {
+            assert!(
+                dir.ends_with(crate::tools::skills::DIR_NAME),
+                "{} is wider than the skills directory",
+                dir.display()
+            );
+        }
+    }
+
     #[test]
     fn every_persona_has_a_domain_of_real_tools() {
         let registry = super::super::registry();
@@ -370,16 +410,22 @@ mod tests {
         }
     }
 
+    /// The installed skills are in every field, so they are in every one of these
+    /// sentences -- which is the sentence an operator reads on an elevation card, and it
+    /// should say so rather than leave a reachable folder unnamed.
     #[test]
     fn the_field_reads_as_a_sentence() {
         assert_eq!(
             Persona::Alt.domain().field(),
-            "network configuration and service state"
+            "network configuration, service state and your installed skills"
         );
-        assert_eq!(Persona::ArxLogos.domain().field(), "your notes");
+        assert_eq!(
+            Persona::ArxLogos.domain().field(),
+            "your notes and your installed skills"
+        );
         assert_eq!(
             Persona::ArxLimes.domain().field(),
-            "your notes and the project directory"
+            "your notes, the project directory and your installed skills"
         );
     }
 

@@ -61,6 +61,19 @@ pub const MANIFEST: &str = "SKILL.md";
 /// is what lands in the context window, and three skills are no cheaper than one long one.
 const MAX_REPLY_BYTES: usize = 6 * 1024;
 
+/// What a skill's own declared text may cost in a reply header, per field.
+///
+/// The spec caps `description` at 1,024 characters and `compatibility` at 500, and nothing
+/// enforces either here: a `SKILL.md` is a file on the operator's machine, and the reader
+/// is deliberately forgiving about what it finds. Reading block scalars made this worth a
+/// cap rather than a comment -- before it, an over-long description was one byte, and now
+/// it is however long the file says. A header that cannot be cut is a reply budget that is
+/// not a budget, and the field this protects is the one a stranger's skill controls.
+///
+/// Generous against the spec's own limits on purpose: a skill that keeps to them is never
+/// touched, and one that does not loses only the tail of a sentence.
+const MAX_DECLARED_BYTES: usize = 1_200;
+
 /// What the list of a skill's other files may cost, per skill.
 ///
 /// Small on purpose. The point of the list is that the model knows a `scripts/` folder
@@ -404,6 +417,23 @@ fn truncate(text: &str, max: usize) -> String {
     )
 }
 
+/// Cuts to a byte budget on a character boundary, with an ellipsis rather than a notice.
+///
+/// Separate from `truncate`, which tells the model to go and read the whole file. That is
+/// the right answer for a body and the wrong one for a header field: the frontmatter *is*
+/// what the skill declares about itself, and "read the file for the rest of the
+/// description" is advice nobody can act on usefully.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
 /// Joins names with commas up to a budget, saying how many were left out.
 fn truncate_list(names: &[String], max: usize) -> String {
     let mut out = String::new();
@@ -430,15 +460,18 @@ fn describe(matches: &[Skill]) -> String {
             "## {}\n{}\n{}\n{}{}\n",
             skill.name,
             if skill.description.is_empty() {
-                "(this skill declares no description)"
+                "(this skill declares no description)".to_string()
             } else {
-                &skill.description
+                clip(&skill.description, MAX_DECLARED_BYTES)
             },
             skill.manifest.display(),
             if skill.compatibility.is_empty() {
                 String::new()
             } else {
-                format!("needs: {}\n", skill.compatibility)
+                format!(
+                    "needs: {}\n",
+                    clip(&skill.compatibility, MAX_DECLARED_BYTES)
+                )
             },
             // The folder's own contents, so the instructions below can be followed. A body
             // that says "run scripts/extract.py" is useless if the model has to guess
@@ -708,6 +741,23 @@ mod tests {
         assert!(reply.contains("REFERENCE.md, scripts/"), "{reply}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A skill's own declared text cannot spend the whole reply. The header used to be the
+    /// one part of a reply that could not be cut, and reading block scalars is what made
+    /// that worth closing: before it an over-long description was one byte.
+    #[test]
+    fn a_huge_declared_field_cannot_blow_the_reply_budget() {
+        let long = "x".repeat(40 * 1024);
+        let mut s = skill("greedy", &long, "body");
+        s.compatibility = long.clone();
+        let reply = describe(&[s]);
+        assert!(
+            reply.len() < MAX_REPLY_BYTES + 512,
+            "reply was {} bytes",
+            reply.len()
+        );
+        assert!(reply.contains("xxx..."), "the cut is marked");
     }
 
     /// A skill with a great many files must not spend the reply on a file listing.
