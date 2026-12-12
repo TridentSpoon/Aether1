@@ -829,39 +829,76 @@ pub fn dropped_turns_note(db: &MemoryDb, timestamps: &[String]) -> Option<String
     enough to overflow a window can easily have started yesterday, and one that ran over
     midnight has its beginning in a different note from its middle -- so this names every
     note the dropped turns are spread across rather than assuming one. */
-    let mut dates: Vec<&str> = Vec::new();
+    /* Converted from the stored UTC stamp to the local date, because the note is named
+    after the local one -- `MemoryDb::local_date_of` carries the measurement. Taking the
+    first ten characters of the stamp was the first version of this and was wrong by a day
+    for anybody not sitting on UTC, in a window either side of local midnight as wide as
+    their offset. */
+    let mut dates: Vec<String> = Vec::new();
     for stamp in timestamps {
-        // `YYYY-MM-DD HH:MM:SS`, so the note's name is the first ten characters. Anything
-        // shorter is not a timestamp this wrote and is skipped rather than guessed at.
-        let Some(date) = stamp.get(..10) else {
+        // A stamp SQLite cannot read is skipped rather than guessed at.
+        let Some(date) = db.local_date_of(stamp) else {
             continue;
         };
         if !dates.contains(&date) {
             dates.push(date);
         }
     }
-
-    /* Only notes that are really there. A day rolls into `-2`, `-3` and so on once it is
-    big enough, and a long conversation is exactly the thing that makes a day roll, so the
-    parts have to be walked rather than the base name assumed. */
-    let mut notes: Vec<String> = Vec::new();
-    for date in dates {
-        if daily.join(format!("{date}.md")).is_file() {
-            notes.push(format!("daily/{date}.md"));
-        }
-        for part in 2..=999 {
-            let name = format!("{date}-{part}.md");
-            if !daily.join(&name).is_file() {
-                break;
-            }
-            notes.push(format!("daily/{name}"));
-        }
-    }
-
-    if notes.is_empty() {
+    if dates.is_empty() {
         return None;
     }
-    Some(notes.join(", "))
+
+    /* The day's notes, read off the folder once.
+
+    A day rolls into `-2`, `-3` and so on once it is big enough, and a long conversation is
+    exactly what makes a day roll, so the parts have to be found rather than the base name
+    assumed. Found by listing rather than by testing `-2`, then `-3`, until one is missing:
+    review pointed out that stopping at the first gap loses every part after it, so an
+    operator who had archived `-2` while `-3` still held dropped turns would be told about
+    neither. A gap is an ordinary state of this folder -- `archive_note` makes one -- and
+    one `read_dir` cannot have that bug at all, besides costing one syscall rather than up
+    to 999 per date. */
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&daily) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".md") else {
+                continue;
+            };
+            /* `<date>.md`, or `<date>-<part>.md` with a numeric part. Nothing looser: a
+            note the operator wrote by hand and called `2026-12-12-shopping.md` is their
+            note about that day, not a part of the day's transcript, and promising the
+            model it holds the dropped turns would be a promise about somebody else's
+            file. */
+            let belongs = dates.iter().any(|date| {
+                stem == date.as_str()
+                    || stem
+                        .strip_prefix(date.as_str())
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|part| {
+                            !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+                        })
+            });
+            if belongs {
+                names.push(name);
+            }
+        }
+    }
+
+    if names.is_empty() {
+        return None;
+    }
+    /* Sorted so the oldest part is named first, which is both the order they were written
+    and the order somebody reading them wants. `read_dir` gives no order at all, so without
+    this the same two notes could be named in either order from one turn to the next. */
+    names.sort();
+    Some(
+        names
+            .iter()
+            .map(|name| format!("daily/{name}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// When the day's note is full enough to start another one.
@@ -1486,6 +1523,69 @@ mod tests {
         let stamps = vec![format!("{today} 09:14:02")];
         let notes = dropped_turns_note(&db, &stamps).expect("a note for today exists");
         assert_eq!(notes, format!("daily/{today}.md"));
+    }
+
+    /// A journal note's name is the **local** date and a message's timestamp is UTC, so the
+    /// two only agree where the operator sits on UTC. This is the case that bites: at UTC+2
+    /// a message sent at 00:30 local is stored as the previous day at 22:30, and the first
+    /// version of this looked for the previous day's note.
+    ///
+    /// Asserted against SQLite's own conversion rather than against a hardcoded date,
+    /// because that is the thing that has to agree with `journal_exchange` -- and the test
+    /// would otherwise only ever run in a UTC container and pass for the wrong reason.
+    #[test]
+    fn the_note_is_found_by_local_date_not_by_the_stored_utc_date() {
+        let (db, root) = fixture("dropped-timezone");
+        ensure(&db).unwrap();
+
+        // A stamp whose local date differs from its UTC date wherever the machine is not
+        // on UTC; on UTC they are the same and this still holds, just trivially.
+        let stamp = "2026-12-12 22:30:00";
+        let local = db.local_date_of(stamp).expect("SQLite reads the stamp");
+        std::fs::create_dir_all(root.join("daily")).unwrap();
+        std::fs::write(root.join(format!("daily/{local}.md")), "# a day\n").unwrap();
+
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).expect("the note is found");
+        assert_eq!(notes, format!("daily/{local}.md"));
+    }
+
+    /// A gap in the day's parts is ordinary -- archiving one makes it -- and stopping at
+    /// the first missing part used to lose every part after it, so a `-3` still holding
+    /// dropped turns went unmentioned.
+    #[test]
+    fn a_missing_part_does_not_hide_the_parts_after_it() {
+        let (db, root) = fixture("dropped-gap");
+        ensure(&db).unwrap();
+        let stamp = "2026-12-12 10:00:00";
+        let local = db.local_date_of(stamp).unwrap();
+        let daily = root.join("daily");
+        std::fs::create_dir_all(&daily).unwrap();
+        std::fs::write(daily.join(format!("{local}.md")), "# day\n").unwrap();
+        // `-2` deliberately absent, as if it had been archived.
+        std::fs::write(daily.join(format!("{local}-3.md")), "# day part 3\n").unwrap();
+
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).unwrap();
+        assert!(notes.contains(&format!("daily/{local}.md")), "{notes}");
+        assert!(notes.contains(&format!("daily/{local}-3.md")), "{notes}");
+    }
+
+    /// The operator's own note about a day is not part of the day's transcript, and
+    /// promising the model it holds the dropped turns is a promise about somebody's file.
+    #[test]
+    fn a_note_merely_named_after_the_day_is_not_part_of_the_transcript() {
+        let (db, root) = fixture("dropped-handwritten");
+        ensure(&db).unwrap();
+        let stamp = "2026-12-12 10:00:00";
+        let local = db.local_date_of(stamp).unwrap();
+        let daily = root.join("daily");
+        std::fs::create_dir_all(&daily).unwrap();
+        std::fs::write(daily.join(format!("{local}-shopping.md")), "# eggs\n").unwrap();
+
+        assert!(dropped_turns_note(&db, &[stamp.to_string()]).is_none());
+
+        std::fs::write(daily.join(format!("{local}-2.md")), "# day part 2\n").unwrap();
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).unwrap();
+        assert_eq!(notes, format!("daily/{local}-2.md"));
     }
 
     /// A conversation long enough to overflow a window is exactly the one that can have

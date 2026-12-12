@@ -2799,13 +2799,28 @@ impl LlmEngine {
         comfortably. It lands after the telemetry, on the part of the prompt that differs
         every turn anyway, so it costs the attention cache nothing. */
         if let Some(notes) = &dropped_turns_in {
+            /* What to do about it depends on whether this turn has tools. Review caught
+            this: the turn below is sent without tool definitions when they are off, and
+            there is no tool loop, so telling the model to `read_file` would be telling it
+            to do something it cannot do on this turn. That is not a harmless extra
+            sentence -- a model told it can look something up, and then unable to, answers
+            from a guess instead, which is the one failure this whole notice exists to
+            prevent. With tools off the honest instruction is the opposite: say you cannot
+            see it, and say where it is, so the operator can open the file themselves. */
+            let what_to_do = if tools_on {
+                "If the operator refers to something you cannot see, read that with \
+                 read_file rather than saying you do not recall it."
+            } else {
+                "You have no tools on this turn, so you cannot open it yourself. If the \
+                 operator refers to something you cannot see, say so plainly and tell them \
+                 which note it is in."
+            };
             system_prompt.push_str(&format!(
                 "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
                  model's window, so its {dropped} oldest messages are not in the history \
                  above. They are not lost: every exchange is written to the vault word for \
-                 word, and these are in {notes}. If the operator refers to something you \
-                 cannot see, read that with read_file rather than saying you do not recall \
-                 it -- and never answer from a guess about what was said earlier.\n"
+                 word, and these are in {notes}. {what_to_do} Never answer from a guess \
+                 about what was said earlier.\n"
             ));
         }
         /* What the conversation already vouches for, for the link audit: every link the
