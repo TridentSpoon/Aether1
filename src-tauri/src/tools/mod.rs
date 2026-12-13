@@ -12,6 +12,7 @@
 // entire basis of the safety model, so it is part of the tool's declaration rather than
 // something the caller decides per call.
 
+pub mod ask;
 pub mod browser;
 pub(crate) mod builtin;
 pub mod connectors;
@@ -94,6 +95,20 @@ pub trait Tool: Send + Sync {
     /// false, which leaves every existing tool exactly where it was: the list decides.
     fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
         false
+    }
+
+    /// Anything about the arguments the flat schema cannot say -- how long, how many, what
+    /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
+    /// request is a message back to the model and never a card in front of the operator.
+    fn check(&self, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// What the model is told when this tool's call has been written down for the operator
+    /// instead of run, if the generic "waiting for the operator to approve it" would say the
+    /// wrong thing. A question is not waiting to be approved.
+    fn proposed_reply(&self, _id: i64, _args: &Value) -> Option<String> {
+        None
     }
 
     /// Runs the tool. `args` has been checked against `parameters` for required keys and
@@ -382,6 +397,9 @@ pub fn registry() -> &'static Registry {
             // the operator allows it per site, from the band in the HUD -- see its
             // `pre_approved`.
             Box::new(browser::Browser),
+            // A question for the operator. Mutating so that it is always put to them, and
+            // never pre-approvable: its answer is a person's, and cannot be produced by running it.
+            Box::new(ask::AskOperator),
         ] {
             registry
                 .register(tool)
@@ -483,6 +501,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
+    tool.check(args)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they
@@ -525,6 +544,9 @@ pub fn run(
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
             let id = consent::propose(ctx.db, name, args, true, reason, ctx.session_id.as_deref())?;
+            if let Some(notice) = tool.proposed_reply(id, args) {
+                return Ok(notice);
+            }
             return Ok(format!(
                 "PROPOSED (id {id}): {} is waiting for the operator to approve it. Do not \
                  assume it happened, and do not propose it again -- tell them what you want \
@@ -798,6 +820,11 @@ mod tests {
                 "add_connector",
                 "append_note",
                 "archive_note",
+                /* Changes nothing on the machine. Listed because `mutating` is the flag
+                that makes the gate stop at a person, and a question has to: its answer is
+                the operator's own words, so it is proposed every time, cannot be
+                pre-approved, and running it produces nothing. See tools/ask.rs. */
+                "ask_operator",
                 /* Aurora's own browser window, signed in to whatever the operator signed in
                 to there, so a click can send, buy or delete. Asked about every time except
                 on a site the operator put on their list from the band in the HUD, and only

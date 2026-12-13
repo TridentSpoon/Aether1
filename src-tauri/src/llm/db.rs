@@ -428,6 +428,62 @@ impl MemoryDb {
         Ok(())
     }
 
+    /// The newest `limit` messages, and how many of the conversation came before them --
+    /// both read inside one transaction.
+    ///
+    /// **The count is the only way to say *where* in a conversation a message sits.**
+    /// `get_messages` reads the newest rows and `Message` carries no id, so a caller
+    /// holding a window of rows cannot otherwise tell whether its oldest row is the
+    /// conversation's third or its three-hundredth -- and the recap (`llm::recap`) has to
+    /// know exactly that, because it records how far it has read as a count. The obvious
+    /// alternative, keying on `Message::timestamp`, does not work and the reason is worth
+    /// writing down: the column has one-second resolution, so a question and its answer
+    /// routinely share a value. A boundary expressed as a timestamp therefore cuts in the
+    /// middle of a pair, and a message on the wrong side of it is neither sent nor
+    /// summarised -- which is the exact silent loss the recap exists to stop.
+    ///
+    /// **One transaction, because the pair is only meaningful if nothing was inserted
+    /// between the two reads.** Review caught this as two calls, and the failure it avoids
+    /// is specific: each read opened its own connection, so another request storing a
+    /// message in the same conversation in between made the count describe a conversation
+    /// one row longer than the window did. The offset then came out one too high, and the
+    /// recap -- whose coverage mark is an offset plus a length -- recorded having folded a
+    /// message it never saw. That message is in `daily/` and in no recap. Two requests at
+    /// once on one conversation is not exotic here: the companion, the LAN page and
+    /// `--serve` all reach the same engine.
+    ///
+    /// Returns `(messages oldest first, how many came before the first of them)`.
+    pub fn history_window(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<(Vec<Message>, usize)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT sender, text, timestamp FROM messages \
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<Message> = stmt
+            .query_map(params![session_id, limit], |row| {
+                Ok(Message {
+                    sender: row.get(0)?,
+                    text: row.get(1)?,
+                    timestamp: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        rows.reverse(); // oldest first, as `get_messages` returns them
+        let before = total.saturating_sub(rows.len());
+        Ok((rows, before))
+    }
+
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -445,19 +501,6 @@ impl MemoryDb {
             .collect::<rusqlite::Result<_>>()?;
         rows.reverse(); // oldest first, matching memory_db.py's get_messages order
         Ok(rows)
-    }
-
-    /// How many messages one conversation has stored, all of them, however old.
-    ///
-    /// `get_messages` takes a limit and cannot answer this: the rows it leaves behind are
-    /// exactly the ones a turn needs to know about to say honestly how much of the
-    /// conversation it left out. See `HISTORY_ROWS_CEILING`.
-    pub fn count_messages(&self, session_id: &str) -> rusqlite::Result<u32> {
-        self.connect()?.query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )
     }
 
     pub fn clear_history(&self, session_id: &str) -> rusqlite::Result<()> {
@@ -1886,8 +1929,13 @@ mod tests {
         assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
     }
 
-    /// The count is of the whole conversation, not of what a limited read returns -- the
-    /// difference between the two is what a turn has to own up to leaving out.
+    /// The window is capped and the offset is not -- the difference between the two is what
+    /// a turn has to own up to leaving out, and where in the conversation the rows it does
+    /// hold actually sit.
+    ///
+    /// #359 and #360 each added a count helper of their own for these two readings of the
+    /// same number; this is the one call that serves both, and it serves them from one
+    /// transaction so that they cannot disagree.
     #[test]
     fn a_conversation_is_counted_past_what_a_turn_reads_back() {
         let db = temp_db("history_count");
@@ -1897,14 +1945,19 @@ mod tests {
         }
         db.add_message("c2", "user", "somebody else's").unwrap();
 
-        assert_eq!(db.count_messages("c1").unwrap(), 45);
+        let (rows, before) = db.history_window("c1", 40).unwrap();
+        assert_eq!(rows.len(), 40, "the read is capped");
+        assert_eq!(before, 5, "and the five it could not reach are counted");
         assert_eq!(
-            db.get_messages("c1", 40).unwrap().len(),
-            40,
-            "the read is capped and the count is not"
+            rows[0].text, "question 5",
+            "the offset belongs to this window's oldest row"
         );
-        assert_eq!(db.count_messages("c2").unwrap(), 1, "one conversation only");
-        assert_eq!(db.count_messages("never-spoken").unwrap(), 0);
+        assert_eq!(before + rows.len(), 45, "which is the whole conversation");
+
+        let (rows, before) = db.history_window("c2", 40).unwrap();
+        assert_eq!((rows.len(), before), (1, 0), "one conversation only");
+        let (rows, before) = db.history_window("never-spoken", 40).unwrap();
+        assert_eq!((rows.len(), before), (0, 0));
     }
 
     #[test]
