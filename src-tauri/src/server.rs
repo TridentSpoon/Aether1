@@ -519,6 +519,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(connectors_list).post(connectors_save),
         )
         .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/recipes", get(connectors_recipes))
+        .route("/api/connectors/recipes/add", post(connectors_recipe_add))
         .route("/api/connectors/allow", post(connectors_allow))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
@@ -3320,6 +3322,39 @@ async fn connectors_check(
             .await
             .map_err(internal_error)?
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+async fn connectors_recipes(
+    State(state): State<AppState>,
+) -> Json<Vec<crate::connectors::recipes::RecipeView>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::connector_recipes(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+struct ConnectorRecipeAdd {
+    id: String,
+    folder: Option<String>,
+}
+
+/// Adds a connector from a recipe and asks it what it offers. A request of its own for the
+/// same reason `connectors_check` is: it starts somebody else's program.
+async fn connectors_recipe_add(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorRecipeAdd>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::add_connector_recipe(&engine, &body.id, body.folder.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(server))
 }
 

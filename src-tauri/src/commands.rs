@@ -1909,6 +1909,11 @@ pub fn save_connectors(
                 // What the server said about itself belongs to the program it said it
                 // about, and so does the revision it was found speaking: a page cannot set
                 // either, and a different program starts again from not knowing.
+                incoming.env = if same_program {
+                    old.env.clone()
+                } else {
+                    Default::default()
+                };
                 if same_program {
                     incoming.protocol = old.protocol.clone();
                     incoming.reported_name = old.reported_name.clone();
@@ -1925,12 +1930,29 @@ pub fn save_connectors(
                 incoming.protocol = String::new();
                 incoming.reported_name = String::new();
                 incoming.reported_version = String::new();
+                incoming.env = Default::default();
             }
             incoming
         })
         .collect();
     crate::connectors::save(engine.db(), &merged)?;
     Ok(merged)
+}
+
+/// The recipes the pane offers, each marked with whether it is already added.
+pub fn connector_recipes(engine: &LlmEngine) -> Vec<crate::connectors::recipes::RecipeView> {
+    crate::connectors::recipes::view(&crate::connectors::load(engine.db()))
+}
+
+/// Adds one connector from a recipe. Pressing the button in the pane is the operator's own
+/// consent; the model reaches the same code only through the `add_connector` tool, which
+/// asks first.
+pub fn add_connector_recipe(
+    engine: &LlmEngine,
+    id: &str,
+    folder: Option<&str>,
+) -> Result<crate::connectors::Server, String> {
+    crate::connectors::add_from_recipe(engine.db(), id, folder)
 }
 
 /// Starts one connector, asks it what it offers, and remembers the answer.

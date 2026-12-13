@@ -377,6 +377,7 @@ pub fn registry() -> &'static Registry {
             // Somebody else's tool, run inside the sandbox. Mutating whatever it does, and
             // never pre-approvable as a whole -- see its own `always_allowable`.
             Box::new(connectors::UseConnector),
+            Box::new(connectors::AddConnector),
             // Aurora's own browser window. Mutating, and never pre-approvable as a whole:
             // the operator allows it per site, from the band in the HUD -- see its
             // `pre_approved`.
@@ -790,6 +791,11 @@ mod tests {
         assert_eq!(
             changing,
             vec![
+                /* Starts somebody else's program on this machine from now on, so it is
+                asked about every time and cannot be pre-approved: "always allow adding
+                connectors" would be a standing yes given before anyone said which program.
+                See tools/connectors.rs. */
+                "add_connector",
                 "append_note",
                 "archive_note",
                 /* Aurora's own browser window, signed in to whatever the operator signed in
