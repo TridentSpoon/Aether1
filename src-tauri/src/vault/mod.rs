@@ -1052,10 +1052,22 @@ pub fn journal_exchange(
 /// without losing the entry that was being written.
 fn chat_note(db: &MemoryDb, root: &Path, session_id: &str, date: &str) -> Option<(String, String)> {
     let (started, title) = db.conversation_identity(session_id)?;
-    let name = format!("{started}-{}", &sha256_hex(session_id)[..6]);
+    let key = sha256_hex(session_id)[..6].to_string();
 
     let chats = root.join("chats");
     std::fs::create_dir_all(&chats).ok()?;
+    /* The note that is already standing for this conversation wins over the name this turn
+    would compute, and the key is what finds it: of the two halves of the name only the key
+    is derived from the conversation alone. `started` is a reading of a clock, and the one
+    thing that can change under it is the machine's timezone -- moving a laptop, or simply
+    correcting a timezone that was wrong. The same stored timestamp then reads as a
+    different minute, and a conversation still being held would quietly get a second note,
+    which is the record splitting in two. Codex found that on #363.
+
+    So the name is sought before it is made. Having said that identity has to be something
+    that was true once and stays true, it cannot be a value this function recomputes every
+    turn and hopes agrees with itself. */
+    let name = existing_chat_note(&chats, &key).unwrap_or_else(|| format!("{started}-{key}"));
     let path = chats.join(format!("{name}.md"));
     let seal_name = relative_name(db, &path);
 
@@ -1095,6 +1107,22 @@ fn chat_note(db: &MemoryDb, root: &Path, session_id: &str, date: &str) -> Option
     std::fs::write(&path, contents).ok()?;
     seal::record(db, &seal_name, "journal");
     Some((name, alias_for(&title)))
+}
+
+/// The note already standing for this conversation, found by the one part of its name that
+/// is derived from the conversation and not from a clock.
+///
+/// A rename done by the operator is deliberately not followed: the key sits at the end of
+/// the name, and if they have renamed the file they have taken it out of the app's hands,
+/// which is the bargain the whole vault makes. A new note is written in that case and the
+/// old one is left exactly as they left it.
+fn existing_chat_note(chats: &Path, key: &str) -> Option<String> {
+    let suffix = format!("-{key}");
+    std::fs::read_dir(chats)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .filter_map(|file| file.strip_suffix(".md").map(str::to_string))
+        .find(|stem| stem.ends_with(&suffix))
 }
 
 /// `2026-12-13-0914` read back as `2026-12-13 at 09:14`, for the one line of prose in the
@@ -1431,6 +1459,45 @@ mod tests {
         assert_eq!(alias_for("a\nb"), "a b");
         assert_eq!(alias_for("  "), "untitled conversation");
         assert_eq!(alias_for("#1 problem"), "1 problem");
+    }
+
+    /// A conversation cannot get a second note because the machine's timezone moved under
+    /// it. Codex found this on #363, and it broke the one rule the design rests on: the
+    /// identity has to be something that was true once and stays true, which a value
+    /// recomputed from a clock every turn is not.
+    #[test]
+    fn a_conversation_keeps_one_note_when_the_timezone_changes_under_it() {
+        let (db, root) = fixture("chattz");
+        ensure(&db).unwrap();
+        a_conversation(&db, "s", "a question");
+
+        let first = journal_exchange(&db, "s", "HALCY", "q", "a").unwrap();
+        let before = reader::links_in(&std::fs::read_to_string(root.join(&first)).unwrap());
+
+        /* The same conversation, read on a machine whose timezone has moved. Simulated by
+        renaming the note to the name the other timezone's reading would have produced,
+        which is the state on disk either way -- the test is that the next turn finds it
+        rather than making another. */
+        let chats = root.join("chats");
+        let key = &sha256_hex("s")[..6];
+        let moved = format!("1999-01-01-0000-{key}");
+        std::fs::rename(
+            chats.join(format!("{}.md", before[0])),
+            chats.join(format!("{moved}.md")),
+        )
+        .unwrap();
+
+        let day = journal_exchange(&db, "s", "HALCY", "q again", "a again").unwrap();
+        let after = reader::links_in(&std::fs::read_to_string(root.join(&day)).unwrap());
+        assert_eq!(
+            after[1], moved,
+            "the next entry joins the note that is there, not a second one: {after:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&chats).unwrap().count(),
+            1,
+            "one conversation, one note"
+        );
     }
 
     /// The name is for the machine; the sentence is for the operator.
