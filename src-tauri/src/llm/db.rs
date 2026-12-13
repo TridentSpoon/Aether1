@@ -131,6 +131,19 @@ pub struct ModelBenchmark {
     /// Total tokens divided by total generation time -- see `record_benchmark` for why it
     /// is weighted that way rather than being the mean of the per-reply rates.
     pub average_tps: f64,
+    /// Mean seconds from the question being sent to the answer being finished. `None`
+    /// where nothing was recorded -- rows written before the column existed, and rows
+    /// whose wall clock was not usable.
+    ///
+    /// **This is the number somebody choosing a model is actually asking for**, and it is
+    /// not implied by the rate. A model generating at 116 tok/s that writes two thousand
+    /// tokens of reasoning before answering takes seventeen seconds; one generating at 43
+    /// that writes twenty-five takes one. Both are on this board and the rate puts them in
+    /// the wrong order.
+    pub average_wall_secs: Option<f64>,
+    /// Mean completion tokens per reply -- the overthink tax, and the reason the two
+    /// numbers above disagree. Derived from counts the board already kept.
+    pub tokens_per_reply: f64,
     /// The best single reading, which is roughly what the model does once it is warm and
     /// the machine is otherwise idle.
     pub best_tps: f64,
@@ -285,6 +298,13 @@ impl MemoryDb {
                 samples INTEGER NOT NULL DEFAULT 0,
                 completion_tokens INTEGER NOT NULL DEFAULT 0,
                 generation_seconds REAL NOT NULL DEFAULT 0,
+                -- Wall clock from the question being sent to the answer being finished,
+                -- summed. Generation time says how fast this machine writes; this says
+                -- how long the operator sat there, and they are not the same question --
+                -- a model generating at 116 tok/s that spends two thousand of them
+                -- thinking keeps somebody waiting longer than one that writes
+                -- twenty-five.
+                wall_seconds REAL NOT NULL DEFAULT 0,
                 best_tps REAL NOT NULL DEFAULT 0,
                 last_tps REAL NOT NULL DEFAULT 0,
                 last_used DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -361,6 +381,21 @@ impl MemoryDb {
         if !member_columns.iter().any(|c| c == "age_group") {
             conn.execute(
                 "ALTER TABLE members ADD COLUMN age_group TEXT NOT NULL DEFAULT 'adult'",
+                [],
+            )?;
+        }
+
+        // How long the operator actually waited, per model. Rows written before this
+        // column have 0 and are reported as having no figure rather than as instant: a
+        // zero here is "never recorded", and showing it as a wait of nothing would put
+        // every old row at the top of a board ordered by how quickly a model answers.
+        let benchmark_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(model_benchmarks)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !benchmark_columns.iter().any(|c| c == "wall_seconds") {
+            conn.execute(
+                "ALTER TABLE model_benchmarks ADD COLUMN wall_seconds REAL NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -1342,6 +1377,7 @@ impl MemoryDb {
         model: &str,
         completion_tokens: u64,
         generation_seconds: f64,
+        wall_seconds: f64,
     ) -> rusqlite::Result<()> {
         // is_finite before the comparison, because a NaN duration compares false against
         // everything -- including `<= 0.0` -- and would otherwise sail through to divide
@@ -1350,18 +1386,27 @@ impl MemoryDb {
             return Ok(());
         }
         let tps = completion_tokens as f64 / generation_seconds;
+        /* A wall clock that came back as nothing, or as less than the generation it
+        contains, is not a reading -- it is a clock that was not running. Stored as zero,
+        which `benchmarks` reads as "no figure" rather than as an instant answer. */
+        let wall = if wall_seconds.is_finite() && wall_seconds >= generation_seconds {
+            wall_seconds
+        } else {
+            0.0
+        };
         self.connect()?.execute(
             "INSERT INTO model_benchmarks
-                 (provider, model, samples, completion_tokens, generation_seconds, best_tps, last_tps, last_used)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5, CURRENT_TIMESTAMP)
+                 (provider, model, samples, completion_tokens, generation_seconds, wall_seconds, best_tps, last_tps, last_used)
+             VALUES (?1, ?2, 1, ?3, ?4, ?6, ?5, ?5, CURRENT_TIMESTAMP)
              ON CONFLICT(provider, model) DO UPDATE SET
                  samples = samples + 1,
                  completion_tokens = completion_tokens + ?3,
                  generation_seconds = generation_seconds + ?4,
+                 wall_seconds = wall_seconds + ?6,
                  best_tps = MAX(best_tps, ?5),
                  last_tps = ?5,
                  last_used = CURRENT_TIMESTAMP",
-            params![provider, model, completion_tokens, generation_seconds, tps],
+            params![provider, model, completion_tokens, generation_seconds, tps, wall],
         )?;
         Ok(())
     }
@@ -1520,28 +1565,46 @@ impl MemoryDb {
         rows.collect()
     }
 
-    /// Every model this machine has measured, fastest first.
+    /// Every model this machine has measured, **quickest to answer first**.
     ///
-    /// Ordered by the token-weighted average rather than by the best or most recent
-    /// reading, because the question the scoreboard answers is "which model is fast on this
-    /// machine", and a single lucky reply is not an answer to it.
+    /// The ordering used to be the token-weighted rate, which answers "how fast does this
+    /// machine generate" -- a true statement about the hardware and the wrong answer to
+    /// "which of these should I use". A thinking model that spends two thousand tokens
+    /// before its first useful word tops a board ordered by rate while keeping somebody
+    /// waiting seventeen seconds for four fields. So the order is the wait, and the rate
+    /// stays on the row as the hardware reading it honestly is.
+    ///
+    /// Rows with no wall clock recorded sort last rather than first: zero seconds is
+    /// "never measured", and sorting it as an instant answer would put every row written
+    /// before this column at the top.
     pub fn benchmarks(&self) -> rusqlite::Result<Vec<ModelBenchmark>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT provider, model, samples, completion_tokens, generation_seconds, best_tps, last_tps, last_used \
+            "SELECT provider, model, samples, completion_tokens, generation_seconds, best_tps, last_tps, last_used, wall_seconds \
              FROM model_benchmarks WHERE generation_seconds > 0 \
-             ORDER BY (completion_tokens / generation_seconds) DESC",
+             ORDER BY CASE WHEN wall_seconds > 0 THEN 0 ELSE 1 END, \
+                      CASE WHEN wall_seconds > 0 THEN wall_seconds / samples END ASC, \
+                      (completion_tokens / generation_seconds) DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let completion_tokens: u64 = row.get(3)?;
             let generation_seconds: f64 = row.get(4)?;
+            let samples: u64 = row.get(2)?;
+            let wall_seconds: f64 = row.get(8)?;
             let round = |v: f64| (v * 10.0).round() / 10.0;
             Ok(ModelBenchmark {
                 provider: row.get(0)?,
                 model: row.get(1)?,
-                samples: row.get(2)?,
+                samples,
                 completion_tokens,
                 average_tps: round(completion_tokens as f64 / generation_seconds),
+                average_wall_secs: (wall_seconds > 0.0 && samples > 0)
+                    .then(|| round(wall_seconds / samples as f64)),
+                tokens_per_reply: if samples > 0 {
+                    (completion_tokens as f64 / samples as f64).round()
+                } else {
+                    0.0
+                },
                 best_tps: round(row.get(5)?),
                 last_tps: round(row.get(6)?),
                 last_used: row.get(7)?,
@@ -1942,9 +2005,9 @@ mod tests {
     fn a_model_accumulates_across_replies() {
         let db = temp_db("bench_accumulate");
         // 100 tokens in 10s, then 300 in 10s: 400 tokens across 20 seconds.
-        db.record_benchmark("Ollama", "mistral:latest", 100, 10.0)
+        db.record_benchmark("Ollama", "mistral:latest", 100, 10.0, 11.0)
             .unwrap();
-        db.record_benchmark("Ollama", "mistral:latest", 300, 10.0)
+        db.record_benchmark("Ollama", "mistral:latest", 300, 10.0, 11.0)
             .unwrap();
 
         let board = db.benchmarks().unwrap();
@@ -1962,20 +2025,71 @@ mod tests {
     #[test]
     fn the_average_is_weighted_by_tokens_not_by_reply() {
         let db = temp_db("bench_weighted");
-        db.record_benchmark("Ollama", "m", 1000, 100.0).unwrap(); // 10 tok/s over a long reply
-        db.record_benchmark("Ollama", "m", 4, 0.02).unwrap(); //  200 tok/s over four tokens
+        db.record_benchmark("Ollama", "m", 1000, 100.0, 101.0)
+            .unwrap(); // 10 tok/s over a long reply
+        db.record_benchmark("Ollama", "m", 4, 0.02, 1.02).unwrap(); //  200 tok/s over four tokens
 
         let board = db.benchmarks().unwrap();
         // Weighted: 1004 tokens / 100.02s ~= 10.0. Unweighted it would be about 105.
         assert_eq!(board[0].average_tps, 10.0);
     }
 
+    /// The case the board used to get backwards, with the figures ZEROTH measured on an
+    /// 8 GB card: Ministral answered a four-field extraction in about a second with 25
+    /// tokens, and a thinking model took 17.59 seconds over two thousand. Ranked by rate
+    /// the thinking model is 4.5x ahead; ranked by what the operator waits it is last.
+    #[test]
+    fn the_model_that_answers_quickest_is_first_even_when_it_generates_slowest() {
+        let db = temp_db("bench_overthink");
+        db.record_benchmark("Ollama", "ministral", 25, 1.0, 1.1)
+            .unwrap();
+        db.record_benchmark("Ollama", "qwen3-thinking", 2000, 17.59, 17.7)
+            .unwrap();
+
+        let board = db.benchmarks().unwrap();
+        assert_eq!(board[0].model, "ministral", "the wait is the ranking");
+        assert!(
+            board[0].average_tps < board[1].average_tps,
+            "and it is first despite generating slower: {} v {}",
+            board[0].average_tps,
+            board[1].average_tps
+        );
+        assert_eq!(board[0].tokens_per_reply, 25.0);
+        assert_eq!(board[1].tokens_per_reply, 2000.0, "the overthink tax");
+        assert_eq!(board[0].average_wall_secs, Some(1.1));
+    }
+
+    /// A row from before the column existed has no wait, and saying nothing is the only
+    /// honest thing to say about it -- zero seconds would put it at the top of the board.
+    #[test]
+    fn a_row_with_no_wall_clock_says_so_and_sorts_last() {
+        let db = temp_db("bench_untimed");
+        db.record_benchmark("Ollama", "timed", 100, 10.0, 12.0)
+            .unwrap();
+        // A wall clock shorter than the generation it contains is not a reading.
+        db.record_benchmark("Ollama", "untimed", 100, 10.0, 0.0)
+            .unwrap();
+
+        let board = db.benchmarks().unwrap();
+        assert_eq!(board[0].model, "timed");
+        assert_eq!(board[0].average_wall_secs, Some(12.0));
+        assert_eq!(board[1].model, "untimed");
+        assert_eq!(board[1].average_wall_secs, None);
+        assert_eq!(
+            board[1].average_tps, 10.0,
+            "the rate is still a true reading of the card"
+        );
+    }
+
     #[test]
     fn the_board_is_ordered_fastest_first() {
         let db = temp_db("bench_order");
-        db.record_benchmark("Ollama", "slow", 100, 20.0).unwrap();
-        db.record_benchmark("Ollama", "fast", 100, 2.0).unwrap();
-        db.record_benchmark("Ollama", "middling", 100, 5.0).unwrap();
+        db.record_benchmark("Ollama", "slow", 100, 20.0, 21.0)
+            .unwrap();
+        db.record_benchmark("Ollama", "fast", 100, 2.0, 3.0)
+            .unwrap();
+        db.record_benchmark("Ollama", "middling", 100, 5.0, 6.0)
+            .unwrap();
 
         let names: Vec<String> = db
             .benchmarks()
@@ -1991,8 +2105,9 @@ mod tests {
     #[test]
     fn the_same_model_on_two_providers_is_two_rows() {
         let db = temp_db("bench_providers");
-        db.record_benchmark("Ollama", "llama3", 100, 10.0).unwrap();
-        db.record_benchmark("LM Studio", "llama3", 100, 5.0)
+        db.record_benchmark("Ollama", "llama3", 100, 10.0, 11.0)
+            .unwrap();
+        db.record_benchmark("LM Studio", "llama3", 100, 5.0, 6.0)
             .unwrap();
         assert_eq!(db.benchmarks().unwrap().len(), 2);
     }
@@ -2002,16 +2117,16 @@ mod tests {
     #[test]
     fn a_sample_with_nothing_in_it_is_ignored() {
         let db = temp_db("bench_empty");
-        db.record_benchmark("Ollama", "m", 0, 10.0).unwrap();
-        db.record_benchmark("Ollama", "m", 100, 0.0).unwrap();
-        db.record_benchmark("Ollama", "m", 100, -1.0).unwrap();
+        db.record_benchmark("Ollama", "m", 0, 10.0, 11.0).unwrap();
+        db.record_benchmark("Ollama", "m", 100, 0.0, 1.0).unwrap();
+        db.record_benchmark("Ollama", "m", 100, -1.0, 0.0).unwrap();
         assert!(db.benchmarks().unwrap().is_empty());
     }
 
     #[test]
     fn resetting_empties_the_board() {
         let db = temp_db("bench_reset");
-        db.record_benchmark("Ollama", "m", 100, 10.0).unwrap();
+        db.record_benchmark("Ollama", "m", 100, 10.0, 11.0).unwrap();
         assert_eq!(db.benchmarks().unwrap().len(), 1);
         db.clear_benchmarks().unwrap();
         assert!(db.benchmarks().unwrap().is_empty());
@@ -2033,7 +2148,7 @@ mod tests {
             .unwrap();
 
         let db = MemoryDb::open(&path).expect("an older database should still open");
-        db.record_benchmark("Ollama", "m", 100, 10.0).unwrap();
+        db.record_benchmark("Ollama", "m", 100, 10.0, 11.0).unwrap();
         assert_eq!(db.benchmarks().unwrap().len(), 1);
     }
 

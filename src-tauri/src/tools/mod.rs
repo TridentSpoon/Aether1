@@ -427,11 +427,21 @@ pub(super) fn truncate(text: &str, limit: usize) -> String {
     format!("{}…[truncated]", &text[..end])
 }
 
-/// Checks `args` against a tool's schema: every required key present, and each present
-/// key of the declared primitive type. Deliberately not a full JSON Schema validator --
-/// the schemas here are flat objects of strings and numbers, and a wrong argument is a
-/// message back to the model rather than a safety boundary. The safety boundaries live
-/// inside the tools (see fs_guard).
+/// Checks `args` against a tool's schema: every required key present and not blank, and
+/// each present key of the declared primitive type. Deliberately not a full JSON Schema
+/// validator -- the schemas here are flat objects of strings and numbers, and a wrong
+/// argument is a message back to the model rather than a safety boundary. The safety
+/// boundaries live inside the tools (see fs_guard).
+///
+/// **A required string that is empty or only spaces is a missing argument**, and that is
+/// the half this used to let through. A model can emit a structurally perfect call with
+/// one field left blank -- it is the commonest way a small model gets structured output
+/// wrong, and it does not look like a failure anywhere. Driven, the three outcomes were a
+/// proper refusal from one tool that happened to check, a confident "nothing found" from
+/// a search for the empty string, and an approval card reading "  is outside this
+/// persona's field" with a hole where the path should be. Catching it here means each
+/// tool does not have to remember, and the model is told what to fix rather than being
+/// handed a plausible answer to a question it never asked.
 fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err("arguments must be a JSON object".to_string());
@@ -445,8 +455,14 @@ fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
         let Some(key) = required.as_str() else {
             continue;
         };
-        if args.get(key).is_none() {
-            return Err(format!("missing required argument {key:?}"));
+        match args.get(key) {
+            None => return Err(format!("missing required argument {key:?}")),
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                return Err(format!(
+                    "required argument {key:?} was empty; give it a value or do not call this tool"
+                ))
+            }
+            Some(_) => {}
         }
     }
 
@@ -474,6 +490,48 @@ fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod blank_argument_tests {
+    use serde_json::json;
+
+    fn schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["path"]
+        })
+    }
+
+    /// The failure a small model makes most often with structured output: a perfectly
+    /// shaped call with one field left blank. It used to pass, and each tool then did
+    /// something different with it -- one refused, one answered a search for the empty
+    /// string as though it were a question, and one rendered an approval card with a hole
+    /// in the sentence.
+    #[test]
+    fn a_required_string_that_is_blank_is_a_missing_argument() {
+        for blank in ["", "   ", "\n\t"] {
+            let err = super::validate_args(&schema(), &json!({"path": blank}))
+                .expect_err("a blank required string is not an argument");
+            assert!(err.contains("was empty"), "{err}");
+            assert!(err.contains("path"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_blank_optional_string_is_left_alone() {
+        // Only `required` keys are checked. A tool that accepts an empty optional field
+        // on purpose keeps doing so.
+        super::validate_args(&schema(), &json!({"path": "a.txt", "note": ""}))
+            .expect("an optional field may be empty");
+    }
+
+    #[test]
+    fn a_required_string_with_content_still_passes() {
+        super::validate_args(&schema(), &json!({"path": " a.txt "}))
+            .expect("whitespace around a real value is not blankness");
+    }
 }
 
 /// Runs one tool call, or proposes it if it would change the machine.

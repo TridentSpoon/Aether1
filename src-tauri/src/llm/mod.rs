@@ -3164,7 +3164,7 @@ impl LlmEngine {
             start.elapsed().as_secs_f64(),
             reported,
         );
-        self.record_benchmark_sample(&config, reported);
+        self.record_benchmark_sample(&config, reported, start.elapsed().as_secs_f64());
         self.absorb_provider_readings();
         self.refresh_capability(&config);
         reply
@@ -3332,12 +3332,21 @@ impl LlmEngine {
     /// -- which is why the first reply after launch looks half as fast as every one after
     /// it. Either one alone turns the scoreboard into a ranking of measurement error.
     ///
+    /// `wall_seconds` is kept beside them and under the same guard, because it answers
+    /// the other question -- how long the operator waited -- and a board with the wait on
+    /// some rows and not others is harder to read than one with neither.
+    ///
     /// So a sample is only kept when the provider reported both. Today that means Ollama,
     /// which returns `eval_count` and `eval_duration` on the last object of its stream. A
     /// server that reports neither simply never appears on the scoreboard, and the panel
     /// says so -- an empty row is a true statement about what can be measured, and an
     /// invented one is not.
-    fn record_benchmark_sample(&self, config: &Config, reported: Option<providers::TokenUsage>) {
+    fn record_benchmark_sample(
+        &self,
+        config: &Config,
+        reported: Option<providers::TokenUsage>,
+        wall_seconds: f64,
+    ) {
         let Some(usage) = reported else { return };
         let Some(nanos) = usage.eval_nanos.filter(|nanos| *nanos > 0) else {
             return;
@@ -3350,6 +3359,7 @@ impl LlmEngine {
             &config.model_name,
             usage.completion_tokens,
             nanos as f64 / 1_000_000_000.0,
+            wall_seconds,
         );
     }
 
@@ -4101,11 +4111,11 @@ mod tests {
 
         engine
             .db
-            .record_benchmark("Ollama", "llama3.1:8b", 300, 10.0)
+            .record_benchmark("Ollama", "llama3.1:8b", 300, 10.0, 11.0)
             .unwrap();
         engine
             .db
-            .record_benchmark("Ollama", "mistral:latest", 300, 20.0)
+            .record_benchmark("Ollama", "mistral:latest", 300, 20.0, 21.0)
             .unwrap();
 
         let board = engine.usage_snapshot().benchmarks;
