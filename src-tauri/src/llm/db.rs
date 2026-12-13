@@ -26,6 +26,17 @@ pub struct Message {
     pub timestamp: String,
 }
 
+/// A question that was asked, had tools run for it, and was never answered. See
+/// `MemoryDb::interrupted_turn`.
+#[derive(Debug, Clone)]
+pub struct InterruptedTurn {
+    pub asked: String,
+    pub asked_at: String,
+    /// What the log holds for it, oldest first: finished, failed, or started and never
+    /// finished -- that last one is a tool the crash caught in the middle.
+    pub steps: Vec<ActionRecord>,
+}
+
 /// One conversation, as the history list sees it. The list is derived from the messages
 /// table rather than kept as its own bookkeeping, so a session that exists only because
 /// something was said in it -- including the original hard-coded "default" -- shows up
@@ -331,6 +342,14 @@ impl MemoryDb {
         if !columns.iter().any(|c| c == "session_id") {
             conn.execute("ALTER TABLE action_log ADD COLUMN session_id TEXT", [])?;
         }
+        // The question this call was made for: the id of the conversation's newest user
+        // message when the call was logged. It is what lets an interrupted turn be told from
+        // the one before it exactly -- two timestamps in the same second cannot, and a
+        // stale result handed to a different question is worse than none. Rows written
+        // before the column have none, and are simply not recoverable.
+        if !columns.iter().any(|c| c == "turn") {
+            conn.execute("ALTER TABLE action_log ADD COLUMN turn INTEGER", [])?;
+        }
 
         // How old each member is, for child and teen accounts (`members::AgeGroup`).
         // Everybody is an adult until the owner says otherwise, which is what the default
@@ -407,6 +426,62 @@ impl MemoryDb {
             params![session_id, sender, text],
         )?;
         Ok(())
+    }
+
+    /// The newest `limit` messages, and how many of the conversation came before them --
+    /// both read inside one transaction.
+    ///
+    /// **The count is the only way to say *where* in a conversation a message sits.**
+    /// `get_messages` reads the newest rows and `Message` carries no id, so a caller
+    /// holding a window of rows cannot otherwise tell whether its oldest row is the
+    /// conversation's third or its three-hundredth -- and the recap (`llm::recap`) has to
+    /// know exactly that, because it records how far it has read as a count. The obvious
+    /// alternative, keying on `Message::timestamp`, does not work and the reason is worth
+    /// writing down: the column has one-second resolution, so a question and its answer
+    /// routinely share a value. A boundary expressed as a timestamp therefore cuts in the
+    /// middle of a pair, and a message on the wrong side of it is neither sent nor
+    /// summarised -- which is the exact silent loss the recap exists to stop.
+    ///
+    /// **One transaction, because the pair is only meaningful if nothing was inserted
+    /// between the two reads.** Review caught this as two calls, and the failure it avoids
+    /// is specific: each read opened its own connection, so another request storing a
+    /// message in the same conversation in between made the count describe a conversation
+    /// one row longer than the window did. The offset then came out one too high, and the
+    /// recap -- whose coverage mark is an offset plus a length -- recorded having folded a
+    /// message it never saw. That message is in `daily/` and in no recap. Two requests at
+    /// once on one conversation is not exotic here: the companion, the LAN page and
+    /// `--serve` all reach the same engine.
+    ///
+    /// Returns `(messages oldest first, how many came before the first of them)`.
+    pub fn history_window(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<(Vec<Message>, usize)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT sender, text, timestamp FROM messages \
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<Message> = stmt
+            .query_map(params![session_id, limit], |row| {
+                Ok(Message {
+                    sender: row.get(0)?,
+                    text: row.get(1)?,
+                    timestamp: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        rows.reverse(); // oldest first, as `get_messages` returns them
+        let before = total.saturating_sub(rows.len());
+        Ok((rows, before))
     }
 
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
@@ -1065,8 +1140,9 @@ impl MemoryDb {
     ) -> rusqlite::Result<i64> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id, turn) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, \
+                     (SELECT MAX(id) FROM messages WHERE session_id = ?6 AND sender = 'user'))",
             params![
                 tool,
                 args.to_string(),
@@ -1193,6 +1269,63 @@ impl MemoryDb {
                 action_from_row,
             )
             .optional()
+    }
+
+    /// The turn this conversation was in the middle of when the app stopped, if it was.
+    ///
+    /// A turn stores its question first and its answer last, so a conversation whose newest
+    /// message is the operator's has a question nobody answered. When tools ran for that
+    /// question the log still holds what they did -- written as they finished, which is the
+    /// only reason this can be answered at all. The steps are the log's rows for this
+    /// conversation made for that question; nothing about a turn is kept
+    /// anywhere else, so none of it can be stale against the transcript.
+    ///
+    /// A step belongs to the turn by the `turn` column -- the id of the question it was made
+    /// for -- not by when it happened, so a question asked in the same second as the last
+    /// turn's final tool cannot inherit that tool's result.
+    ///
+    /// `None` when there is nothing to carry on: the last word was an answer, no tool ran,
+    /// or something is still waiting on the operator (that card is the way forward, and a
+    /// second route would let a turn be answered twice).
+    pub fn interrupted_turn(&self, session_key: &str) -> rusqlite::Result<Option<InterruptedTurn>> {
+        let conn = self.connect()?;
+        let last: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT id, sender, text, timestamp FROM messages \
+                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((question, sender, asked, asked_at)) = last else {
+            return Ok(None);
+        };
+        if sender != "user" {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+             session_id \
+             FROM action_log WHERE session_id = ?1 AND turn = ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<ActionRecord> = stmt
+            .query_map(params![session_key, question], action_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.iter().any(|r| r.status == ActionStatus::Proposed) {
+            return Ok(None);
+        }
+        // Every row of the turn that is no longer waiting. A declined or reversed step is
+        // part of what happened -- left out, the model would be told only the earlier
+        // results and would ask for the declined thing again.
+        let steps: Vec<ActionRecord> = rows;
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InterruptedTurn {
+            asked,
+            asked_at,
+            steps,
+        }))
     }
 
     /// Most recent first -- the order an operator reading back what happened wants.
@@ -1794,6 +1927,37 @@ mod tests {
         // A prefix is matched as text, not as a pattern: `_` and `%` mean nothing here.
         assert!(db.list_sessions_in(Some("@m_f/"), 50).unwrap().is_empty());
         assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
+    }
+
+    /// The window is capped and the offset is not -- the difference between the two is what
+    /// a turn has to own up to leaving out, and where in the conversation the rows it does
+    /// hold actually sit.
+    ///
+    /// #359 and #360 each added a count helper of their own for these two readings of the
+    /// same number; this is the one call that serves both, and it serves them from one
+    /// transaction so that they cannot disagree.
+    #[test]
+    fn a_conversation_is_counted_past_what_a_turn_reads_back() {
+        let db = temp_db("history_count");
+        for i in 0..45 {
+            db.add_message("c1", "user", &format!("question {i}"))
+                .unwrap();
+        }
+        db.add_message("c2", "user", "somebody else's").unwrap();
+
+        let (rows, before) = db.history_window("c1", 40).unwrap();
+        assert_eq!(rows.len(), 40, "the read is capped");
+        assert_eq!(before, 5, "and the five it could not reach are counted");
+        assert_eq!(
+            rows[0].text, "question 5",
+            "the offset belongs to this window's oldest row"
+        );
+        assert_eq!(before + rows.len(), 45, "which is the whole conversation");
+
+        let (rows, before) = db.history_window("c2", 40).unwrap();
+        assert_eq!((rows.len(), before), (1, 0), "one conversation only");
+        let (rows, before) = db.history_window("never-spoken", 40).unwrap();
+        assert_eq!((rows.len(), before), (0, 0));
     }
 
     #[test]

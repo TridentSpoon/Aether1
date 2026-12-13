@@ -2490,6 +2490,16 @@ fn resume_after_action_rust(
     )
 }
 
+/// The operator's answer to a question the companion asked; see `commands::answer_question`.
+#[tauri::command(async)]
+fn answer_question_rust(
+    engine: tauri::State<LlmEngine>,
+    id: i64,
+    answer: String,
+) -> Result<serde_json::Value, String> {
+    commands::answer_question(&engine, id, &answer, "operator")
+}
+
 #[tauri::command(async)]
 fn undo_action_rust(engine: tauri::State<LlmEngine>, id: i64) -> Result<serde_json::Value, String> {
     commands::undo_action(&engine, id)
@@ -2615,6 +2625,46 @@ fn get_messages_rust(
     session_id: Option<String>,
 ) -> Result<Vec<llm::Message>, String> {
     commands::get_messages(&engine, limit, session_id)
+}
+
+/// Whether the conversation was left mid-turn; see `commands::interrupted_turn`.
+#[tauri::command(async)]
+fn interrupted_turn_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    commands::interrupted_turn(&engine, session_id)
+}
+
+/// Carries an interrupted turn on, streaming the answer. The twin of
+/// `resume_after_action_rust`, for the same reason it is `async`: it runs a whole model turn.
+#[tauri::command(async)]
+fn resume_interrupted_turn_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    managed_ollama: tauri::State<background_services::ManagedOllama>,
+    session_id: Option<String>,
+    stream_id: String,
+) -> Result<serde_json::Value, String> {
+    background_services::note_use(&engine, &managed_ollama);
+    let thought_app = app.clone();
+    let thought_stream = stream_id.clone();
+    commands::resume_interrupted_turn(
+        &engine,
+        session_id,
+        &mut |delta| {
+            let _ = app.emit(
+                "chat-delta",
+                serde_json::json!({ "stream_id": stream_id, "delta": delta }),
+            );
+        },
+        &mut |delta| {
+            let _ = thought_app.emit(
+                "chat-reasoning",
+                serde_json::json!({ "stream_id": thought_stream, "delta": delta }),
+            );
+        },
+    )
 }
 
 /// Rust-native equivalent of DELETE /api/messages (backend/main.py).
@@ -2761,6 +2811,18 @@ fn vault_restore_note_rust(
     name: String,
 ) -> Result<vault::Saved, String> {
     commands::vault_restore_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/accept.
+#[tauri::command(async)]
+fn vault_seal_accept_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_accept(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/restore.
+#[tauri::command(async)]
+fn vault_seal_restore_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_restore(&engine, &name)
 }
 
 /// Rust-native equivalent of GET /api/vault/graph.
@@ -4283,6 +4345,9 @@ fn main() {
             pending_actions_rust,
             approve_action_rust,
             resume_after_action_rust,
+            answer_question_rust,
+            interrupted_turn_rust,
+            resume_interrupted_turn_rust,
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,
@@ -4312,6 +4377,8 @@ fn main() {
             vault_note_rust,
             vault_save_note_rust,
             vault_restore_note_rust,
+            vault_seal_accept_rust,
+            vault_seal_restore_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,

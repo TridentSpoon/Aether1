@@ -46,6 +46,9 @@ urlencoding = "2"
 mdns-sd = "0.21.3"
 bip39 = { version = "2.2.2", features = ["rand"] }
 sha2 = "0.11.0"
+# Already in the tree through rustls and rcgen; taken directly so the vault's seal can use its
+# HMAC and ChaCha20-Poly1305 rather than adding a second crypto stack (vault/seal.rs).
+ring = "0.17"
 portable-pty = "0.9.0"
 base64 = "0.22"
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }

@@ -483,6 +483,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/pending", get(get_pending_actions))
         .route("/api/actions/{id}/approve", post(approve_action))
         .route("/api/actions/{id}/resume", post(resume_after_action))
+        .route("/api/actions/{id}/answer", post(answer_question))
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
@@ -495,6 +496,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/turn/interrupted", get(get_interrupted_turn))
+        .route("/api/turn/resume", post(resume_interrupted_turn))
         .route("/api/whoami", get(whoami))
         .route("/api/members", get(list_members).post(add_member))
         .route("/api/members/rename", post(rename_member))
@@ -527,6 +530,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
+        .route("/api/vault/seal/accept", post(vault_seal_accept))
+        .route("/api/vault/seal/restore", post(vault_seal_restore))
         .route("/api/vault/graph", get(vault_graph))
         .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
@@ -1551,6 +1556,32 @@ async fn approve_action(
         // resumes is theirs; the tool itself runs in the space of whoever asked for it.
         let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
         commands::approve_action(&engine, id, &approver)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+}
+
+/// The operator's answer to a question the companion asked. Open to the caller whose
+/// conversation it was and to nobody else -- see `commands::answer_question` -- so unlike
+/// approving there is no authority to hold: it is the speaker's own say.
+async fn answer_question(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Path(id): Path<i64>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answerer = caller.describe();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::answer_question(&engine, id, &body.answer, &answerer)
     })
     .await
     .map_err(internal_error)?
@@ -2823,6 +2854,42 @@ async fn get_messages(
     Ok(Json(rows))
 }
 
+/// Whether this conversation was left mid-turn, and what its tools had already done.
+async fn get_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::interrupted_turn(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The browser twin of `resume_interrupted_turn_rust`: waits for the whole answer, as
+/// `resume_after_action` does, for the same reason. Only the conversation's own space can
+/// carry it on -- the key is derived from the caller, so there is no way to name another's.
+async fn resume_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::resume_interrupted_turn(&engine, q.session_id, &mut |_| {}, &mut |_| {})
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 async fn clear_messages(
     State(state): State<AppState>,
     CallerOf(caller): CallerOf,
@@ -3469,6 +3536,42 @@ async fn vault_restore_note(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(saved))
+}
+
+/// The operator keeping a note as it is on disk after it was changed outside the app. Sealed
+/// as theirs from then on. A POST behind the same Origin and pairing rules as every other
+/// write here, and `Speaking::for_caller` points it at the caller's own vault.
+async fn vault_seal_accept(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_accept(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+async fn vault_seal_restore(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_restore(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

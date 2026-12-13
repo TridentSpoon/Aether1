@@ -202,7 +202,9 @@ fn describe(source: &Source) -> String {
 /// Outside a turn, and for a call that did not run because it is waiting for the operator,
 /// the output is returned exactly as it was -- a proposal is not something that was found.
 pub fn tag_result(tool: &str, arguments: &Value, output: &str) -> String {
-    if output.starts_with("PROPOSED (id ") {
+    // ASKED is a question put to the operator (`tools::ask`): nothing was found, so there
+    // is nothing for an answer to cite.
+    if output.starts_with("PROPOSED (id ") || output.starts_with("ASKED (id ") {
         return output.to_string();
     }
     tagged(register(tool, arguments, output, Reader::Companion), output)
@@ -312,29 +314,35 @@ fn keep_text(n: usize, output: &str) {
 }
 
 thread_local! {
-    static CARRIED: RefCell<Option<(String, Value, String)>> = const { RefCell::new(None) };
+    static CARRIED: RefCell<Vec<(String, Value, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Hands the next turn a result it did not run itself: an action the operator approved,
-/// whose output comes back in the operator's message rather than through the tool loop.
+/// or a tool an interrupted turn had already finished -- output that comes back in the
+/// operator's message rather than through the tool loop. Any number may wait; they are
+/// numbered in the order they were handed over.
 /// The turn opens its own record, so the result waits here until `admit_carried` numbers it.
 pub fn carry(tool: &str, arguments: &Value, output: &str) {
     CARRIED.with(|carried| {
-        *carried.borrow_mut() = Some((tool.to_string(), arguments.clone(), output.to_string()))
+        carried
+            .borrow_mut()
+            .push((tool.to_string(), arguments.clone(), output.to_string()))
     });
 }
 
 /// Numbers the carried result, if there is one, as something looked up this turn -- which is
 /// what it is: it was run for this question, only with the operator's approval in between.
 pub fn admit_carried() {
-    if let Some((tool, arguments, output)) = CARRIED.with(|carried| carried.borrow_mut().take()) {
+    for (tool, arguments, output) in
+        CARRIED.with(|carried| std::mem::take(&mut *carried.borrow_mut()))
+    {
         register(&tool, &arguments, &output, Reader::Companion);
     }
 }
 
 /// Drops a carried result that no turn took, so it cannot turn up in an unrelated one.
 pub fn drop_carried() {
-    CARRIED.with(|carried| carried.borrow_mut().take());
+    CARRIED.with(|carried| carried.borrow_mut().clear());
 }
 
 /// What an earlier message in the conversation vouches for, for the link audit.
@@ -1245,6 +1253,20 @@ mod tests {
         assert_eq!(sources[2].label, "Abu Dhabi Grand Prix 2026 - Results");
         assert_eq!(sources[2].kind, Kind::Link);
         assert_eq!(sources[1].label, "search_web: f1 latest");
+    }
+
+    #[test]
+    fn a_question_put_to_the_operator_is_not_a_source() {
+        let (out, sources) = on_a_turn(|| {
+            let out = tag_result(
+                "ask_operator",
+                &json!({"question": "Which?"}),
+                "ASKED (id 5): Ask: Which?",
+            );
+            (out, taken())
+        });
+        assert_eq!(out, "ASKED (id 5): Ask: Which?");
+        assert!(sources.is_empty());
     }
 
     #[test]

@@ -1514,6 +1514,113 @@ pub fn ollama_capability(endpoint: &str, model: &str) -> Option<LocalCapability>
     })
 }
 
+/// Asks LM Studio how big a window it has actually opened for the model it has loaded.
+///
+/// This exists because `window_tokens` was `None` for every provider except Ollama, and the
+/// consequence was not cosmetic: the conversation budget needs a window, and without one the
+/// turn fell back to `HISTORY_ROWS_BLIND` -- eight stored messages, four exchanges, for ever,
+/// whatever the server could have held. Driven against a stub server on 2026-12-12: the
+/// twelfth question in a session went out with the first seven exchanges missing.
+///
+/// The OpenAI-compatible surface that `endpoint` points at cannot answer the question --
+/// `/v1/models` carries an id and nothing else, which is what `loaded_models` says in its
+/// own header. LM Studio's native REST API can, on `/api/v0/models`, and it is a measured
+/// fact rather than a table of guesses: `loaded_context_length` is the window the server has
+/// opened right now, and `max_context_length` the most that model could be given.
+///
+/// Unlike Ollama, AETHER1 does not *choose* this window -- there is no `num_ctx` to send on
+/// the OpenAI shape, so the server's figure is the truth and this must not raise it to
+/// `LOCAL_CTX_FLOOR` the way `local_context_window` does for a figure AETHER1 asks for. It is
+/// clamped down to `LOCAL_CTX_CEILING` and never up: sending less conversation than the
+/// server could hold costs some memory of the conversation, and sending more costs the whole
+/// turn.
+pub fn lmstudio_capability(endpoint: &str, model: &str) -> Option<LocalCapability> {
+    lmstudio_capability_of(&lmstudio_models(endpoint)?, model)
+}
+
+/// The reading half of `lmstudio_capability`, kept a free function over the server's answer
+/// so the shape is testable on a machine with no LM Studio on it.
+fn lmstudio_capability_of(body: &serde_json::Value, model: &str) -> Option<LocalCapability> {
+    let entry = body
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model))?;
+    let read = |key: &str| entry.get(key).and_then(|v| v.as_u64()).filter(|n| *n > 0);
+    let max = read("max_context_length");
+    // The opened window first, the model's own ceiling only as a fallback: a model that is
+    // listed but not loaded has no opened window, and its maximum is the honest answer about
+    // what it would be given.
+    let window = read("loaded_context_length").or(max)?;
+    Some(LocalCapability {
+        context_tokens: max,
+        parameter_size: None,
+        quantization: entry
+            .get("quantization")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        window_tokens: Some(window.min(LOCAL_CTX_CEILING)),
+    })
+}
+
+/// LM Studio's own model list, which lives beside the OpenAI-compatible one rather than in it.
+///
+/// The stored endpoint ends in `/v1` because that is what the chat requests need, so the
+/// native API is reached by stepping back out of it.
+fn lmstudio_models(endpoint: &str) -> Option<serde_json::Value> {
+    let root = endpoint
+        .trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .trim_end_matches('/');
+    let url = format!("{root}/api/v0/models");
+    crate::net::get(&url, "the model was not asked")
+        .ok()?
+        .config()
+        .timeout_global(Some(std::time::Duration::from_millis(2500)))
+        .build()
+        .call()
+        .ok()?
+        .into_body()
+        .read_json()
+        .ok()
+}
+
+/// The window to assume for a cloud model that cannot be asked how big its own is.
+///
+/// Deliberately the same number as the ceiling AETHER1 opens locally, and deliberately not a
+/// table of per-model figures. Neither Anthropic's nor OpenAI's models endpoint reports a
+/// context length, so a table would be a list of remembered numbers going stale in the
+/// binary -- and a wrong one in the *large* direction costs the whole turn, because the
+/// request is refused for being too long.
+///
+/// So this is a floor and the comment should be read as one: the providers it is claimed for
+/// are at least this big -- Claude's models are 200K
+/// (<https://docs.claude.com/en/docs/about-claude/models/overview>), OpenAI's current line is
+/// 128K upward, Gemini's 1M -- and until an operator can state the real one, AETHER1 does not
+/// send a cloud model more conversation than it would send a local one.
+///
+/// Two providers are deliberately left out, both for the same reason: a window claimed too
+/// large is not a smaller memory but a refused turn. `Gateway` forwards to anything, so
+/// nothing here could be true of it. `Groq` hosts whatever its catalogue holds at the time,
+/// some of it with an 8K window, and this cannot tell which -- so a Groq turn keeps the blind
+/// path, which now says that is what it is doing rather than saying nothing. Determining it
+/// per model, from the provider's own answer, is the fix that would include them both.
+pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_CEILING;
+
+/// The window for a provider that does not answer a probe. See `CLOUD_CTX_ASSUMED`.
+pub fn declared_window(provider: Provider) -> Option<u64> {
+    match provider {
+        Provider::Anthropic | Provider::OpenAi | Provider::Gemini => Some(CLOUD_CTX_ASSUMED),
+        // Not unknown by accident: a gateway's window is a property of whatever is behind it,
+        // and Groq's of whichever model in its catalogue was named. See `CLOUD_CTX_ASSUMED`.
+        Provider::Gateway | Provider::Groq => None,
+        // Probed rather than assumed -- `ollama_capability`, `lmstudio_capability`.
+        Provider::Ollama | Provider::LmStudio => None,
+        // Never leaves the process.
+        Provider::Offline => None,
+    }
+}
+
 /// What a local model can be asked to do, as its own server describes it.
 ///
 /// Two questions, both of which AETHER1 was previously guessing the answer to:
@@ -5329,6 +5436,96 @@ mod failure_tests {
         ] {
             assert!(provider.supports_native_tools(), "{provider}");
         }
+    }
+
+    /// LM Studio's own list answers the question its OpenAI-compatible surface cannot, and
+    /// the window read off it is the one the server has *opened*, clamped down but never up.
+    #[test]
+    fn lm_studio_reports_the_window_it_has_opened() {
+        let body = serde_json::json!({"data": [
+            {"id": "other-model", "max_context_length": 8_192},
+            {
+                "id": "qwen2.5-7b-instruct",
+                "type": "llm",
+                "quantization": "Q4_K_M",
+                "max_context_length": 32_768,
+                "loaded_context_length": 8_192,
+            },
+            {"id": "listed-not-loaded", "max_context_length": 4_096},
+        ]});
+
+        let loaded = lmstudio_capability_of(&body, "qwen2.5-7b-instruct").expect("it is listed");
+        assert_eq!(
+            loaded.window_tokens,
+            Some(8_192),
+            "the opened window wins over the model's maximum"
+        );
+        assert_eq!(
+            loaded.context_tokens,
+            Some(32_768),
+            "the panel's second half"
+        );
+        assert_eq!(loaded.quantization.as_deref(), Some("Q4_K_M"));
+
+        let idle = lmstudio_capability_of(&body, "listed-not-loaded").expect("it is listed");
+        assert_eq!(
+            idle.window_tokens,
+            Some(4_096),
+            "nothing is loaded, so its maximum is the honest answer"
+        );
+
+        assert!(
+            lmstudio_capability_of(&body, "never-heard-of-it").is_none(),
+            "a model the server does not list says nothing about a window"
+        );
+    }
+
+    /// A server that reports a window larger than the ceiling is clamped to it, because the
+    /// ceiling is about this machine's memory rather than about the model.
+    #[test]
+    fn an_lm_studio_window_is_clamped_down_but_never_up() {
+        let big = serde_json::json!({"data": [
+            {"id": "m", "max_context_length": 262_144, "loaded_context_length": 262_144}
+        ]});
+        assert_eq!(
+            lmstudio_capability_of(&big, "m").and_then(|c| c.window_tokens),
+            Some(LOCAL_CTX_CEILING)
+        );
+
+        // Below the floor and left there: AETHER1 does not choose this window, so raising
+        // the figure would be claiming room the server has not opened.
+        let small = serde_json::json!({"data": [
+            {"id": "m", "max_context_length": 2_048, "loaded_context_length": 2_048}
+        ]});
+        assert_eq!(
+            lmstudio_capability_of(&small, "m").and_then(|c| c.window_tokens),
+            Some(2_048),
+            "{}",
+            "a 2,048-token window is a fact, not a figure to be improved"
+        );
+    }
+
+    /// The three cloud providers whose models are all far above the floor get it, so the
+    /// conversation budget runs at all; the gateway and Groq do not, because nothing here
+    /// can be true of whatever they were pointed at.
+    #[test]
+    fn a_cloud_provider_is_given_a_floor_and_the_gateway_is_not() {
+        for provider in [Provider::Anthropic, Provider::OpenAi, Provider::Gemini] {
+            assert_eq!(
+                declared_window(provider),
+                Some(CLOUD_CTX_ASSUMED),
+                "{provider:?} answers no probe and must still be budgeted against"
+            );
+        }
+        assert_eq!(declared_window(Provider::Gateway), None);
+        // Left out on purpose: some models in Groq's catalogue have an 8K window, and a
+        // 16K claim against one of those is a refused request rather than a shorter memory.
+        assert_eq!(declared_window(Provider::Groq), None);
+        // Probed, not assumed -- a declared figure here would be a second answer to a
+        // question `ollama_capability` and `lmstudio_capability` already answer.
+        assert_eq!(declared_window(Provider::Ollama), None);
+        assert_eq!(declared_window(Provider::LmStudio), None);
+        assert_eq!(declared_window(Provider::Offline), None);
     }
 
     /// A model that says nothing about its context gets the floor rather than Ollama's

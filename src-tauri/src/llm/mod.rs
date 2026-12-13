@@ -13,6 +13,23 @@ pub mod ledger;
 mod persona;
 mod pricing;
 pub(crate) mod providers;
+mod recap;
+
+/// The vault folder the conversation recaps live in, for `vault::ensure`.
+///
+/// A function rather than a re-export because `recap` is private to this module: what the
+/// vault needs to know about recaps is the name of their folder and nothing else.
+pub fn recap_dir() -> &'static str {
+    recap::RECAP_DIR
+}
+
+/// Where this conversation's recap note is, for the one caller outside this module that has
+/// to delete it: see `commands::forget_recap`. Deliberately the ungated path -- a note left
+/// by a conversation folded before journalling was switched off still has to go when that
+/// conversation is cleared.
+pub fn recap_note_path(db: &db::MemoryDb, session_id: &str) -> Option<std::path::PathBuf> {
+    recap::where_the_note_would_be(db, session_id)
+}
 pub mod routing;
 pub mod seats;
 mod stt;
@@ -567,20 +584,31 @@ const DELIBERATION_HISTORY: usize = 2;
 /// prompt itself does not carry, so the texts are not reliably equal. And a turn whose
 /// generation failed leaves a user row behind with no reply after it, which is the same
 /// malformed shape arriving by a different route.
-fn without_trailing_user_turn(mut history: Vec<Message>) -> Vec<Message> {
+/// Returns the history and how many rows were dropped off its end. The last of them is this
+/// turn's own prompt, which is about to be sent; any before it are stranded questions whose
+/// generation failed, and those really are missing from the turn -- see `stranded` at the
+/// call site, which counts them so the notice cannot say "nothing was left out" while an
+/// earlier question had been.
+fn without_trailing_user_turn(mut history: Vec<Message>) -> (Vec<Message>, usize) {
+    let before = history.len();
     while history.last().is_some_and(|m| m.sender == "user") {
         history.pop();
     }
-    history
+    let popped = before - history.len();
+    (history, popped)
 }
 
 /// The most stored messages a turn will ever read back, whatever the window can hold.
 ///
 /// A ceiling rather than the budget itself: the budget decides how many of these are sent,
 /// and this only keeps the query, and the estimating loop over it, from growing with a
-/// conversation that has thousands of rows in it. Twenty exchanges is far past what any
-/// window this app serves can carry alongside a system prompt and twenty-two tool
-/// definitions, so the ceiling never binds before the budget does.
+/// conversation that has thousands of rows in it.
+///
+/// It used to say here that the ceiling never binds before the budget does. Driven on
+/// 2026-12-12 with a 16,384-token window and short questions, it binds at the twenty-sixth:
+/// forty rows of "ack" cost far less than forty rows of real answers. So it is a second
+/// limit on the conversation, not a safety net above the first, and what it removes is
+/// counted in the notice the operator is given.
 const HISTORY_ROWS_CEILING: u32 = 40;
 
 /// The rows a turn falls back to when nothing is known about the window.
@@ -615,12 +643,35 @@ fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: 
         .saturating_sub(fixed)
 }
 
+/// What a turn decided to send of its conversation, and what that cost.
+struct Sent {
+    /// Every message the turn read, in the order they were said -- not only the ones it is
+    /// sending. The front of this is what the recap fold reads, and holding the whole
+    /// window is what lets the fold run without going back to the database (see
+    /// `recap::start`).
+    window: Vec<Message>,
+    /// How many were left off the front because they did not fit, which is also the index
+    /// in `window` where what is sent begins.
+    dropped: usize,
+    /// The tokens the sent ones came to. Read by `recap::due`, which starts the next fold
+    /// once a conversation has spent most of its budget -- *before* the window cuts, so the
+    /// recap is on disk by the time it does.
+    spent: u64,
+}
+
+impl Sent {
+    /// The messages actually going to the model.
+    fn kept(&self) -> &[Message] {
+        &self.window[self.dropped..]
+    }
+}
+
 /// How many of these messages fit in `budget` tokens, counting back from the newest.
 ///
 /// Returns them in the order they were said, with the number left off the front. Counting
 /// backwards is the point: the newest turns are the ones the question is about, and a
 /// forward walk would spend the budget on what the conversation has moved past.
-fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, usize) {
+fn history_within_budget(history: Vec<Message>, budget: u64) -> Sent {
     let total = history.len();
     let mut spent = 0u64;
     let mut kept = 0usize;
@@ -633,7 +684,11 @@ fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, u
         kept += 1;
     }
     let kept = kept.min(total);
-    (history[total - kept..].to_vec(), total - kept)
+    Sent {
+        window: history,
+        dropped: total - kept,
+        spent,
+    }
 }
 
 impl Config {
@@ -784,10 +839,31 @@ pub struct LlmEngine {
     /// Conversations that have already been told Auto is sending them off this machine, so
     /// the fuller notice is the first online turn's and not every one's.
     told_going_online: Mutex<std::collections::HashSet<String>>,
-    /// Conversations that have already been told the window is cutting their oldest turns,
-    /// for the same reason: it is true of every turn from then on, and saying it every
-    /// turn would train the operator to stop reading the line.
-    told_history_cut: Mutex<std::collections::HashSet<String>>,
+    /// Conversations with a turn being answered *right now*, by storage key and how many.
+    /// Held for the length of `generate_response_streamed_with_media` and nothing longer,
+    /// so it is only ever a fact about this instant -- never stored, which is the whole
+    /// point (see `code_tasks.rs` on why a stored "running" is a lie after a crash). Its one
+    /// reader asks whether a turn that has tool results and no reply is *interrupted* or
+    /// merely *still going*, and those need opposite answers.
+    turns_in_flight: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Marks a conversation as mid-turn until it is dropped, on every path out of the turn.
+struct TurnInFlight<'a> {
+    map: &'a Mutex<std::collections::HashMap<String, usize>>,
+    key: String,
+}
+
+impl Drop for TurnInFlight<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -805,8 +881,16 @@ impl LlmEngine {
             reported_missing: Mutex::new(std::collections::HashSet::new()),
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
-            told_history_cut: Mutex::new(std::collections::HashSet::new()),
+            turns_in_flight: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Whether a turn is being answered in this conversation at this moment.
+    pub fn turn_in_flight(&self, session_key: &str) -> bool {
+        self.turns_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_key)
     }
 
     /// What the configured endpoint can run, cached for `AVAILABLE_TTL`.
@@ -952,16 +1036,25 @@ impl LlmEngine {
     /// After a turn on a local model, ask the server what that model is -- once per
     /// endpoint-and-model pair, and never again until one of them changes.
     fn refresh_capability(&self, config: &Config) {
-        if Self::telemetry_mode(config.provider, &config.endpoint) != "local"
-            || config.provider != Provider::Ollama
-        {
+        if Self::telemetry_mode(config.provider, &config.endpoint) != "local" {
             return;
         }
         let key = format!("{}|{}", config.endpoint, config.model_name);
         if matches!(self.capability.lock().unwrap().as_ref(), Some((known, _)) if *known == key) {
             return;
         }
-        if let Some(found) = providers::ollama_capability(&config.endpoint, &config.model_name) {
+        // One probe per server shape. LM Studio's answer comes off its native API rather
+        // than the OpenAI-compatible one the turn itself uses -- see `lmstudio_capability`,
+        // which exists because this arm used to return early for anything but Ollama and
+        // left the conversation budget with no window to measure against.
+        let found = match config.provider {
+            Provider::Ollama => providers::ollama_capability(&config.endpoint, &config.model_name),
+            Provider::LmStudio => {
+                providers::lmstudio_capability(&config.endpoint, &config.model_name)
+            }
+            _ => return,
+        };
+        if let Some(found) = found {
             *self.capability.lock().unwrap() = Some((key, found));
         }
     }
@@ -969,17 +1062,23 @@ impl LlmEngine {
     /// How many tokens this turn's model will actually be given, where that is known.
     ///
     /// The same figure the Performance panel shows as the first half of "16k of 256k": the
-    /// window this app asks the server for, not the one the model was built with. `None`
-    /// for a provider that does not say (every cloud one), and on the first turn against a
-    /// local server, because `refresh_capability` runs after a turn rather than before it.
+    /// window this app asks the server for, not the one the model was built with.
+    ///
+    /// A probe first, where the server answers one, and otherwise the floor a provider is
+    /// known to be above (`providers::declared_window`). Still `None` on the first turn
+    /// against a local server, because `refresh_capability` runs after a turn rather than
+    /// before it, and for the gateway, whose window is a property of whatever it forwards
+    /// to. Those are the cases `HISTORY_ROWS_BLIND` is for, and the turn now says so.
     fn window_tokens(&self, config: &Config) -> Option<u64> {
         let key = format!("{}|{}", config.endpoint, config.model_name);
-        self.capability
+        let probed = self
+            .capability
             .lock()
             .unwrap()
             .as_ref()
             .filter(|(known, _)| *known == key)
-            .and_then(|(_, found)| found.window_tokens)
+            .and_then(|(_, found)| found.window_tokens);
+        probed.or_else(|| providers::declared_window(config.provider))
     }
 
     fn load_config(&self) -> Config {
@@ -2410,6 +2509,18 @@ impl LlmEngine {
     ) -> String {
         let config = self.load_config();
         let start = Instant::now();
+        let _in_flight = {
+            *self
+                .turns_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(session_id.to_string())
+                .or_insert(0) += 1;
+            TurnInFlight {
+                map: &self.turns_in_flight,
+                key: session_id.to_string(),
+            }
+        };
         /* Opened first, before anything can return, so that whatever the caller drains
         afterwards belongs to this turn even when it was answered without a model. */
         crate::tools::sources::begin();
@@ -2475,11 +2586,30 @@ impl LlmEngine {
         once the system prompt is finished and the window is known. A fixed count read
         here was the whole rule until then, and it cut a conversation at four exchanges
         on a 16,384-token window that was under half full -- see `history_within_budget`. */
-        let history = without_trailing_user_turn(
-            self.db
-                .get_messages(session_id, HISTORY_ROWS_CEILING)
-                .unwrap_or_default(),
-        );
+        /* Where this window sits in the whole conversation comes back with it, from one
+        transaction -- see `db::history_window`. Two things need it. The recap records its
+        coverage as a count from the conversation's first message, so it needs the offset to
+        place the rows it is handed; and the `dropped` arithmetic below needs the whole
+        conversation's length, which the query cannot otherwise say, because it asks for the
+        newest `HISTORY_ROWS_CEILING` and anything older never arrives.
+
+        One call rather than a read and a count, which is what #359 and #360 each wrote
+        separately: both numbers are only true of each other if nothing was stored between
+        them, and two requests at once on one conversation is not exotic here -- the
+        companion, the LAN page and `--serve` all reach the same engine. */
+        let (stored, first_index) = self
+            .db
+            .history_window(session_id, HISTORY_ROWS_CEILING)
+            .unwrap_or_default();
+        let stored_rows = first_index + stored.len();
+        /* Only the trailing trim can shorten this window, and never at its front, so
+        `first_index` stays true of `history[0]`. */
+        let (history, popped) = without_trailing_user_turn(stored);
+        /* Of the rows taken off the end, the last is this turn's prompt and is on its way;
+        anything before it is a question whose generation died, left in the table with no
+        reply after it. Those are as absent from this turn as the ones the window cuts, and
+        review caught that neither count included them. */
+        let stranded = popped.saturating_sub(1);
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
         /* A child's turn follows child-safe rules (`moderation`). The same text for every
@@ -2711,78 +2841,207 @@ impl LlmEngine {
         turn of every conversation. */
         let history_stamps: Vec<String> = history.iter().map(|m| m.timestamp.clone()).collect();
 
+        /* What the dropped part of this conversation said, from the last background fold --
+        see `recap`. Read before the budget is worked out because it is charged against the
+        same budget the conversation is: a recap that crowded out the recent turns would be
+        protecting the beginning of a conversation by cutting its end. The note's path is
+        resolved here, on the answering thread, because `vault::vault_path` reads a
+        thread-local for whose vault this is.
+
+        **This and `dropped_turns_note` below are two halves of one answer, not two answers.**
+        #352 established where the dropped turns really are -- `daily/`, verbatim, written by
+        the journal all along -- and told the operator and the model to go and read them. The
+        recap is the other half: a pointer costs the model a tool round and lands a whole
+        day's transcript in a window that could not hold the conversation in the first place,
+        so it is the right thing to have and the wrong thing to need. The recap carries the
+        gist inside the budget, every turn, for nothing; the pointer stays for when the gist
+        is not enough and the exact words are wanted. */
+        let recap_note = recap::note_name(session_id);
+        let recap_path = recap::note_path(&self.db, session_id);
+        let recap = recap_path.as_deref().and_then(recap::read);
+        let recap_preamble = recap
+            .as_ref()
+            .map(|recap| recap::preamble(recap, &recap_note));
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
-        let (history, dropped) = match self.window_tokens(&config) {
+        let (sent, budget, blind) = match self.window_tokens(&config) {
             Some(window) => {
                 let schemas = if tools_on && native_tools_for(&config) {
                     registry.schemas_json()
                 } else {
                     String::new()
                 };
-                history_within_budget(
-                    history,
-                    conversation_budget(window, &system_prompt, prompt, &schemas),
-                )
+                let budget = conversation_budget(window, &system_prompt, prompt, &schemas);
+                let recap_cost = recap_preamble
+                    .as_ref()
+                    .map(|preamble| estimate_tokens(&preamble.text))
+                    .unwrap_or(0);
+                let budget = budget.saturating_sub(recap_cost);
+                (history_within_budget(history, budget), budget, false)
             }
             /* Nothing to budget against, so the rule that applied before a budget existed
-            still does: the newest few rows and no claim about why. */
+            still does: the newest few rows -- but with a count now, because saying nothing
+            was the worse half of #359's fault. The blind path is reached by the gateway, and
+            on the first turn against a local server before its probe has run.
+
+            The whole window is handed over with the count of what is not sent, rather than
+            a shortened one: `Sent::kept` is what goes to the model, and the rows in front of
+            it are what the recap fold reads. A budget of zero here says "unknown", and
+            `recap::due` reads it that way -- but a cut is a cut however it was decided, so a
+            blind turn that drops messages does start a fold. */
             None => {
-                let blind = HISTORY_ROWS_BLIND as usize;
-                let over = history.len().saturating_sub(blind);
-                (history[over..].to_vec(), 0)
+                let rows = HISTORY_ROWS_BLIND as usize;
+                let over = history.len().saturating_sub(rows);
+                (
+                    Sent {
+                        window: history,
+                        dropped: over,
+                        spent: 0,
+                    },
+                    0,
+                    true,
+                )
             }
         };
-        /* Said once a conversation, like the going-online line above it and for the same
-        reason: from the turn the window starts cutting, it is true of every turn after. */
-        /* Which notes hold the turns that did not fit. Worked out once and used twice: the
-        operator is told in the trace below, and the model is told in the prompt after it. */
-        let dropped_turns_in = if dropped > 0 {
+        /* What this turn's own window left off its front, which is the part the recap fold
+        can read and `dropped_turns_note` can name, because this turn holds those rows. */
+        let dropped_from_read = sent.dropped;
+        /* The next fold, started here and waited for nowhere. At three quarters of the
+        budget rather than at the cut, so the recap for the turn that *does* cut is already
+        on disk -- which is the whole difference between this and making the operator watch
+        a summary being written. */
+        if let Some(path) = recap_path.clone() {
+            if recap::due(sent.spent, budget, dropped_from_read) {
+                recap::start(
+                    path,
+                    session_id,
+                    &sent.window,
+                    first_index,
+                    recap::through(dropped_from_read, sent.window.len()),
+                );
+            }
+        }
+        /* The recap goes in front of the turns it summarises. */
+        let mut history = sent.kept().to_vec();
+        if let Some(preamble) = recap_preamble {
+            history.insert(0, preamble);
+        }
+        /* Rows older than the ceiling never reached either arm above: the read asked for
+        `HISTORY_ROWS_CEILING` and the rest were left in the table. They are as absent from
+        the turn as the ones the budget cut, so #359 counted them here -- without it, a long
+        conversation was told that four messages had been left out while forty were. Kept
+        apart from `dropped_from_read` above, which is a count of rows this turn is holding
+        and is therefore the only one the note lookup can name. */
+        let dropped = dropped_from_read
+            + stranded
+            + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
+        /* Which notes hold the turns that did not fit, verbatim. Worked out once and used
+        twice: the operator is told in the trace below, and the model is told in the prompt
+        after it. */
+        let dropped_turns_in = if dropped_from_read > 0 {
             crate::vault::dropped_turns_note(
                 &self.db,
-                &history_stamps[..dropped.min(history_stamps.len())],
+                &history_stamps[..dropped_from_read.min(history_stamps.len())],
             )
         } else {
             None
         };
 
-        let cut_trace = if dropped > 0
-            && self
-                .told_history_cut
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string())
-        {
-            /* Where they went, not merely that they went. The operator asked that nothing
-            be culled when a conversation passes its limit, and nothing is: the journal has
-            written every exchange into `daily/` verbatim all along. What was missing was
-            anybody being told so -- this line used to end at "were not sent with this
-            one", which reads exactly like the beginning of the conversation is gone. */
-            /* Both halves agree with the count. "1 older messages" was in the line this
-            replaces, and a conversation crosses the budget one message at a time, so one
-            is the count the operator sees first and most often. */
-            let (said, kept) = if dropped == 1 {
-                (
-                    "1 older message did not fit this model's window and was not sent \
-                     with this one"
-                        .to_string(),
-                    "it is kept in full in",
-                )
-            } else {
-                (
-                    format!(
-                        "{dropped} older messages did not fit this model's window and \
-                         were not sent with this one"
-                    ),
-                    "they are kept in full in",
-                )
-            };
-            crate::tools::protocol::trace_of(&match &dropped_turns_in {
-                Some(notes) => format!("{said} -- {kept} {notes}"),
-                None => said,
-            })
+        /* What the operator is told, and it is said **every time the cut moves** rather than
+        once a conversation, or once until the count doubles.
+
+        That is a change to the rule #352 set and #359 refined, so here is the evidence for
+        it rather than an assertion. The old reasoning -- from the turn the window starts
+        cutting it is true of every turn after, so saying it again would train the operator
+        to stop reading the line -- is right about a *state* and wrong about a *loss*. Driven
+        at `48bdd10`: turns five through eight of one conversation dropped one, three, five
+        and seven messages, and only the first said anything. The number is the news, and it
+        is different every turn. #359's doubling rule was reaching for the same thing from
+        the other side -- it exists because a two-message notice must not stand in for forty
+        -- and with the line said every time there is nothing left for it to fix. (The model
+        was already told every turn, for the same reason, by #352.)
+
+        #359's two readings of *why* are kept, because they are not the same event: a window
+        that filled up, and a provider that never said how big its window is. The second is
+        the gateway and the first turn before a local probe, and the operator can act on it.
+
+        Five shapes after that, because the operator can act on a different thing in each:
+        the recap was sent and covers the cut, the recap was sent but is a fold or two behind
+        it, the recap is being written and arrives next turn, journalling is off so there
+        will never be one, or there is no local model to write one. The last two are the ones
+        they can do something about, so they are the ones that say what. The first three name
+        where the exact words are, which is #352's point and does not stop being true -- and
+        the fourth is the one case where there are no exact words to name, which is the whole
+        reason it has to be said differently. */
+        let kept_in = match &dropped_turns_in {
+            Some(notes) => format!(", kept in full in {notes}"),
+            None => String::new(),
+        };
+        /* Both halves agree with the count. "1 older messages" was in the line #359
+        replaced, and a conversation crosses the budget one message at a time, so one is the
+        count the operator sees first and most often. */
+        let s = if dropped == 1 { "" } else { "s" };
+        let went = if blind {
+            format!(
+                "{dropped} older message{s} {} not sent with this one: {} does not say how \
+                 big this model's window is, so the conversation is held to the newest \
+                 {HISTORY_ROWS_BLIND}",
+                if dropped == 1 { "was" } else { "were" },
+                config.provider.key()
+            )
         } else {
+            format!("{dropped} older message{s} did not fit this model's window")
+        };
+        /* The conversation index of the oldest message that was sent, which is also how many
+        are missing from the front of it: the ones the forty-row ceiling never read, plus the
+        ones this turn's budget cut. What a recap has to reach to be able to claim it covers
+        the cut -- see `recap::covers_cut`. */
+        let cut_at = first_index + dropped_from_read;
+        /* How much of that the recap on disk actually reaches. Everything below branches on
+        this rather than on whether a recap exists, because a fold runs in the background and
+        the cut can move past it. */
+        let recap_reach = recap
+            .as_ref()
+            .map(|r| (recap::covers_cut(r, cut_at), r.covers));
+        let cut_trace = if dropped == 0 {
             String::new()
+        } else if matches!(recap_reach, Some((true, _))) {
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. What they said was sent as `{recap_note}` in their place"
+            ))
+        } else if let Some((false, covers)) = recap_reach {
+            let behind = cut_at.saturating_sub(covers);
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. `{recap_note}` was sent in their place, and it is {behind} \
+                 message{} short of this cut -- those are in the note above and not in the \
+                 summary until the next one is written",
+                if behind == 1 { "" } else { "s" }
+            ))
+        } else if recap_path.is_none() {
+            /* Journalling is off, so there is no recap and no transcript either -- see
+            `recap::note_path`. Driving the fix for that found this line promising a summary
+            that could never arrive, on every turn of every long conversation: the branch
+            below asks whether a *model* is available and nothing asked whether a note was
+            allowed. The one thing the operator can do about it is the one thing this says. */
+            crate::tools::protocol::trace_of(&format!(
+                "{went}, and {} not kept anywhere: \"Keep a dated note of each \
+                 conversation\" is switched off, so neither the transcript nor a summary of \
+                 it is written. Switch it on and the earlier turns will be summarised into \
+                 `{recap_note}` and sent instead of left out",
+                if dropped == 1 { "it is" } else { "they are" }
+            ))
+        } else if crate::tools::support::any_local_checker().is_some() {
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. A summary of them is being written to `{recap_note}` and \
+                 will be sent from the next question on"
+            ))
+        } else {
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. No model is running on this machine to summarise them, and \
+                 a summary is never asked of a cloud one -- start a local server and they \
+                 will be sent as `{recap_note}` instead of left out"
+            ))
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
 
@@ -2815,11 +3074,31 @@ impl LlmEngine {
                  operator refers to something you cannot see, say so plainly and tell them \
                  which note it is in."
             };
+            /* Whether a recap went out changes what is true of the history above, so it
+            changes this sentence. Left as it was, a turn carrying a recap would tell the
+            model its oldest messages "are not in the history above" while a summary of
+            exactly those messages sits at the front of it -- and a model told something is
+            missing goes looking for it, which is a tool round spent on a question already
+            answered one message up. */
+            let what_is_there = if matches!(recap_reach, Some((true, _))) {
+                "so its {dropped} oldest messages were replaced by the summary at the top \
+                 of the history above. The summary is a summary: it is lossy on purpose, and \
+                 every exchange is also written to the vault word for word, in {notes}."
+            } else if recap_reach.is_some() {
+                "so its {dropped} oldest messages are not in the history above. The summary \
+                 at the top of it covers the earlier ones but not the most recent of them, \
+                 so do not treat it as holding all of them. Every exchange is written to the \
+                 vault word for word, in {notes}."
+            } else {
+                "so its {dropped} oldest messages are not in the history above. They are not \
+                 lost: every exchange is written to the vault word for word, and these are \
+                 in {notes}."
+            }
+            .replace("{dropped}", &dropped.to_string())
+            .replace("{notes}", notes);
             system_prompt.push_str(&format!(
                 "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
-                 model's window, so its {dropped} oldest messages are not in the history \
-                 above. They are not lost: every exchange is written to the vault word for \
-                 word, and these are in {notes}. {what_to_do} Never answer from a guess \
+                 model's window, {what_is_there} {what_to_do} Never answer from a guess \
                  about what was said earlier.\n"
             ));
         }
@@ -4384,6 +4663,8 @@ mod tests {
         crate::vault::ensure(engine.db()).unwrap();
         let profile = crate::vault::vault_path(engine.db()).join("profile.md");
         std::fs::write(&profile, "# Profile\n\nThe operator prefers helix.\n").unwrap();
+        // Written by hand, an edit from outside the app: the operator keeps it, which seals it.
+        crate::vault::seal::accept(engine.db(), "profile.md").unwrap();
 
         let config = engine.load_config();
         let prompt = engine.system_prompt(&config);
@@ -4725,7 +5006,11 @@ mod tests {
         let stored = engine.db.get_messages("s", 8).unwrap();
         assert_eq!(stored.len(), 3, "all three rows are in the table");
 
-        let history = without_trailing_user_turn(stored);
+        let (history, popped) = without_trailing_user_turn(stored);
+        assert_eq!(
+            popped, 1,
+            "the question about to be asked, and nothing else"
+        );
         let shape: Vec<&str> = history.iter().map(|m| m.sender.as_str()).collect();
         assert_eq!(
             shape,
@@ -4754,10 +5039,10 @@ mod tests {
             })
             .collect();
         // 16,384 less a quarter for the reply, less a generous 8,000 for prompt and tools.
-        let (kept, dropped) = history_within_budget(rows, 16_384 - 4_096 - 8_000);
-        assert_eq!(dropped, 0, "every row fits, so none is dropped");
+        let sent = history_within_budget(rows, 16_384 - 4_096 - 8_000);
+        assert_eq!(sent.dropped, 0, "every row fits, so none is dropped");
         assert_eq!(
-            kept.len(),
+            sent.kept().len(),
             20,
             "and all twenty are sent, not the first eight"
         );
@@ -4774,15 +5059,21 @@ mod tests {
                 timestamp: i.to_string(),
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 250);
-        assert_eq!(kept.len(), 2, "two of 100 tokens fit in 250");
-        assert_eq!(dropped, 8);
+        let sent = history_within_budget(rows, 250);
+        assert_eq!(sent.kept().len(), 2, "two of 100 tokens fit in 250");
+        assert_eq!(sent.dropped, 8);
         assert_eq!(
-            kept.iter()
+            sent.kept()
+                .iter()
                 .map(|m| m.timestamp.as_str())
                 .collect::<Vec<_>>(),
             ["8", "9"],
             "the newest two, in the order they were said"
+        );
+        assert_eq!(
+            sent.window.len(),
+            10,
+            "and the whole window is kept, so the recap fold can read what was dropped"
         );
     }
 
@@ -4798,9 +5089,9 @@ mod tests {
                 timestamp: String::new(),
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 0);
-        assert_eq!(kept.len(), HISTORY_ROWS_FLOOR);
-        assert_eq!(dropped, 4);
+        let sent = history_within_budget(rows, 0);
+        assert_eq!(sent.kept().len(), HISTORY_ROWS_FLOOR);
+        assert_eq!(sent.dropped, 4);
     }
 
     /// The text protocol writes the catalogue into the system prompt, so charging the
@@ -4846,9 +5137,9 @@ mod tests {
 
     #[test]
     fn an_empty_history_drops_nothing() {
-        let (kept, dropped) = history_within_budget(Vec::new(), 1_000);
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 0);
+        let sent = history_within_budget(Vec::new(), 1_000);
+        assert!(sent.kept().is_empty());
+        assert_eq!(sent.dropped, 0);
     }
 
     /// A turn whose generation failed leaves a user row with no reply after it. That is the
@@ -4860,8 +5151,12 @@ mod tests {
         engine.add_message("s", "user", "one that died");
         engine.add_message("s", "user", "and the one just asked");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert!(history.is_empty());
+        assert_eq!(
+            popped, 2,
+            "both came off, and the one that died is a message the turn has to own up to"
+        );
     }
 
     /// Nothing is trimmed from a history that ends the way most do, with the last reply.
@@ -4871,7 +5166,8 @@ mod tests {
         engine.add_message("s", "user", "a question");
         engine.add_message("s", "a1", "an answer");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert_eq!(history.len(), 2);
+        assert_eq!(popped, 0);
     }
 }
