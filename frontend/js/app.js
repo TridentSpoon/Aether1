@@ -16015,11 +16015,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (!turn || !turn.interrupted) return;
 
-        const unfinished = turn.steps.filter((s) => s.status === 'running').length;
-        const done = turn.steps.length - unfinished;
+        const by = (...statuses) => turn.steps.filter((s) => statuses.includes(s.status));
+        const finished = by('executed', 'failed');
         const parts = [];
-        if (done) parts.push(`${done} tool${done === 1 ? '' : 's'} finished (${turn.steps.filter((s) => s.status !== 'running').map((s) => s.tool).join(', ')})`);
-        if (unfinished) parts.push(`${unfinished} was cut off partway, so what it did is not known`);
+        if (finished.length) parts.push(`${finished.length} tool${finished.length === 1 ? '' : 's'} finished (${finished.map((s) => s.tool).join(', ')})`);
+        if (by('running').length) parts.push(`${by('running').length} was cut off partway, so what it did is not known`);
+        if (by('rejected').length) parts.push(`${by('rejected').length} was declined`);
+        if (by('undone').length) parts.push(`${by('undone').length} was undone`);
 
         const card = document.createElement('div');
         card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/40 bg-cyan-950/20';

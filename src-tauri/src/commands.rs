@@ -2225,6 +2225,16 @@ fn step_outcome(step: &llm::ActionRecord) -> Result<String, String> {
             .result
             .clone()
             .unwrap_or_else(|| "it failed".to_string())),
+        // The operator's decision is part of what happened. Left out, the model sees only
+        // the earlier results and asks for the declined thing again.
+        llm::ActionStatus::Rejected => Err(format!(
+            "the operator declined it ({}). Do not ask for it again unless they do.",
+            step.result.as_deref().unwrap_or("declined")
+        )),
+        llm::ActionStatus::Undone => Err(
+            "it ran, and the operator then undid it. Do not do it again unless they ask."
+                .to_string(),
+        ),
         _ => Err(
             "it was started when the app stopped and never finished, so it is not known \
                   whether it took effect. Say so rather than assuming either way."
@@ -4777,6 +4787,62 @@ mod tests {
             &mut |_| {}
         )
         .is_err());
+    }
+
+    /// Found by Codex review: two timestamps in the same second cannot tell one turn from
+    /// the next. A question asked straight after a finished turn must not inherit that
+    /// turn's last tool result -- the model would answer one request from another's
+    /// evidence. Tied to the question by id, not by time.
+    #[test]
+    fn a_new_question_does_not_inherit_the_previous_turns_tools() {
+        let engine = resume_engine("same_second");
+        engine.add_message("sess-s", "user", "First question");
+        finished_step(&engine, "sess-s", "telemetry_detail", "CPU 12%");
+        engine.add_message("sess-s", "aurora", "Quiet.");
+        // Same second, on purpose: no sleep between them.
+        engine.add_message("sess-s", "user", "Second question");
+        let value = interrupted_turn(&engine, Some("sess-s".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Found by Codex review: after a turn stopped on a card the operator then declined,
+    /// the declined step must come along with the earlier results, or the model is told
+    /// only what went well and asks for the same thing again.
+    #[test]
+    fn a_declined_step_is_carried_with_the_earlier_results() {
+        let engine = resume_engine("declined");
+        engine.add_message("sess-d", "user", "Tidy my notes");
+        finished_step(&engine, "sess-d", "search_memory", "found 3");
+        let id = engine
+            .db()
+            .log_action(
+                "archive_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-d"),
+            )
+            .unwrap();
+        // While the card is waiting, the card is the way forward.
+        assert_eq!(
+            interrupted_turn(&engine, Some("sess-d".to_string())).unwrap()["interrupted"],
+            false
+        );
+        engine
+            .db()
+            .set_action_outcome(
+                id,
+                llm::ActionStatus::Rejected,
+                Some("declined"),
+                None,
+                Some("operator"),
+            )
+            .unwrap();
+        let turn = engine.db().interrupted_turn("sess-d").unwrap().unwrap();
+        assert_eq!(turn.steps.len(), 2, "{turn:?}");
+        let refusal = step_outcome(&turn.steps[1]).expect_err("a declined step is not a result");
+        assert!(refusal.contains("declined"), "{refusal}");
     }
 
     /// A tool the crash caught in the middle is handed over as unknown -- not as success,
