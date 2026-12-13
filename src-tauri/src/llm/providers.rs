@@ -1593,22 +1593,27 @@ fn lmstudio_models(endpoint: &str) -> Option<serde_json::Value> {
 /// binary -- and a wrong one in the *large* direction costs the whole turn, because the
 /// request is refused for being too long.
 ///
-/// So this is a floor and the comment should be read as one: every cloud model AETHER1 can
-/// address is at least this big -- Claude's are 200K (<https://docs.claude.com/en/docs/about-claude/models/overview>),
-/// OpenAI's current line is 128K upward, Gemini's 1M -- and until an operator can state the
-/// real one, AETHER1 does not send a cloud model more conversation than it would send a local
-/// one. The known edge is a gateway or a Groq model with an 8K window, which is why `Gateway`
-/// is left out: it forwards to anything, so nothing here can be true of it.
+/// So this is a floor and the comment should be read as one: the providers it is claimed for
+/// are at least this big -- Claude's models are 200K
+/// (<https://docs.claude.com/en/docs/about-claude/models/overview>), OpenAI's current line is
+/// 128K upward, Gemini's 1M -- and until an operator can state the real one, AETHER1 does not
+/// send a cloud model more conversation than it would send a local one.
+///
+/// Two providers are deliberately left out, both for the same reason: a window claimed too
+/// large is not a smaller memory but a refused turn. `Gateway` forwards to anything, so
+/// nothing here could be true of it. `Groq` hosts whatever its catalogue holds at the time,
+/// some of it with an 8K window, and this cannot tell which -- so a Groq turn keeps the blind
+/// path, which now says that is what it is doing rather than saying nothing. Determining it
+/// per model, from the provider's own answer, is the fix that would include them both.
 pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_CEILING;
 
 /// The window for a provider that does not answer a probe. See `CLOUD_CTX_ASSUMED`.
 pub fn declared_window(provider: Provider) -> Option<u64> {
     match provider {
-        Provider::Anthropic | Provider::OpenAi | Provider::Gemini | Provider::Groq => {
-            Some(CLOUD_CTX_ASSUMED)
-        }
-        // Not unknown by accident: a gateway's window is a property of whatever is behind it.
-        Provider::Gateway => None,
+        Provider::Anthropic | Provider::OpenAi | Provider::Gemini => Some(CLOUD_CTX_ASSUMED),
+        // Not unknown by accident: a gateway's window is a property of whatever is behind it,
+        // and Groq's of whichever model in its catalogue was named. See `CLOUD_CTX_ASSUMED`.
+        Provider::Gateway | Provider::Groq => None,
         // Probed rather than assumed -- `ollama_capability`, `lmstudio_capability`.
         Provider::Ollama | Provider::LmStudio => None,
         // Never leaves the process.
@@ -5500,16 +5505,12 @@ mod failure_tests {
         );
     }
 
-    /// The four named cloud providers get a floor so the conversation budget runs at all;
-    /// the gateway does not, because nothing can be true of whatever it forwards to.
+    /// The three cloud providers whose models are all far above the floor get it, so the
+    /// conversation budget runs at all; the gateway and Groq do not, because nothing here
+    /// can be true of whatever they were pointed at.
     #[test]
     fn a_cloud_provider_is_given_a_floor_and_the_gateway_is_not() {
-        for provider in [
-            Provider::Anthropic,
-            Provider::OpenAi,
-            Provider::Gemini,
-            Provider::Groq,
-        ] {
+        for provider in [Provider::Anthropic, Provider::OpenAi, Provider::Gemini] {
             assert_eq!(
                 declared_window(provider),
                 Some(CLOUD_CTX_ASSUMED),
@@ -5517,6 +5518,9 @@ mod failure_tests {
             );
         }
         assert_eq!(declared_window(Provider::Gateway), None);
+        // Left out on purpose: some models in Groq's catalogue have an 8K window, and a
+        // 16K claim against one of those is a refused request rather than a shorter memory.
+        assert_eq!(declared_window(Provider::Groq), None);
         // Probed, not assumed -- a declared figure here would be a second answer to a
         // question `ollama_capability` and `lmstudio_capability` already answer.
         assert_eq!(declared_window(Provider::Ollama), None);

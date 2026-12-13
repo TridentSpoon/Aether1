@@ -567,20 +567,31 @@ const DELIBERATION_HISTORY: usize = 2;
 /// prompt itself does not carry, so the texts are not reliably equal. And a turn whose
 /// generation failed leaves a user row behind with no reply after it, which is the same
 /// malformed shape arriving by a different route.
-fn without_trailing_user_turn(mut history: Vec<Message>) -> Vec<Message> {
+/// Returns the history and how many rows were dropped off its end. The last of them is this
+/// turn's own prompt, which is about to be sent; any before it are stranded questions whose
+/// generation failed, and those really are missing from the turn -- see `stranded` at the
+/// call site, which counts them so the notice cannot say "nothing was left out" while an
+/// earlier question had been.
+fn without_trailing_user_turn(mut history: Vec<Message>) -> (Vec<Message>, usize) {
+    let before = history.len();
     while history.last().is_some_and(|m| m.sender == "user") {
         history.pop();
     }
-    history
+    let popped = before - history.len();
+    (history, popped)
 }
 
 /// The most stored messages a turn will ever read back, whatever the window can hold.
 ///
 /// A ceiling rather than the budget itself: the budget decides how many of these are sent,
 /// and this only keeps the query, and the estimating loop over it, from growing with a
-/// conversation that has thousands of rows in it. Twenty exchanges is far past what any
-/// window this app serves can carry alongside a system prompt and twenty-two tool
-/// definitions, so the ceiling never binds before the budget does.
+/// conversation that has thousands of rows in it.
+///
+/// It used to say here that the ceiling never binds before the budget does. Driven on
+/// 2026-12-12 with a 16,384-token window and short questions, it binds at the twenty-sixth:
+/// forty rows of "ack" cost far less than forty rows of real answers. So it is a second
+/// limit on the conversation, not a safety net above the first, and what it removes is
+/// counted in the notice the operator is given.
 const HISTORY_ROWS_CEILING: u32 = 40;
 
 /// The rows a turn falls back to when nothing is known about the window.
@@ -2502,11 +2513,16 @@ impl LlmEngine {
         once the system prompt is finished and the window is known. A fixed count read
         here was the whole rule until then, and it cut a conversation at four exchanges
         on a 16,384-token window that was under half full -- see `history_within_budget`. */
-        let history = without_trailing_user_turn(
+        let (history, popped) = without_trailing_user_turn(
             self.db
                 .get_messages(session_id, HISTORY_ROWS_CEILING)
                 .unwrap_or_default(),
         );
+        /* Of the rows taken off the end, the last is this turn's prompt and is on its way;
+        anything before it is a question whose generation died, left in the table with no
+        reply after it. Those are as absent from this turn as the ones the window cuts, and
+        review caught that neither count included them. */
+        let stranded = popped.saturating_sub(1);
         /* How many rows the conversation really has, which the query above cannot say: it
         asks for the newest `HISTORY_ROWS_CEILING` and anything older never arrives. Read
         here so that what the ceiling removes can be counted alongside what the window cuts
@@ -2775,7 +2791,8 @@ impl LlmEngine {
         were. Kept apart from `dropped_from_read` below, which is a count of *these* rows and
         is what the note lookup can name. */
         let dropped_from_read = dropped;
-        let dropped = dropped + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
+        let dropped =
+            dropped + stranded + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
         /* Which notes hold the turns that did not fit. Worked out once and used twice: the
         operator is told in the trace below, and the model is told in the prompt after it. */
         let dropped_turns_in = if dropped_from_read > 0 {
@@ -4794,7 +4811,11 @@ mod tests {
         let stored = engine.db.get_messages("s", 8).unwrap();
         assert_eq!(stored.len(), 3, "all three rows are in the table");
 
-        let history = without_trailing_user_turn(stored);
+        let (history, popped) = without_trailing_user_turn(stored);
+        assert_eq!(
+            popped, 1,
+            "the question about to be asked, and nothing else"
+        );
         let shape: Vec<&str> = history.iter().map(|m| m.sender.as_str()).collect();
         assert_eq!(
             shape,
@@ -4929,8 +4950,12 @@ mod tests {
         engine.add_message("s", "user", "one that died");
         engine.add_message("s", "user", "and the one just asked");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert!(history.is_empty());
+        assert_eq!(
+            popped, 2,
+            "both came off, and the one that died is a message the turn has to own up to"
+        );
     }
 
     /// Nothing is trimmed from a history that ends the way most do, with the last reply.
@@ -4940,7 +4965,8 @@ mod tests {
         engine.add_message("s", "user", "a question");
         engine.add_message("s", "a1", "an answer");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert_eq!(history.len(), 2);
+        assert_eq!(popped, 0);
     }
 }
