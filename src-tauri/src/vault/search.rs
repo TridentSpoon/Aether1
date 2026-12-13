@@ -151,15 +151,28 @@ impl TermScore {
 /// writing about one thing in the plural is ordinary. Nothing else is stemmed: a word that
 /// only *starts* with the term is a different word.
 fn has_word(text: &str, term: &str) -> bool {
-    let singular = term
-        .strip_suffix('s')
-        .filter(|rest| rest.len() >= MIN_TERM_LEN);
-    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        word == term
-            || word.strip_suffix('s') == Some(term)
-            || word.strip_suffix("es") == Some(term)
-            || singular.is_some_and(|singular| word == singular)
-    })
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == term || is_plural_of(word, term) || is_plural_of(term, word))
+}
+
+/// Whether `plural` is the regular English plural of `singular`.
+///
+/// `-es` only after the endings that take it (box, bus, buzz, church, dish), so "cares" is
+/// not counted as more than one "car". A singular shorter than three letters is never
+/// pluralised, so "as" and "us" do not stand for "a" and "u".
+fn is_plural_of(plural: &str, singular: &str) -> bool {
+    const MIN_SINGULAR: usize = 3;
+    if singular.chars().count() < MIN_SINGULAR {
+        return false;
+    }
+    let takes_es = ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|ending| singular.ends_with(ending));
+    if takes_es {
+        plural.strip_suffix("es") == Some(singular)
+    } else {
+        plural.strip_suffix('s') == Some(singular)
+    }
 }
 
 fn is_heading(line: &str) -> bool {
@@ -466,6 +479,15 @@ mod tests {
         assert!(score("a.md", "# x\n\nBoth cars need a service.\n", &terms("car")).is_some());
         assert!(score("a.md", "# x\n\nThe car is blue.\n", &terms("cars")).is_some());
         assert!(score("a.md", "# x\n\nTwo boxes.\n", &terms("box")).is_some());
+        assert!(score("a.md", "# x\n\nOne box.\n", &terms("boxes")).is_some());
+    }
+
+    /// "-es" is a plural only where English adds it: "cares" is not two cars.
+    #[test]
+    fn a_word_that_only_looks_plural_is_not_a_match() {
+        assert!(score("a.md", "# x\n\nShe cares a lot.\n", &terms("car")).is_none());
+        assert!(score("a.md", "# x\n\nThe car.\n", &terms("cares")).is_none());
+        assert!(score("a.md", "# x\n\nBoxs.\n", &terms("box")).is_none());
     }
 
     #[test]
