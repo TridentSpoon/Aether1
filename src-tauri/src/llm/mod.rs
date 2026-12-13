@@ -2747,12 +2747,27 @@ impl LlmEngine {
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
+        /* When the turns that do not fit are named below, they are named by the day they
+        happened on, so the dates have to be taken while the whole history is still here.
+        Timestamps only: the text of a dropped turn is not wanted, and this runs on every
+        turn of every conversation. */
+        let history_stamps: Vec<String> = history.iter().map(|m| m.timestamp.clone()).collect();
+
         /* What the dropped part of this conversation said, from the last background fold --
         see `recap`. Read before the budget is worked out because it is charged against the
         same budget the conversation is: a recap that crowded out the recent turns would be
         protecting the beginning of a conversation by cutting its end. The note's path is
         resolved here, on the answering thread, because `vault::vault_path` reads a
-        thread-local for whose vault this is. */
+        thread-local for whose vault this is.
+
+        **This and `dropped_turns_note` below are two halves of one answer, not two answers.**
+        #352 established where the dropped turns really are -- `daily/`, verbatim, written by
+        the journal all along -- and told the operator and the model to go and read them. The
+        recap is the other half: a pointer costs the model a tool round and lands a whole
+        day's transcript in a window that could not hold the conversation in the first place,
+        so it is the right thing to have and the wrong thing to need. The recap carries the
+        gist inside the budget, every turn, for nothing; the pointer stays for when the gist
+        is not enough and the exact words are wanted. */
         let recap_note = recap::note_name(session_id);
         let recap_path = recap::note_path(&self.db, session_id);
         let recap = recap_path.as_deref().and_then(recap::read);
@@ -2815,40 +2830,114 @@ impl LlmEngine {
         if let Some(preamble) = recap_preamble {
             history.insert(0, preamble);
         }
-        /* What the operator is told, and it is now said every time the cut moves rather
-        than once a conversation. The old notice was said once, on the reasoning that from
-        the turn the window starts cutting it is true of every turn after -- which is right
-        about a *state* and wrong about a *loss*: driven at `48bdd10`, turns six, seven and
-        eight of a long conversation each threw another exchange away in silence. With a
-        recap the news is good and worth repeating; without one, the operator is told that
-        there is no model on this machine to write it, because that is the thing they can
-        actually act on. */
+        /* Which notes hold the turns that did not fit, verbatim. Worked out once and used
+        twice: the operator is told in the trace below, and the model is told in the prompt
+        after it. */
+        let dropped_turns_in = if dropped > 0 {
+            crate::vault::dropped_turns_note(
+                &self.db,
+                &history_stamps[..dropped.min(history_stamps.len())],
+            )
+        } else {
+            None
+        };
+
+        /* What the operator is told, and it is said **every time the cut moves** rather than
+        once a conversation.
+
+        That is a change to the rule #352 kept, so here is the evidence for it rather than an
+        assertion. The old reasoning -- from the turn the window starts cutting it is true of
+        every turn after, so saying it again would train the operator to stop reading the
+        line -- is right about a *state* and wrong about a *loss*. Driven at `48bdd10`: turns
+        five through eight of one conversation dropped one, three, five and seven messages,
+        and only the first said anything. The number is the news, and it is different every
+        turn. (The model was already told every turn, for the same reason, by #352.)
+
+        Three shapes, because the operator can act on a different thing in each: the recap
+        was sent, the recap is being written and arrives next turn, or there is no local
+        model to write one -- which is the only one of the three they can do something about,
+        so it is the only one that says what. All three name where the exact words are, which
+        is #352's point and does not stop being true. */
+        let kept_in = match &dropped_turns_in {
+            Some(notes) => format!(", kept in full in {notes}"),
+            None => String::new(),
+        };
+        let went = format!(
+            "{dropped} older message{} did not fit this model's window",
+            if dropped == 1 { "" } else { "s" }
+        );
         let cut_trace = if dropped == 0 {
             String::new()
         } else if recap.is_some() {
             crate::tools::protocol::trace_of(&format!(
-                "{dropped} older message{} did not fit this model's window; what they said \
-                 is in `{recap_note}`, which was sent instead",
-                if dropped == 1 { "" } else { "s" }
+                "{went}{kept_in}. What they said was sent as `{recap_note}` in their place"
             ))
         } else if crate::tools::support::any_local_checker().is_some() {
             crate::tools::protocol::trace_of(&format!(
-                "{dropped} older message{} did not fit this model's window; a summary of \
-                 them is being written to `{recap_note}` and will be sent from the next \
-                 question on",
-                if dropped == 1 { "" } else { "s" }
+                "{went}{kept_in}. A summary of them is being written to `{recap_note}` and \
+                 will be sent from the next question on"
             ))
         } else {
             crate::tools::protocol::trace_of(&format!(
-                "{dropped} older message{} did not fit this model's window and were not \
-                 sent with this one. No model is running on this machine to summarise them, \
-                 and a summary is never asked of a cloud one -- start a local server and \
-                 they will be kept as `{recap_note}` instead of dropped. Nothing is lost \
-                 from the transcript either way",
-                if dropped == 1 { "" } else { "s" }
+                "{went}{kept_in}. No model is running on this machine to summarise them, and \
+                 a summary is never asked of a cloud one -- start a local server and they \
+                 will be sent as `{recap_note}` instead of left out"
             ))
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
+
+        /* And the model is told the same thing, because the trace above is the operator's
+        line and the model never sees it. Said on **every** turn the window is cutting,
+        unlike the trace, which is said once: the operator only needs telling that this
+        conversation has started overflowing, while the model needs to know on the turn it
+        is actually asked about something it cannot see.
+
+        Appended here rather than in `per_turn` because `dropped` is not known until the
+        prompt has been assembled and measured -- that is the whole point of budgeting
+        against the finished prompt. It therefore adds a line the budget did not count;
+        `REPLY_RESERVE` holds back a quarter of the window, which absorbs one sentence
+        comfortably. It lands after the telemetry, on the part of the prompt that differs
+        every turn anyway, so it costs the attention cache nothing. */
+        if let Some(notes) = &dropped_turns_in {
+            /* What to do about it depends on whether this turn has tools. Review caught
+            this: the turn below is sent without tool definitions when they are off, and
+            there is no tool loop, so telling the model to `read_file` would be telling it
+            to do something it cannot do on this turn. That is not a harmless extra
+            sentence -- a model told it can look something up, and then unable to, answers
+            from a guess instead, which is the one failure this whole notice exists to
+            prevent. With tools off the honest instruction is the opposite: say you cannot
+            see it, and say where it is, so the operator can open the file themselves. */
+            let what_to_do = if tools_on {
+                "If the operator refers to something you cannot see, read that with \
+                 read_file rather than saying you do not recall it."
+            } else {
+                "You have no tools on this turn, so you cannot open it yourself. If the \
+                 operator refers to something you cannot see, say so plainly and tell them \
+                 which note it is in."
+            };
+            /* Whether a recap went out changes what is true of the history above, so it
+            changes this sentence. Left as it was, a turn carrying a recap would tell the
+            model its oldest messages "are not in the history above" while a summary of
+            exactly those messages sits at the front of it -- and a model told something is
+            missing goes looking for it, which is a tool round spent on a question already
+            answered one message up. */
+            let what_is_there = if recap.is_some() {
+                "so its {dropped} oldest messages were replaced by the summary at the top \
+                 of the history above. The summary is a summary: it is lossy on purpose, and \
+                 every exchange is also written to the vault word for word, in {notes}."
+            } else {
+                "so its {dropped} oldest messages are not in the history above. They are not \
+                 lost: every exchange is written to the vault word for word, and these are \
+                 in {notes}."
+            }
+            .replace("{dropped}", &dropped.to_string())
+            .replace("{notes}", notes);
+            system_prompt.push_str(&format!(
+                "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
+                 model's window, {what_is_there} {what_to_do} Never answer from a guess \
+                 about what was said earlier.\n"
+            ));
+        }
         /* What the conversation already vouches for, for the link audit: every link the
         operator typed, and from each earlier answer only the sources it cited -- see
         `sources::vouched` for why an answer's other links are not taken on trust. */
@@ -4410,6 +4499,8 @@ mod tests {
         crate::vault::ensure(engine.db()).unwrap();
         let profile = crate::vault::vault_path(engine.db()).join("profile.md");
         std::fs::write(&profile, "# Profile\n\nThe operator prefers helix.\n").unwrap();
+        // Written by hand, an edit from outside the app: the operator keeps it, which seals it.
+        crate::vault::seal::accept(engine.db(), "profile.md").unwrap();
 
         let config = engine.load_config();
         let prompt = engine.system_prompt(&config);

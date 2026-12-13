@@ -38,6 +38,7 @@ dependencies = [
  "rcgen",
  "regex",
  "relate",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

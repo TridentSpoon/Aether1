@@ -78,6 +78,10 @@ pub struct NoteView {
     /// click from being undone. A button that knew only what this session had done would
     /// quietly stop offering something that is still perfectly possible.
     pub undoable: bool,
+    /// Whether the text on disk is what the app last wrote, and if not, what was sealed.
+    /// See `seal`: this is what lets the pane offer to keep an edit made outside the app or
+    /// put the sealed copy back.
+    pub seal: super::seal::View,
 }
 
 /// A `[[wiki link]]`, and whether it goes anywhere.
@@ -241,6 +245,7 @@ pub fn read(db: &MemoryDb, name: &str) -> Result<NoteView, String> {
     Ok(NoteView {
         linked,
         undoable: super::has_undo(db, &name),
+        seal: super::seal::view(db, &name),
         name,
         text,
         truncated,

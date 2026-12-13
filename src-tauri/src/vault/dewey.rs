@@ -166,7 +166,9 @@ pub fn class_table() -> String {
     out.push_str(
         "  When you write a note, give it a `class:` line in its frontmatter so it can be \
          found again. A note with no class is reachable only through \
-         find_memory(class: \"unfiled\") and search_memory.\n",
+         find_memory(class: \"unfiled\") and search_memory. When a note stops being true, \
+         never delete it: add `status: closed` and `closed-by: <the note that replaces it>`, \
+         and write the new fact in its own note.\n",
     );
     out
 }
@@ -180,6 +182,10 @@ pub struct Filed {
     pub class: String,
     /// One line saying what the note is about.
     pub description: String,
+    /// `Some` when the note says it is no longer true: `status: closed` in its frontmatter.
+    /// The text is what replaced it (`closed-by:`), or empty when nothing did. A closed note
+    /// is kept, never deleted -- it is hidden from a walk unless it is asked for.
+    pub closed: Option<String>,
 }
 
 /// Reads a note's class and description.
@@ -225,10 +231,24 @@ pub fn classify(text: &str, note: &str) -> Filed {
         })
         .unwrap_or_default();
 
+    // Closed, not deleted: a fact that stopped being true stays inspectable, because the
+    // reader who has to explain last month's decision needs last month's facts. Only the
+    // word `closed` closes a note; anything else (`active`, a typo) leaves it open, so a
+    // slip in a header can never hide a note that is still true.
+    let closed = crate::tools::skills::frontmatter_value(frontmatter, "status")
+        .filter(|status| status.trim().eq_ignore_ascii_case("closed"))
+        .map(|_| {
+            crate::tools::skills::frontmatter_value(frontmatter, "closed-by")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
+
     Filed {
         note: note.to_string(),
         class,
         description: super::truncate_chars(&description, MAX_DESCRIPTION_CHARS),
+        closed,
     }
 }
 
@@ -312,8 +332,42 @@ fn as_prefix(asked: &str) -> String {
 }
 
 /// The reply to one `find_memory` call.
-pub fn walk(db: &MemoryDb, asked: &str) -> String {
-    let (notes, partial) = filed(db);
+pub fn walk(db: &MemoryDb, asked: &str, include_closed: bool) -> String {
+    let (all, partial) = filed(db);
+    // Only the closed notes this request would have shown: a count taken across the whole
+    // vault invites a retry with `include_closed` that finds nothing in the class asked about.
+    let closed_hidden = if include_closed {
+        0
+    } else {
+        let unfiled = asked.trim().eq_ignore_ascii_case(UNFILED);
+        let prefix = as_prefix(asked);
+        all.iter()
+            .filter(|n| n.closed.is_some())
+            .filter(|n| {
+                if unfiled {
+                    n.class == UNFILED
+                } else {
+                    n.class.starts_with(&prefix)
+                }
+            })
+            .count()
+    };
+    let notes: Vec<Filed> = all
+        .into_iter()
+        .filter(|n| include_closed || n.closed.is_none())
+        .collect();
+    let mut reply = walk_notes(db, asked, &notes, partial);
+    if closed_hidden > 0 {
+        reply.push_str(&format!(
+            "\n{closed_hidden} closed note(s) are hidden -- notes that stopped being true and \
+             are kept for the record. Call find_memory again with include_closed: true to see \
+             them."
+        ));
+    }
+    reply
+}
+
+fn walk_notes(db: &MemoryDb, asked: &str, notes: &[Filed], partial: bool) -> String {
     let root = super::vault_path(db);
     if !root.exists() {
         return "There is no vault on this machine yet, so there is nothing filed. It is \
@@ -325,24 +379,24 @@ pub fn walk(db: &MemoryDb, asked: &str) -> String {
     let prefix = as_prefix(asked);
 
     if asked_unfiled {
-        return render_notes(&notes, UNFILED, |note| note.class == UNFILED, partial);
+        return render_notes(notes, UNFILED, |note| note.class == UNFILED, partial);
     }
 
     // No class asked for: the ten classes with what is actually in them. This is a tool
     // reply rather than the prompt's table, so counts are fine here -- see the note at the
     // top of this file about why they are not fine there.
     if prefix.is_empty() {
-        return render_classes(&notes, partial);
+        return render_classes(notes, partial);
     }
 
     // One digit: the divisions in use under that class.
     if prefix.len() == 1 {
-        return render_divisions(&notes, &prefix, partial);
+        return render_divisions(notes, &prefix, partial);
     }
 
     // Two or three: the notes themselves.
     render_notes(
-        &notes,
+        notes,
         &prefix,
         |note| note.class.starts_with(&prefix),
         partial,
@@ -469,10 +523,18 @@ fn render_notes(
         } else {
             format!("[{}] ", note.class)
         };
+        let closed = match &note.closed {
+            None => String::new(),
+            Some(by) if by.is_empty() => " [CLOSED -- no longer true]".to_string(),
+            Some(by) => format!(" [CLOSED -- no longer true, replaced by {by}]"),
+        };
         if note.description.is_empty() {
-            out.push_str(&format!("  {class}{}\n", note.note));
+            out.push_str(&format!("  {class}{}{closed}\n", note.note));
         } else {
-            out.push_str(&format!("  {class}{} — {}\n", note.note, note.description));
+            out.push_str(&format!(
+                "  {class}{} — {}{closed}\n",
+                note.note, note.description
+            ));
         }
     }
 
@@ -512,6 +574,10 @@ impl Tool for FindMemory {
                 "class": {
                     "type": "string",
                     "description": "A class code, one to three digits. \"2\" or \"200\" for everything about machines, \"21\" for one division of it, \"213\" for one section. Omit it for the ten classes and what each holds. \"unfiled\" for notes with no class yet."
+                },
+                "include_closed": {
+                    "type": "boolean",
+                    "description": "Also list notes marked status: closed -- facts that stopped being true and were kept rather than deleted. Off by default, so a walk shows what is true now."
                 }
             }
         })
@@ -525,7 +591,11 @@ impl Tool for FindMemory {
         // No class is a valid call -- it asks for the top of the tree -- so a missing
         // argument is not an error here, unlike every tool that takes a required query.
         let asked = args.get("class").and_then(Value::as_str).unwrap_or("");
-        Ok(Outcome::text(walk(ctx.db, asked)))
+        let include_closed = args
+            .get("include_closed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(Outcome::text(walk(ctx.db, asked, include_closed)))
     }
 
     fn preview(&self, args: &Value) -> String {
@@ -547,6 +617,7 @@ mod tests {
             note: name.to_string(),
             class: class.to_string(),
             description: String::new(),
+            closed: None,
         }
     }
 
@@ -782,6 +853,92 @@ mod tests {
         assert_eq!(project.class, UNFILED);
         assert_eq!(project.description, "Aether1");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note that says `status: closed` is closed; nothing else is. A typo must not hide a
+    /// note that is still true.
+    #[test]
+    fn only_the_word_closed_closes_a_note() {
+        let closed = classify(
+            "---\nclass: 500\nstatus: closed\nclosed-by: [[new-rule]]\n---\n# Old rule\n",
+            "old.md",
+        );
+        assert_eq!(closed.closed.as_deref(), Some("[[new-rule]]"));
+
+        let bare = classify("---\nstatus: Closed\n---\n# Old\n", "bare.md");
+        assert_eq!(bare.closed.as_deref(), Some(""));
+
+        for open in [
+            "status: active",
+            "status: clsoed",
+            "status:",
+            "closed-by: x",
+        ] {
+            let text = format!("---\n{open}\n---\n# Note\n");
+            assert_eq!(classify(&text, "n.md").closed, None, "{open}");
+        }
+        assert_eq!(classify("# No frontmatter\n", "n.md").closed, None);
+    }
+
+    /// The listing names what replaced a closed note, so the reader is pointed at the fact
+    /// that is true now rather than left with a bare tombstone.
+    #[test]
+    fn a_closed_note_says_what_replaced_it() {
+        let mut old = note("500", "old.md");
+        old.closed = Some("new.md".to_string());
+        let mut orphan = note("500", "orphan.md");
+        orphan.closed = Some(String::new());
+        let notes = vec![old, orphan, note("500", "live.md")];
+        let page = render_notes(&notes, "50", |n| n.class.starts_with("50"), false);
+        assert!(
+            page.contains("old.md [CLOSED -- no longer true, replaced by new.md]"),
+            "{page}"
+        );
+        assert!(
+            page.contains("orphan.md [CLOSED -- no longer true]"),
+            "{page}"
+        );
+        assert!(!page.contains("live.md ["), "{page}");
+    }
+
+    /// The prompt must tell the model how to close a note, and still be a constant.
+    #[test]
+    fn the_table_says_how_to_close_a_note() {
+        assert!(class_table().contains("status: closed"));
+        assert!(class_table().len() < 4 * 1024);
+    }
+
+    /// Found by review on this PR: the hidden-note count was taken over the whole vault, so a
+    /// walk of one class could offer a retry that found nothing there.
+    #[test]
+    fn the_hidden_count_is_only_for_the_class_asked_about() {
+        let dir = std::env::temp_dir().join(format!("dewey-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.md"),
+            "---\nclass: 500\nstatus: closed\n---\n# A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.md"),
+            "---\nclass: 100\nstatus: closed\n---\n# B\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("c.md"), "---\nclass: 100\n---\n# C\n").unwrap();
+        let db = MemoryDb::open(dir.join("memory.db")).unwrap();
+        db.set_setting(
+            "vault_path",
+            &serde_json::Value::String(dir.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        let five = walk(&db, "5", false);
+        assert!(five.contains("1 closed note(s) are hidden"), "{five}");
+        let two = walk(&db, "2", false);
+        assert!(!two.contains("closed note(s) are hidden"), "{two}");
+        let top = walk(&db, "", false);
+        assert!(top.contains("2 closed note(s) are hidden"), "{top}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
