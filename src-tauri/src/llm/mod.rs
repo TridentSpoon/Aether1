@@ -2966,12 +2966,14 @@ impl LlmEngine {
         that filled up, and a provider that never said how big its window is. The second is
         the gateway and the first turn before a local probe, and the operator can act on it.
 
-        Four shapes after that, because the operator can act on a different thing in each:
+        Five shapes after that, because the operator can act on a different thing in each:
         the recap was sent and covers the cut, the recap was sent but is a fold or two behind
-        it, the recap is being written and arrives next turn, or there is no local model to
-        write one -- which is the only one of the four they can do something about, so it is
-        the only one that says what. All four name where the exact words are, which is #352's
-        point and does not stop being true. */
+        it, the recap is being written and arrives next turn, journalling is off so there
+        will never be one, or there is no local model to write one. The last two are the ones
+        they can do something about, so they are the ones that say what. The first three name
+        where the exact words are, which is #352's point and does not stop being true -- and
+        the fourth is the one case where there are no exact words to name, which is the whole
+        reason it has to be said differently. */
         let kept_in = match &dropped_turns_in {
             Some(notes) => format!(", kept in full in {notes}"),
             None => String::new(),
@@ -3015,6 +3017,19 @@ impl LlmEngine {
                  message{} short of this cut -- those are in the note above and not in the \
                  summary until the next one is written",
                 if behind == 1 { "" } else { "s" }
+            ))
+        } else if recap_path.is_none() {
+            /* Journalling is off, so there is no recap and no transcript either -- see
+            `recap::note_path`. Driving the fix for that found this line promising a summary
+            that could never arrive, on every turn of every long conversation: the branch
+            below asks whether a *model* is available and nothing asked whether a note was
+            allowed. The one thing the operator can do about it is the one thing this says. */
+            crate::tools::protocol::trace_of(&format!(
+                "{went}, and {} not kept anywhere: \"Keep a dated note of each \
+                 conversation\" is switched off, so neither the transcript nor a summary of \
+                 it is written. Switch it on and the earlier turns will be summarised into \
+                 `{recap_note}` and sent instead of left out",
+                if dropped == 1 { "it is" } else { "they are" }
             ))
         } else if crate::tools::support::any_local_checker().is_some() {
             crate::tools::protocol::trace_of(&format!(
