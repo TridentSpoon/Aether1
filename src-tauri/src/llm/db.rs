@@ -428,6 +428,19 @@ impl MemoryDb {
         Ok(rows)
     }
 
+    /// How many messages one conversation has stored, all of them, however old.
+    ///
+    /// `get_messages` takes a limit and cannot answer this: the rows it leaves behind are
+    /// exactly the ones a turn needs to know about to say honestly how much of the
+    /// conversation it left out. See `HISTORY_ROWS_CEILING`.
+    pub fn count_messages(&self, session_id: &str) -> rusqlite::Result<u32> {
+        self.connect()?.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+    }
+
     pub fn clear_history(&self, session_id: &str) -> rusqlite::Result<()> {
         self.connect()?.execute(
             "DELETE FROM messages WHERE session_id = ?1",
@@ -1763,6 +1776,27 @@ mod tests {
         // A prefix is matched as text, not as a pattern: `_` and `%` mean nothing here.
         assert!(db.list_sessions_in(Some("@m_f/"), 50).unwrap().is_empty());
         assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
+    }
+
+    /// The count is of the whole conversation, not of what a limited read returns -- the
+    /// difference between the two is what a turn has to own up to leaving out.
+    #[test]
+    fn a_conversation_is_counted_past_what_a_turn_reads_back() {
+        let db = temp_db("history_count");
+        for i in 0..45 {
+            db.add_message("c1", "user", &format!("question {i}"))
+                .unwrap();
+        }
+        db.add_message("c2", "user", "somebody else's").unwrap();
+
+        assert_eq!(db.count_messages("c1").unwrap(), 45);
+        assert_eq!(
+            db.get_messages("c1", 40).unwrap().len(),
+            40,
+            "the read is capped and the count is not"
+        );
+        assert_eq!(db.count_messages("c2").unwrap(), 1, "one conversation only");
+        assert_eq!(db.count_messages("never-spoken").unwrap(), 0);
     }
 
     #[test]

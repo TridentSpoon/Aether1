@@ -590,6 +590,13 @@ const HISTORY_ROWS_CEILING: u32 = 40;
 /// against any provider that does not tell this app how big its window is.
 const HISTORY_ROWS_BLIND: u32 = 8;
 
+/// How much the number of left-out messages must grow before the notice is said again.
+///
+/// Doubling: enough that a conversation is not narrated at, few enough that the operator is
+/// never left holding a figure an order of magnitude out of date. A long session hears it
+/// about once per doubling -- four or five times in an afternoon, not once and not thirty.
+const TOLD_CUT_AGAIN_AT: usize = 2;
+
 /// Conversation is never cut to nothing, however tight the window.
 ///
 /// A model given the question alone answers as though the conversation had not happened,
@@ -784,10 +791,15 @@ pub struct LlmEngine {
     /// Conversations that have already been told Auto is sending them off this machine, so
     /// the fuller notice is the first online turn's and not every one's.
     told_going_online: Mutex<std::collections::HashSet<String>>,
-    /// Conversations that have already been told the window is cutting their oldest turns,
-    /// for the same reason: it is true of every turn from then on, and saying it every
-    /// turn would train the operator to stop reading the line.
-    told_history_cut: Mutex<std::collections::HashSet<String>>,
+    /// Conversations that have been told the window is cutting their oldest turns, and the
+    /// figure each was told, for the same reason as the line above: it is true of every turn
+    /// from then on, and saying it every turn would train the operator to stop reading it.
+    ///
+    /// The figure, rather than a bare "told", because the first cut is the smallest one. A
+    /// conversation told that two messages were left out and then quietly carried on without
+    /// forty has been misled by a line that was true when it was said -- so the notice
+    /// returns when the number has doubled. See `TOLD_CUT_AGAIN_AT`.
+    told_history_cut: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -805,7 +817,7 @@ impl LlmEngine {
             reported_missing: Mutex::new(std::collections::HashSet::new()),
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
-            told_history_cut: Mutex::new(std::collections::HashSet::new()),
+            told_history_cut: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -952,16 +964,25 @@ impl LlmEngine {
     /// After a turn on a local model, ask the server what that model is -- once per
     /// endpoint-and-model pair, and never again until one of them changes.
     fn refresh_capability(&self, config: &Config) {
-        if Self::telemetry_mode(config.provider, &config.endpoint) != "local"
-            || config.provider != Provider::Ollama
-        {
+        if Self::telemetry_mode(config.provider, &config.endpoint) != "local" {
             return;
         }
         let key = format!("{}|{}", config.endpoint, config.model_name);
         if matches!(self.capability.lock().unwrap().as_ref(), Some((known, _)) if *known == key) {
             return;
         }
-        if let Some(found) = providers::ollama_capability(&config.endpoint, &config.model_name) {
+        // One probe per server shape. LM Studio's answer comes off its native API rather
+        // than the OpenAI-compatible one the turn itself uses -- see `lmstudio_capability`,
+        // which exists because this arm used to return early for anything but Ollama and
+        // left the conversation budget with no window to measure against.
+        let found = match config.provider {
+            Provider::Ollama => providers::ollama_capability(&config.endpoint, &config.model_name),
+            Provider::LmStudio => {
+                providers::lmstudio_capability(&config.endpoint, &config.model_name)
+            }
+            _ => return,
+        };
+        if let Some(found) = found {
             *self.capability.lock().unwrap() = Some((key, found));
         }
     }
@@ -969,17 +990,23 @@ impl LlmEngine {
     /// How many tokens this turn's model will actually be given, where that is known.
     ///
     /// The same figure the Performance panel shows as the first half of "16k of 256k": the
-    /// window this app asks the server for, not the one the model was built with. `None`
-    /// for a provider that does not say (every cloud one), and on the first turn against a
-    /// local server, because `refresh_capability` runs after a turn rather than before it.
+    /// window this app asks the server for, not the one the model was built with.
+    ///
+    /// A probe first, where the server answers one, and otherwise the floor a provider is
+    /// known to be above (`providers::declared_window`). Still `None` on the first turn
+    /// against a local server, because `refresh_capability` runs after a turn rather than
+    /// before it, and for the gateway, whose window is a property of whatever it forwards
+    /// to. Those are the cases `HISTORY_ROWS_BLIND` is for, and the turn now says so.
     fn window_tokens(&self, config: &Config) -> Option<u64> {
         let key = format!("{}|{}", config.endpoint, config.model_name);
-        self.capability
+        let probed = self
+            .capability
             .lock()
             .unwrap()
             .as_ref()
             .filter(|(known, _)| *known == key)
-            .and_then(|(_, found)| found.window_tokens)
+            .and_then(|(_, found)| found.window_tokens);
+        probed.or_else(|| providers::declared_window(config.provider))
     }
 
     fn load_config(&self) -> Config {
@@ -2480,6 +2507,11 @@ impl LlmEngine {
                 .get_messages(session_id, HISTORY_ROWS_CEILING)
                 .unwrap_or_default(),
         );
+        /* How many rows the conversation really has, which the query above cannot say: it
+        asks for the newest `HISTORY_ROWS_CEILING` and anything older never arrives. Read
+        here so that what the ceiling removes can be counted alongside what the window cuts
+        -- see the `dropped` arithmetic below. */
+        let stored_rows = self.db.count_messages(session_id).unwrap_or(0) as usize;
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
         /* A child's turn follows child-safe rules (`moderation`). The same text for every
@@ -2707,39 +2739,62 @@ impl LlmEngine {
 
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
-        let (history, dropped) = match self.window_tokens(&config) {
+        let (history, dropped, blind) = match self.window_tokens(&config) {
             Some(window) => {
                 let schemas = if tools_on && native_tools_for(&config) {
                     registry.schemas_json()
                 } else {
                     String::new()
                 };
-                history_within_budget(
+                let (kept, dropped) = history_within_budget(
                     history,
                     conversation_budget(window, &system_prompt, prompt, &schemas),
-                )
+                );
+                (kept, dropped, false)
             }
             /* Nothing to budget against, so the rule that applied before a budget existed
-            still does: the newest few rows and no claim about why. */
+            still does: the newest few rows -- but with a count now, because saying nothing
+            was the worse half of this fault. The blind path is reached by the gateway, and
+            on the first turn against a local server before its probe has run. */
             None => {
                 let blind = HISTORY_ROWS_BLIND as usize;
                 let over = history.len().saturating_sub(blind);
-                (history[over..].to_vec(), 0)
+                (history[over..].to_vec(), over, true)
             }
         };
-        /* Said once a conversation, like the going-online line above it and for the same
-        reason: from the turn the window starts cutting, it is true of every turn after. */
-        let cut_trace = if dropped > 0
-            && self
-                .told_history_cut
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string())
-        {
-            crate::tools::protocol::trace_of(&format!(
-                "{dropped} older messages did not fit this model's window and were \
-                 not sent with this one"
-            ))
+        /* Rows older than the ceiling never reached either arm above: `get_messages` was
+        asked for `HISTORY_ROWS_CEILING` and the rest were left in the table. They are as
+        absent from the turn as the ones the budget cut, so they are counted here -- without
+        this, a long conversation was told that four messages had been left out while forty
+        were. */
+        let dropped = dropped + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
+        /* Said when the window first starts cutting, and again whenever the count has
+        doubled -- not every turn, which would train the operator to stop reading the line,
+        and not once, which would leave a two-message notice standing in for forty. */
+        let tell_again = {
+            let mut told = self.told_history_cut.lock().unwrap();
+            match told.get(session_id) {
+                Some(said) if dropped < said.saturating_mul(TOLD_CUT_AGAIN_AT) => false,
+                _ => {
+                    told.insert(session_id.to_string(), dropped);
+                    true
+                }
+            }
+        };
+        let cut_trace = if dropped > 0 && tell_again {
+            crate::tools::protocol::trace_of(&if blind {
+                format!(
+                    "{dropped} older messages were not sent with this one: {} does not say \
+                     how big this model's window is, so the conversation is held to the \
+                     newest {HISTORY_ROWS_BLIND}",
+                    config.provider.key()
+                )
+            } else {
+                format!(
+                    "{dropped} older messages did not fit this model's window and were \
+                     not sent with this one"
+                )
+            })
         } else {
             String::new()
         };
