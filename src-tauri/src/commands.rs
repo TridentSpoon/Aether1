@@ -169,9 +169,13 @@ pub fn generate_response_streamed_with_media(
     // operator can open, edit and keep. Failure is reported here and nowhere else -- a
     // reply that was generated has been generated, and a full disk is not a reason to
     // replace it with an error.
-    if let Err(e) =
-        crate::vault::journal_exchange(engine.db(), &agent_name, &stored_prompt, &stored_reply)
-    {
+    if let Err(e) = crate::vault::journal_exchange(
+        engine.db(),
+        &session_id,
+        &agent_name,
+        &stored_prompt,
+        &stored_reply,
+    ) {
         if crate::vault::journal_enabled(engine.db()) {
             eprintln!("[AETHER1] Could not write the conversation to the vault: {e}");
         }
