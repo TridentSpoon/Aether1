@@ -959,6 +959,7 @@ pub fn journal_enabled(db: &MemoryDb) -> bool {
 /// disk, so a failure to write is reported to the caller and never to the operator mid-reply.
 pub fn journal_exchange(
     db: &MemoryDb,
+    session_id: &str,
     agent_name: &str,
     prompt: &str,
     reply: &str,
@@ -999,8 +1000,22 @@ pub fn journal_exchange(
     if !contents.ends_with('\n') {
         contents.push('\n');
     }
+    /* The one line that says which conversation this entry belongs to. Everything above is
+    organised by day, so without it two chats held in one afternoon are one interleaved
+    transcript and there is nothing in the file that could separate them again. A link and
+    not a marker of our own, because the vault is already a wikilinked folder: this makes
+    the conversation a node in the operator's own graph, and `related_notes` walks it
+    without anything being built for the purpose.
+
+    Left out entirely when there is no chat note to point at -- an entry with no link is
+    merely unlinked, while a link to a note that was never written is a lie the file tells
+    every time it is read. Same rule as `dropped_turns_note`. */
+    let belongs_to = match chat_note(db, &root, session_id, &date) {
+        Some((name, alias)) => format!("\n[[{name}|{alias}]]\n"),
+        None => String::new(),
+    };
     contents.push_str(&format!(
-        "\n## {time}\n\n**You:** {prompt}\n\n**{agent_name}:** {reply}\n"
+        "\n## {time}\n{belongs_to}\n**You:** {prompt}\n\n**{agent_name}:** {reply}\n"
     ));
 
     std::fs::write(&path, contents)
@@ -1008,6 +1023,120 @@ pub fn journal_exchange(
     seal::record(db, &seal_name, "journal");
 
     Ok(seal_name)
+}
+
+/// The note that stands for one conversation, created if it is not there yet, and its name
+/// as a `[[link]]` target with the conversation's title as the alias.
+///
+/// **The name is the minute the conversation started, never its title.** That is the whole
+/// design: a title is something the operator changes, and in a vault a rename breaks every
+/// link into the note, so the identity has to be something that was true once and stays
+/// true. `2026-12-13-0914` is exactly that, and the six characters after it are the
+/// conversation's own key, so two chats begun in the same minute -- by two people in the
+/// house, say -- cannot land in one note.
+///
+/// The title is carried as `[[name|The memory palace]]`. Obsidian shows the alias, the link
+/// resolves on the name, and renaming the conversation costs nothing because no link has to
+/// be rewritten. An entry written today keeps the title the conversation had today, which is
+/// the honest record rather than a stale one.
+///
+/// The target is the **file stem** and not `chats/<name>`, deliberately: `reader::links_in`
+/// resolves by stem, so the link survives the operator moving the note to another folder,
+/// and `related::key_of` notes that a folder-qualified link fails to resolve on Windows
+/// while CI only builds Linux -- a bug class this avoids rather than inherits.
+///
+/// `None` when there is no conversation to name or the note cannot be written, because the
+/// caller leaves the link out entirely in that case. Best-effort for the same reason the
+/// journal is: a conversation that happened is not undone by a note that could not be
+/// saved, and an operator who hand-edited this note has it left alone (`seal::guard`)
+/// without losing the entry that was being written.
+fn chat_note(db: &MemoryDb, root: &Path, session_id: &str, date: &str) -> Option<(String, String)> {
+    let (started, title) = db.conversation_identity(session_id)?;
+    let name = format!("{started}-{}", &sha256_hex(session_id)[..6]);
+
+    let chats = root.join("chats");
+    std::fs::create_dir_all(&chats).ok()?;
+    let path = chats.join(format!("{name}.md"));
+    let seal_name = relative_name(db, &path);
+
+    let existing = std::fs::read_to_string(&path).ok();
+    /* The note's own body is written once and then left alone. Rewriting the heading every
+    time the operator renames the conversation would mean the app editing a file it has
+    handed over, and the heading is the one line they are most likely to have reworded
+    themselves. The link alias carries the current title instead, so nothing here needs to
+    change for a rename to show up. */
+    let mut contents = existing.clone().unwrap_or_else(|| {
+        /* `started` is the name, so it is written for a machine; the sentence a person
+        reads gets the same instant spelled the way they would say it. */
+        let began = begun_in_words(&started);
+        format!(
+            "---\nclass: 600\ndescription: The conversation \"{title}\", begun {began}\n---\n\
+             # {title}\n\nOne note for one conversation, so a day's chats can be told apart \
+             and linked to what they were about. The days it ran over are below; link it to \
+             the notes it touched, rename it, or delete it freely.\n\n## Days it ran over\n\n"
+        )
+    });
+
+    /* The day this exchange is being written into, listed once however many exchanges the
+    conversation has today. By stem for the same reason as above. */
+    let day = format!("- [[{date}]]\n");
+    if !contents.contains(&day) {
+        if !contents.ends_with('\n') {
+            contents.push('\n');
+        }
+        contents.push_str(&day);
+    } else if existing.is_some() {
+        /* Nothing to add, so nothing is written -- which also means a note the operator
+        edited by hand is not refused by the seal on every later exchange of the same day. */
+        return Some((name, alias_for(&title)));
+    }
+
+    seal::guard(db, &seal_name).ok()?;
+    std::fs::write(&path, contents).ok()?;
+    seal::record(db, &seal_name, "journal");
+    Some((name, alias_for(&title)))
+}
+
+/// `2026-12-13-0914` read back as `2026-12-13 at 09:14`, for the one line of prose in the
+/// note that a person reads.
+///
+/// Falls back to the name as it stands rather than guessing at a date it cannot parse: this
+/// is a sentence in the operator's own file, and a wrong date in it would be read as fact.
+fn begun_in_words(started: &str) -> String {
+    match started.rsplit_once('-') {
+        Some((date, hhmm)) if hhmm.len() == 4 && hhmm.chars().all(|c| c.is_ascii_digit()) => {
+            format!("{date} at {}:{}", &hhmm[..2], &hhmm[2..])
+        }
+        _ => started.to_string(),
+    }
+}
+
+/// A conversation's title made safe to put after the `|` in a `[[link|alias]]`.
+///
+/// The title is whatever the operator typed, and when they have not named the conversation
+/// it is the first line of their first message -- so it can hold anything, including the
+/// three characters that end a link early. `]]` in a title would close the link mid-word and
+/// leave the rest of it as text in their note, and a `|` would split the alias again; `[` is
+/// taken out with them so a title cannot open a link of its own either. The anchor character
+/// goes too, now that `links_in` reads it as "jump to this heading".
+///
+/// Taken out rather than escaped, because wikilink syntax has no escape and a half-escaped
+/// link is harder to read than a title missing a bracket.
+fn alias_for(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | '|' | '#' => ' ',
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        "untitled conversation".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Which note today's exchange is appended to.
@@ -1194,6 +1323,138 @@ mod tests {
         )
         .unwrap();
         (db, dir.join("vault"))
+    }
+
+    /// A conversation that exists, so `conversation_identity` has something to answer with.
+    /// The journal link is left out when there is no conversation to name, so a test about
+    /// the link has to put one in the database first.
+    fn a_conversation(db: &MemoryDb, session_id: &str, said: &str) {
+        db.add_message(session_id, "user", said).unwrap();
+    }
+
+    /// Two conversations in one day are told apart in the record, which is the whole point
+    /// of the change: before it, a day note was one interleaved transcript with nothing in
+    /// the file that could separate it again.
+    #[test]
+    fn two_chats_in_a_day_each_link_their_own_note() {
+        let (db, root) = fixture("chatlink");
+        ensure(&db).unwrap();
+
+        a_conversation(&db, "morning", "about the memory palace");
+        a_conversation(&db, "evening", "about the office laptop");
+        let day = journal_exchange(&db, "morning", "HALCY", "q one", "a one").unwrap();
+        let same_day = journal_exchange(&db, "evening", "HALCY", "q two", "a two").unwrap();
+        assert_eq!(day, same_day, "one note for the day, as before");
+
+        let written = std::fs::read_to_string(root.join(&day)).unwrap();
+        let links = reader::links_in(&written);
+        assert_eq!(links.len(), 2, "one link per entry: {written}");
+        assert_ne!(links[0], links[1], "and not the same conversation twice");
+
+        /* The alias is what the operator reads, and it is the title the conversation had
+        when the entry was written. */
+        assert!(
+            written.contains("|about the memory palace]]"),
+            "the title is carried as the alias: {written}"
+        );
+
+        for link in &links {
+            assert!(
+                root.join("chats").join(format!("{link}.md")).exists(),
+                "{link} is linked, so it has to be there"
+            );
+        }
+    }
+
+    /// The name is the minute it began and never the title, so renaming a conversation
+    /// cannot break a link that was already written.
+    #[test]
+    fn renaming_a_conversation_moves_no_note_and_breaks_no_link() {
+        let (db, root) = fixture("chatrename");
+        ensure(&db).unwrap();
+        a_conversation(&db, "s", "first line becomes the title");
+
+        let day = journal_exchange(&db, "s", "HALCY", "q", "a").unwrap();
+        let before = reader::links_in(&std::fs::read_to_string(root.join(&day)).unwrap());
+
+        db.set_session_title("s", "A name I chose later").unwrap();
+        let day = journal_exchange(&db, "s", "HALCY", "q again", "a again").unwrap();
+        let written = std::fs::read_to_string(root.join(&day)).unwrap();
+        let after = reader::links_in(&written);
+
+        assert_eq!(after[0], after[1], "the target did not move: {written}");
+        assert_eq!(before[0], after[0]);
+        assert!(
+            written.contains("|A name I chose later]]"),
+            "the new title shows, as an alias: {written}"
+        );
+        assert!(
+            root.join("chats").join(format!("{}.md", after[0])).exists(),
+            "and the note is still the one that was always there"
+        );
+    }
+
+    /// Every link in a day note resolves to a real note, which is the property that makes
+    /// the graph worth having -- and the one `[[chats/...]]` would have broken on Windows
+    /// while CI, being Linux, said nothing.
+    #[test]
+    fn the_link_written_into_a_day_note_resolves_by_stem() {
+        let (db, root) = fixture("chatresolve");
+        ensure(&db).unwrap();
+        a_conversation(&db, "s", "what is eating my disk");
+        let day = journal_exchange(&db, "s", "HALCY", "q", "a").unwrap();
+
+        let written = std::fs::read_to_string(root.join(&day)).unwrap();
+        let targets = reader::links_in(&written);
+        assert!(
+            !targets[0].contains('/'),
+            "a stem, not a path: {:?}",
+            targets
+        );
+
+        let notes: Vec<String> = reader::notes(&db).into_iter().map(|n| n.name).collect();
+        let resolved = reader::resolve_links(&targets, &notes);
+        assert!(
+            resolved.iter().all(|l| l.note.is_some()),
+            "every link lands on a note: {resolved:?}"
+        );
+    }
+
+    /// A title is operator text and can hold the characters that end a link. One that did
+    /// would close the link early and spill the rest into the note as prose.
+    #[test]
+    fn a_title_cannot_break_out_of_the_link_it_sits_in() {
+        assert_eq!(
+            alias_for("why does [[profile]] | fail?"),
+            "why does profile fail?"
+        );
+        assert_eq!(alias_for("a\nb"), "a b");
+        assert_eq!(alias_for("  "), "untitled conversation");
+        assert_eq!(alias_for("#1 problem"), "1 problem");
+    }
+
+    /// The name is for the machine; the sentence is for the operator.
+    #[test]
+    fn the_note_says_when_it_began_the_way_a_person_would() {
+        assert_eq!(begun_in_words("2026-12-13-0914"), "2026-12-13 at 09:14");
+        assert_eq!(begun_in_words("unknown-date-????"), "unknown-date-????");
+    }
+
+    /// With no conversation to name there is simply no link -- not a link to a note that
+    /// was never written. Same rule as `dropped_turns_note`, and the #236 fault in small.
+    #[test]
+    fn an_entry_with_no_conversation_carries_no_link_at_all() {
+        let (db, root) = fixture("chatnone");
+        ensure(&db).unwrap();
+
+        let day = journal_exchange(&db, "never-stored", "HALCY", "q", "a").unwrap();
+        let written = std::fs::read_to_string(root.join(&day)).unwrap();
+        assert!(
+            reader::links_in(&written).is_empty(),
+            "nothing to point at, so nothing is pointed at: {written}"
+        );
+        assert!(written.contains("**You:** q"), "the entry is still written");
+        assert!(!root.join("chats").exists(), "and no empty chats folder");
     }
 
     /// Clears whatever a save in these tests stashed, so a run does not leave files in the
@@ -1543,7 +1804,7 @@ mod tests {
         let (db, root) = fixture("journal-class");
         ensure(&db).unwrap();
 
-        let name = journal_exchange(&db, "HALCY", "a question", "an answer").unwrap();
+        let name = journal_exchange(&db, "a-chat", "HALCY", "a question", "an answer").unwrap();
         let written = std::fs::read_to_string(root.join(&name)).unwrap();
         let filed = dewey::classify(&written, &name);
         assert_eq!(filed.class, "600", "{written}");
@@ -1555,7 +1816,14 @@ mod tests {
         let (db, _root) = fixture("dropped-pointer");
         ensure(&db).unwrap();
         let (today, _) = db.local_now();
-        journal_exchange(&db, "HALCY", "the first question", "the first answer").unwrap();
+        journal_exchange(
+            &db,
+            "a-chat",
+            "HALCY",
+            "the first question",
+            "the first answer",
+        )
+        .unwrap();
 
         let stamps = vec![format!("{today} 09:14:02")];
         let notes = dropped_turns_note(&db, &stamps).expect("a note for today exists");
@@ -1632,7 +1900,7 @@ mod tests {
         let (db, root) = fixture("dropped-days");
         ensure(&db).unwrap();
         let (today, _) = db.local_now();
-        journal_exchange(&db, "HALCY", "q", "a").unwrap();
+        journal_exchange(&db, "a-chat", "HALCY", "q", "a").unwrap();
         // A note for a day this fixture did not live through, written directly.
         std::fs::write(root.join("daily/2026-01-02.md"), "# 2026-01-02\n").unwrap();
 
@@ -1657,7 +1925,7 @@ mod tests {
         // No day note written yet.
         assert!(dropped_turns_note(&db, &[format!("{today} 09:00:00")]).is_none());
 
-        journal_exchange(&db, "HALCY", "q", "a").unwrap();
+        journal_exchange(&db, "a-chat", "HALCY", "q", "a").unwrap();
         // A date with no note of its own.
         assert!(dropped_turns_note(&db, &["2019-05-05 09:00:00".to_string()]).is_none());
         // Something that is not a timestamp at all is skipped, not guessed at.
@@ -1678,6 +1946,7 @@ mod tests {
 
         let name = journal_exchange(
             &db,
+            "a-chat",
             "HALCY",
             "what is eating my disk?",
             "Your cache is 40GB.",
@@ -1701,8 +1970,10 @@ mod tests {
         let (db, root) = fixture("journal_append");
         ensure(&db).unwrap();
 
-        let first = journal_exchange(&db, "HALCY", "first question", "first answer").unwrap();
-        let second = journal_exchange(&db, "HALCY", "second question", "second answer").unwrap();
+        let first =
+            journal_exchange(&db, "a-chat", "HALCY", "first question", "first answer").unwrap();
+        let second =
+            journal_exchange(&db, "a-chat", "HALCY", "second question", "second answer").unwrap();
         assert_eq!(first, second, "the same day is the same note");
 
         let written = std::fs::read_to_string(root.join(&second)).unwrap();
@@ -1719,7 +1990,7 @@ mod tests {
         db.set_setting(JOURNAL_SETTING, &serde_json::json!(false))
             .unwrap();
 
-        assert!(journal_exchange(&db, "HALCY", "a question", "an answer").is_err());
+        assert!(journal_exchange(&db, "a-chat", "HALCY", "a question", "an answer").is_err());
         let daily = root.join("daily");
         let count = std::fs::read_dir(&daily).map(|d| d.count()).unwrap_or(0);
         assert_eq!(count, 0, "nothing was filed");
@@ -1733,7 +2004,7 @@ mod tests {
         ensure(&db).unwrap();
 
         let huge = "x".repeat(20_000);
-        let name = journal_exchange(&db, "HALCY", "go on", &huge).unwrap();
+        let name = journal_exchange(&db, "a-chat", "HALCY", "go on", &huge).unwrap();
         let written = std::fs::read_to_string(root.join(&name)).unwrap();
         assert!(written.contains(&huge), "the reply is there word for word");
         assert!(!written.contains('…'), "and nothing was cut: {name}");
@@ -1751,7 +2022,7 @@ mod tests {
         let chunk = "y".repeat(64 * 1024);
         let mut names = Vec::new();
         for _ in 0..8 {
-            names.push(journal_exchange(&db, "HALCY", "go on", &chunk).unwrap());
+            names.push(journal_exchange(&db, "a-chat", "HALCY", "go on", &chunk).unwrap());
         }
 
         let first = &names[0];

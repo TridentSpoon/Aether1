@@ -91,7 +91,7 @@ pub struct NoteView {
 /// a vault, and quietly dropping it would hide the fact that something is missing.
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct Link {
-    /// What the link says, with any `|alias` already removed.
+    /// Which note the link names, with any `#heading` and `|alias` already removed.
     pub target: String,
     /// The note it resolves to, or nothing when no note has that name.
     pub note: Option<String>,
@@ -305,11 +305,22 @@ pub fn graph(db: &MemoryDb) -> Graph {
     }
 }
 
-/// Every `[[wiki link]]` in a note, in order, with any `|alias` removed.
+/// Every `[[wiki link]]` in a note, in order, reduced to the note it names.
 ///
 /// A deliberately small parser rather than a markdown library: the whole of the syntax this
 /// needs to understand is two brackets, and pulling in a parser would mean inheriting its
 /// opinions about everything else in the file.
+///
+/// Obsidian writes a link as `[[note#heading|what to show]]`, and both of those tails are
+/// about where to land and what to read, not about which note is meant -- so both come off
+/// here, in the one function the backlinks pane and the graph index both call. It has to be
+/// this function and not each of them: `related::link_targets` carries a warning that its
+/// rule must keep agreeing with `resolve_links`, and one rule in two places is the fault
+/// Codex found in the Dewey notation.
+///
+/// `[[#a heading]]` names no note at all -- it is a jump inside the note doing the linking
+/// -- and comes out empty, which is already dropped below. That is right rather than
+/// convenient: a note is not connected to itself.
 pub(super) fn links_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -325,7 +336,8 @@ pub(super) fn links_in(text: &str) -> Vec<String> {
             rest = after;
             continue;
         }
-        let target = inner.split('|').next().unwrap_or("").trim();
+        let named = inner.split('|').next().unwrap_or("");
+        let target = named.split('#').next().unwrap_or("").trim();
         if !target.is_empty() {
             out.push(target.to_string());
         }
@@ -447,6 +459,33 @@ mod tests {
         let notes = vec!["profile.md".to_string(), "machine.md".to_string()];
         let resolved = resolve_links(&found, &notes);
         assert_eq!(resolved.len(), 2, "the repeat collapses: {resolved:?}");
+    }
+
+    /// A link into a heading still names a note, and resolves to it.
+    ///
+    /// Written as a resolution test and not only a parsing one, because the fault this
+    /// fixes was invisible at the parser: `[[daily/2026-12-13#09:14]]` came out whole,
+    /// looked like a note name, and then matched nothing -- so a conversation pointed at
+    /// one of its own entries silently had no link at all.
+    #[test]
+    fn a_link_into_a_heading_still_points_at_the_note() {
+        let found = links_in(
+            "[[2026-12-13#09:14]] and [[2026-12-13#09:14|what I asked]] and [[#just here]]",
+        );
+        assert_eq!(
+            found,
+            vec!["2026-12-13", "2026-12-13"],
+            "the anchor comes off, and a jump inside this same note is not a link out"
+        );
+
+        let notes = vec!["daily/2026-12-13.md".to_string()];
+        let resolved = resolve_links(&found, &notes);
+        assert_eq!(
+            resolved.len(),
+            1,
+            "both spellings reach it once: {resolved:?}"
+        );
+        assert_eq!(resolved[0].note.as_deref(), Some("daily/2026-12-13.md"));
     }
 
     /// The security boundary, stated as a test rather than left to the shape of the code.

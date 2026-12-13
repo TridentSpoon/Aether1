@@ -799,7 +799,7 @@ mod tests {
         )
         .unwrap();
 
-        let refused = super::super::journal_exchange(&db, "Aurora", "hi", "hello");
+        let refused = super::super::journal_exchange(&db, "s1", "Aurora", "hi", "hello");
         assert!(refused.is_err(), "the journal does not build on it");
         assert_eq!(check(&db, &format!("daily/{date}.md")), State::New);
     }

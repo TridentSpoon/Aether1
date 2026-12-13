@@ -911,6 +911,51 @@ impl MemoryDb {
             .flatten()
     }
 
+    /// What a conversation is called and when it began, for the note that stands for it in
+    /// the vault.
+    ///
+    /// `started` is the local date and minute of its **first** message, taken from
+    /// `MIN(timestamp)` over the transcript rather than from `sessions.created`: a session
+    /// row is created by naming a conversation and may not exist at all, while a
+    /// conversation that has anything in it always has a first message. Converted with the
+    /// same `'localtime'` call `local_now` uses, because the name this ends up in sits
+    /// beside day notes that `local_now` named, and two clocks would put them a day apart.
+    ///
+    /// The title is the operator's own when they have set one and the first line of what
+    /// they said otherwise -- the same rule, and the same `summarise`, as the history list,
+    /// so the name of a conversation does not depend on where it is being read.
+    ///
+    /// `None` when the conversation has no messages, which is the honest answer: it is not
+    /// a conversation yet.
+    pub fn conversation_identity(&self, session_id: &str) -> Option<(String, String)> {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT strftime('%Y-%m-%d-%H%M', MIN(m.timestamp), 'localtime'), \
+                            s.title, \
+                            ( SELECT text FROM messages f \
+                              WHERE f.session_id = ?1 AND f.sender = 'user' \
+                              ORDER BY f.id LIMIT 1 ) \
+                     FROM messages m \
+                     LEFT JOIN sessions s ON s.id = ?1 \
+                     WHERE m.session_id = ?1",
+                    params![session_id],
+                    |row| {
+                        let started: Option<String> = row.get(0)?;
+                        let title: Option<String> = row.get(1)?;
+                        let first: Option<String> = row.get(2)?;
+                        let title = match title {
+                            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                            _ => summarise(first.as_deref().unwrap_or("")),
+                        };
+                        Ok(started.map(|s| (s, title)))
+                    },
+                )
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn local_now(&self) -> (String, String) {
         self.connect()
             .and_then(|conn| {
