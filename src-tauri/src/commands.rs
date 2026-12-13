@@ -821,9 +821,11 @@ pub fn delete_session(engine: &LlmEngine, session_id: String) -> Result<(), Stri
     if session_id == DEFAULT_SESSION {
         return Err("The first conversation can be cleared, but not deleted".to_string());
     }
+    let session_id = crate::spaces::current().storage_key(&session_id);
+    forget_recap(engine, &session_id);
     engine
         .db()
-        .delete_session(&crate::spaces::current().storage_key(&session_id))
+        .delete_session(&session_id)
         .map_err(|e| e.to_string())
 }
 
@@ -841,10 +843,39 @@ pub fn get_messages(
 
 pub fn clear_messages(engine: &LlmEngine, session_id: Option<String>) -> Result<(), String> {
     let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    forget_recap(engine, &session_id);
     engine
         .db()
         .clear_history(&session_id)
         .map_err(|e| e.to_string())
+}
+
+/// Deletes a conversation's recap note, if it has one.
+///
+/// **Clearing a conversation has to clear its summary too, and review caught that it did
+/// not.** `llm::recap` keeps what the dropped part of a long conversation said in
+/// `recap/<session>.md`, and the note is keyed on the conversation id -- which the app
+/// reuses, because "default" is the conversation every session-unaware caller lands in and
+/// cannot be deleted at all. So without this, somebody who cleared a long conversation got
+/// an empty transcript on screen and a summary of everything they had just cleared sent to
+/// the model on their very next question. Deleting the rows and leaving the summary is not
+/// a partial delete, it is the wrong one: the operator asked for the conversation to be
+/// gone, and the summary is the one copy of it that was still being read back to them.
+///
+/// `daily/` is untouched, and that is the same answer as everywhere else: it is the
+/// verbatim archive the operator asked for, written by a setting they gave once, and it is
+/// their folder to empty. The difference is that nothing sends a day note to a model
+/// unasked, where the recap goes out every turn.
+///
+/// Failure is swallowed on purpose. A note that cannot be removed -- a vault on a disk that
+/// has gone away, a file the operator has made read-only -- must not make clearing a
+/// conversation fail, because the rows are the thing they asked to be rid of. It is written
+/// before the rows go, so the one ordering that can be wrong is a cleared summary with the
+/// conversation still there, which the next question simply re-folds.
+fn forget_recap(engine: &LlmEngine, storage_key: &str) {
+    if let Some(path) = llm::recap_note_path(engine.db(), storage_key) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Throws away the model-speed scoreboard.
@@ -1910,10 +1941,25 @@ pub fn save_connectors(
                 } else {
                     "not checked yet".to_string()
                 };
+                // What the server said about itself belongs to the program it said it
+                // about, and so does the revision it was found speaking: a page cannot set
+                // either, and a different program starts again from not knowing.
+                if same_program {
+                    incoming.protocol = old.protocol.clone();
+                    incoming.reported_name = old.reported_name.clone();
+                    incoming.reported_version = old.reported_version.clone();
+                } else {
+                    incoming.protocol = String::new();
+                    incoming.reported_name = String::new();
+                    incoming.reported_version = String::new();
+                }
             } else {
                 incoming.tools = Vec::new();
                 incoming.allowed = Vec::new();
                 incoming.status = "not checked yet".to_string();
+                incoming.protocol = String::new();
+                incoming.reported_name = String::new();
+                incoming.reported_version = String::new();
             }
             incoming
         })
@@ -2122,6 +2168,45 @@ pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Val
         "result": result,
         "session_id": null,
         "answered_in": whose,
+    }))
+}
+
+/// Records the operator's answer to a question the companion asked them.
+///
+/// Only the conversation the question was asked in can answer it, and nobody else -- not
+/// even someone who may approve things. Approving is a decision about the machine and an
+/// admin can make it for a member; an answer is the member's own words, and a question
+/// put to Millie in Millie's conversation is not one the owner may answer *as* her. (Anyone
+/// who could see it can still decline it, as with any card.) The same check
+/// `resume_after_action` makes, made first, so a refused answer saves nothing.
+///
+/// The model is handed the answer by `resume_after_action` -- the caller does that once this
+/// returns, exactly as it does after an approval.
+pub fn answer_question(
+    engine: &LlmEngine,
+    id: i64,
+    answer: &str,
+    answerer: &str,
+) -> Result<Value, String> {
+    let record = engine
+        .db()
+        .get_action(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no action {id}"))?;
+    let Some(key) = record.session_id else {
+        return Err("that question was not asked in a conversation".to_string());
+    };
+    let mine = crate::spaces::current();
+    if crate::spaces::Space::of_key(&key) != mine {
+        return Err(
+            "that question was put to somebody else, so only they can answer it".to_string(),
+        );
+    }
+    let result = tools::consent::answer(engine.db(), id, answer, answerer)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "result": result,
+        "session_id": mine.client_id(&key),
     }))
 }
 
@@ -4307,6 +4392,36 @@ mod tests {
         LlmEngine::new(llm::MemoryDb::open(path).unwrap())
     }
 
+    /// Clearing a conversation takes its recap with it.
+    ///
+    /// Found by review, and the shape of the fault is why it matters: conversation ids are
+    /// reused -- "default" cannot even be deleted -- so without this, somebody who cleared
+    /// a long conversation got an empty transcript on screen and a summary of everything
+    /// they had just cleared sent to the model on their next question. The one copy of the
+    /// conversation still being read back to them was the one the clear left behind.
+    #[test]
+    fn clearing_a_conversation_removes_its_recap() {
+        let engine = resume_engine("clear_recap");
+        let dir = std::env::temp_dir().join(format!("aether1_clear_recap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine
+            .db()
+            .set_setting(
+                "vault_path",
+                &serde_json::Value::String(dir.to_string_lossy().to_string()),
+            )
+            .unwrap();
+        let path = llm::recap_note_path(engine.db(), "default").expect("a recap path");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\ncovers: 4\n---\n\nWhat they said earlier.\n").unwrap();
+        engine.db().add_message("default", "user", "hello").unwrap();
+
+        clear_messages(&engine, None).expect("clear");
+
+        assert!(!path.exists(), "the recap goes with the rows it summarised");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_save_writes_only_what_the_settings_pane_sends() {
         let engine = resume_engine("pane_keys");
@@ -4857,6 +4972,139 @@ mod tests {
         assert_eq!(turn.steps.len(), 2, "{turn:?}");
         let refusal = step_outcome(&turn.steps[1]).expect_err("a declined step is not a result");
         assert!(refusal.contains("declined"), "{refusal}");
+    }
+
+    /// Puts a question to the operator the way the tool loop does.
+    fn ask(engine: &LlmEngine, session: &str, args: serde_json::Value) -> (String, i64) {
+        let ctx = tools::ToolContext::new(engine.db()).in_session(Some(session));
+        let told = tools::run(tools::registry(), &ctx, "ask_operator", &args).unwrap();
+        let id = engine.db().pending_actions().unwrap().last().unwrap().id;
+        (told, id)
+    }
+
+    /// The whole shape: the model asks, the operator is shown a question (not an approval),
+    /// the answer is recorded as the proposal's result and handed back as a model turn
+    /// stored in the asking conversation.
+    #[test]
+    fn a_question_is_asked_answered_and_handed_back() {
+        let engine = resume_engine("ask_flow");
+        engine.add_message("sess-q", "user", "Add Rachel's birthday");
+        let (told, id) = ask(
+            &engine,
+            "sess-q",
+            serde_json::json!({"question": "Which Rachel?", "options": ["Rachel Green", "Rachel Berry"]}),
+        );
+        assert!(told.starts_with(&format!("ASKED (id {id})")), "{told}");
+        assert!(told.contains("Do not guess"), "{told}");
+        let waiting = pending_actions(&engine);
+        assert_eq!(
+            waiting[0].preview.as_deref(),
+            Some("Ask: Which Rachel? [Rachel Green / Rachel Berry]")
+        );
+        assert_eq!(waiting[0].always_allowable, Some(false));
+
+        let done = answer_question(&engine, id, "rachel berry", "the owner").unwrap();
+        assert_eq!(done["result"], "The operator answered: Rachel Berry");
+        assert_eq!(done["session_id"], "sess-q");
+        let row = engine.db().get_action(id).unwrap().unwrap();
+        assert_eq!(row.status, llm::ActionStatus::Executed);
+        assert_eq!(row.approved_by.as_deref(), Some("the owner"));
+
+        let value = resume_after_action(&engine, id, &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(
+            !value["reply"].as_str().unwrap_or_default().is_empty(),
+            "{value}"
+        );
+        assert!(engine
+            .db()
+            .get_messages("sess-q", 8)
+            .unwrap()
+            .iter()
+            .any(|m| m.sender != "user"));
+    }
+
+    /// LangGraph's point, kept: an answer that does not fit saves nothing, and the question
+    /// can be answered again.
+    #[test]
+    fn an_answer_that_does_not_fit_saves_nothing_and_leaves_the_question_open() {
+        let engine = resume_engine("ask_refused");
+        let (_, id) = ask(
+            &engine,
+            "sess-r2",
+            serde_json::json!({"question": "Which?", "options": ["a", "b"]}),
+        );
+        assert!(answer_question(&engine, id, "c", "x").is_err());
+        assert!(answer_question(&engine, id, "  ", "x").is_err());
+        let row = engine.db().get_action(id).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            llm::ActionStatus::Proposed,
+            "a refusal must not claim the card"
+        );
+        assert!(answer_question(&engine, id, "b", "x").is_ok());
+        assert!(
+            answer_question(&engine, id, "a", "x").is_err(),
+            "a second answer must not overwrite the first"
+        );
+    }
+
+    /// A question put to one conversation is that conversation's to answer -- not an
+    /// approver's, because an answer is the speaker's own words.
+    #[test]
+    fn a_question_in_somebody_elses_conversation_is_not_yours_to_answer() {
+        let engine = resume_engine("ask_theirs");
+        let (_, id) = ask(
+            &engine,
+            "@millie/sess",
+            serde_json::json!({"question": "What should I call this room?"}),
+        );
+        let refused = answer_question(&engine, id, "the den", "the owner").unwrap_err();
+        assert!(refused.contains("somebody else"), "{refused}");
+        assert_eq!(
+            engine.db().get_action(id).unwrap().unwrap().status,
+            llm::ActionStatus::Proposed
+        );
+    }
+
+    /// Only questions are answered this way: the route must not become a way to approve
+    /// anything else with a typed word.
+    #[test]
+    fn only_a_question_can_be_answered_this_way() {
+        let engine = resume_engine("ask_only");
+        let id = engine
+            .db()
+            .log_action(
+                "write_note",
+                &serde_json::json!({"note": "a.md", "content": "x"}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-o"),
+            )
+            .unwrap();
+        let refused = answer_question(&engine, id, "yes", "x").unwrap_err();
+        assert!(refused.contains("not a question"), "{refused}");
+        assert_eq!(
+            engine.db().get_action(id).unwrap().unwrap().status,
+            llm::ActionStatus::Proposed
+        );
+    }
+
+    /// A malformed question is a message back to the model, not a card in front of the
+    /// operator.
+    #[test]
+    fn a_malformed_question_never_reaches_the_operator() {
+        let engine = resume_engine("ask_malformed");
+        let ctx = tools::ToolContext::new(engine.db()).in_session(Some("sess-m2"));
+        let err = tools::run(
+            tools::registry(),
+            &ctx,
+            "ask_operator",
+            &serde_json::json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        assert!(engine.db().pending_actions().unwrap().is_empty());
     }
 
     /// A tool the crash caught in the middle is handed over as unknown -- not as success,

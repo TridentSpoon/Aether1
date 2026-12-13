@@ -134,7 +134,9 @@ fn starter_index(agent_name: &str) -> String {
          - [[memories]] — things the operator asked to be remembered, newest last.\n\
          - `projects/` — one note per project, linked from here as they are created.\n\
          - `daily/` — what happened on a given day.\n\
-         - `archive/` — notes that stopped being true, kept rather than deleted.\n\n\
+         - `archive/` — notes that stopped being true, kept rather than deleted.\n\
+         - `recap/` — one note per conversation, summarising the part of it that no longer \
+         fits the model's context window. Written by the companion, edit them freely.\n\n\
          ## Which notes for which question\n\n\
          | When the question is about | Read |\n\
          | --- | --- |\n\
@@ -201,7 +203,9 @@ const STARTER_GOALS: &str =
 /// has to be safe or nobody will point this at one.
 pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
     let root = vault_path(db);
-    for dir in ["", "projects", "daily", "archive"] {
+    // `recap/` is here, empty, rather than made on first use, so the index below never
+    // names a folder that is not there. See `llm::recap`.
+    for dir in ["", "projects", "daily", "archive", crate::llm::recap_dir()] {
         let path = if dir.is_empty() {
             root.clone()
         } else {
@@ -1545,6 +1549,24 @@ mod tests {
         assert!(is_core_note("goals.md"), "it is one of the always-loaded");
         assert!(prime(&db).contains("--- goals.md ---"));
         assert!(primed_notes(&db).iter().any(|n| n == "goals.md"));
+    }
+
+    /// `recap/` is made with the rest of the folders, and the index names it. The two go
+    /// together: an index that names a folder which is not there sends the operator looking
+    /// for something they cannot find, and a folder nothing names is a mystery in their own
+    /// vault. Priming it is forbidden separately -- `scripts/check_recap_not_primed.sh`.
+    #[test]
+    fn the_recap_folder_is_made_and_named_but_never_primed() {
+        let (db, root) = fixture("recap_folder");
+        ensure(&db).unwrap();
+        let dir = crate::llm::recap_dir();
+        assert!(root.join(dir).is_dir(), "ensure makes {dir}/");
+        let index = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
+        assert!(index.contains(&format!("`{dir}/`")), "the index names it");
+        assert!(
+            !ALWAYS_LOADED.iter().any(|name| name.contains(dir)),
+            "and it is not loaded into every prompt"
+        );
     }
 
     /// An empty goals note instructs the model about nothing.

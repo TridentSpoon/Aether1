@@ -587,6 +587,14 @@ pub fn command(
             for (key, value) in passthrough_env() {
                 cmd.env(key, value);
             }
+            // A system-only box has no `$HOME` in it: the operator's home is not bound, so
+            // the variable passed through above names a path the program cannot see. A
+            // server that keeps its state under `$HOME`, as most do, would then fail or
+            // write nowhere. Pointed at the folder it was given instead -- the one writable
+            // place -- which is where such a server should be keeping it anyway.
+            if access.system_only {
+                cmd.env("HOME", root);
+            }
             // Both spellings, because build tools are split on which they read.
             if !matches!(net, Net::None) {
                 let proxy = format!("http://127.0.0.1:{}", crate::code_proxy::RELAY_PORT);
@@ -1235,6 +1243,40 @@ mod tests {
         );
         // No way out.
         assert!(args.iter().any(|a| a == "--unshare-net"), "{joined}");
+    }
+
+    /// `$HOME` passed through names the operator's home, which a connector's box does not
+    /// contain; a server that keeps its state there would write nowhere. It is pointed at the
+    /// folder the connector was given instead, and a box that is not system-only keeps the
+    /// operator's own value.
+    #[test]
+    fn a_connector_is_told_its_own_folder_is_home() {
+        let sandbox = Sandbox::Bubblewrap {
+            bwrap: PathBuf::from("/usr/bin/bwrap"),
+            can_unshare_net: true,
+        };
+        let home_of = |access: &Access| {
+            let cmd = command(
+                &sandbox,
+                "python3",
+                &[],
+                Path::new("/data/weather"),
+                Path::new("/data/weather"),
+                &Bridges::net_only(Net::None),
+                access,
+            );
+            cmd.get_envs()
+                .find(|(k, _)| *k == "HOME")
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            home_of(&Access::system_only(true)).as_deref(),
+            Some("/data/weather")
+        );
+        assert_ne!(
+            home_of(&Access::project_only()).as_deref(),
+            Some("/data/weather")
+        );
     }
 
     /// The ordinary box is untouched by the one above.
