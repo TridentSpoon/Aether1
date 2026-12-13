@@ -138,6 +138,30 @@ impl TermScore {
     }
 }
 
+/// Whether `text` (already lowercased) contains `term` as a word of its own.
+///
+/// **Not `contains`.** A plain substring test answered "what car do I drive" with INDEX.md,
+/// because `car` is inside "carries" -- found by driving the CrewAI review on 2026-12-12. A
+/// hit like that is worse than none: the zero-hit path tells the model the vault may simply
+/// not have the answer, and a false hit stands in front of that line with a note that is
+/// about something else. Words are split the same way `terms` splits the query, so a
+/// hyphenated filename still matches a spaced query.
+///
+/// A plural is the same word -- "car" finds "cars", and "cars" finds "car" -- because
+/// writing about one thing in the plural is ordinary. Nothing else is stemmed: a word that
+/// only *starts* with the term is a different word.
+fn has_word(text: &str, term: &str) -> bool {
+    let singular = term
+        .strip_suffix('s')
+        .filter(|rest| rest.len() >= MIN_TERM_LEN);
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        word == term
+            || word.strip_suffix('s') == Some(term)
+            || word.strip_suffix("es") == Some(term)
+            || singular.is_some_and(|singular| word == singular)
+    })
+}
+
 fn is_heading(line: &str) -> bool {
     line.trim_start().starts_with('#')
 }
@@ -162,7 +186,7 @@ pub(super) fn score(
     let mut scores: Vec<TermScore> = terms
         .iter()
         .map(|term| TermScore {
-            in_path: lower_path.contains(term),
+            in_path: has_word(&lower_path, term),
             ..TermScore::default()
         })
         .collect();
@@ -180,7 +204,7 @@ pub(super) fn score(
 
         let mut matched_here = false;
         for (term, score) in terms.iter().zip(scores.iter_mut()) {
-            if !lower.contains(term) {
+            if !has_word(&lower, term) {
                 continue;
             }
             matched_here = true;
@@ -427,6 +451,29 @@ mod tests {
 
     /// Filenames and questions are written by different conventions, and neither should have
     /// to match the other's punctuation.
+    /// The fault behind this matcher: "car" inside "carries" is not a match, and a note
+    /// that only says "carries" must not come back for a question about a car.
+    #[test]
+    fn a_word_inside_a_longer_word_is_not_a_match() {
+        let index = "# Index\n\nThe journal carries every exchange.\n";
+        assert!(score("INDEX.md", index, &terms("what car do I drive")).is_none());
+        assert!(score("cartography.md", "# x\n", &terms("car")).is_none());
+        assert!(score("notes/the-car.md", "# x\n", &terms("car")).is_some());
+    }
+
+    #[test]
+    fn a_plural_is_the_same_word() {
+        assert!(score("a.md", "# x\n\nBoth cars need a service.\n", &terms("car")).is_some());
+        assert!(score("a.md", "# x\n\nThe car is blue.\n", &terms("cars")).is_some());
+        assert!(score("a.md", "# x\n\nTwo boxes.\n", &terms("box")).is_some());
+    }
+
+    #[test]
+    fn punctuation_around_a_word_does_not_hide_it() {
+        assert!(score("a.md", "# x\n\nMy car, a Getz.\n", &terms("getz")).is_some());
+        assert!(score("a.md", "# x\n\n(car)\n", &terms("car")).is_some());
+    }
+
     #[test]
     fn a_hyphenated_filename_matches_a_spaced_query() {
         assert!(score("projects/theme-engine.md", "# x\n", &terms("theme engine")).is_some());
