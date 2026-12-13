@@ -477,6 +477,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/pending", get(get_pending_actions))
         .route("/api/actions/{id}/approve", post(approve_action))
         .route("/api/actions/{id}/resume", post(resume_after_action))
+        .route("/api/actions/{id}/answer", post(answer_question))
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
@@ -1549,6 +1550,32 @@ async fn approve_action(
         // resumes is theirs; the tool itself runs in the space of whoever asked for it.
         let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
         commands::approve_action(&engine, id, &approver)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+}
+
+/// The operator's answer to a question the companion asked. Open to the caller whose
+/// conversation it was and to nobody else -- see `commands::answer_question` -- so unlike
+/// approving there is no authority to hold: it is the speaker's own say.
+async fn answer_question(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Path(id): Path<i64>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answerer = caller.describe();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::answer_question(&engine, id, &body.answer, &answerer)
     })
     .await
     .map_err(internal_error)?
