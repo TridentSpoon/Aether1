@@ -38,7 +38,9 @@
 // your own words is the kind of thing you should be able to open in your own editor and
 // disagree with.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use crate::llm::db::{MemoryDb, Message};
 
@@ -83,7 +85,7 @@ pub struct Recap {
     /// same value. A boundary expressed as a timestamp lands in the middle of such a pair,
     /// and the message on the wrong side of it is neither sent with the turn nor folded
     /// into the recap -- silently lost, which is the one outcome this whole module exists
-    /// to prevent. See `db::message_count`.
+    /// to prevent. See `db::history_window`.
     ///
     /// Stored rather than recomputed because the fold is incremental: each pass reads the
     /// previous recap plus the messages that have fallen behind the window *since* it.
@@ -101,14 +103,41 @@ pub fn note_name(session_id: &str) -> String {
     format!("{RECAP_DIR}/{session_id}.md")
 }
 
-/// Where the recap for this conversation lives.
+/// Where the recap for this conversation lives, or `None` when it must not have one.
 ///
 /// **Resolved by the caller's thread, always.** `vault::vault_path` reads
 /// `crate::spaces::Speaking`, which is a thread-local: the owner's vault is one folder and a
 /// household member's is another, and a background thread that asked this question for
 /// itself would get the owner's answer and write a member's conversation into it. So the
 /// path is worked out on the thread that is answering and handed to the fold as a `PathBuf`.
+///
+/// **`None` when the operator has switched journalling off, and this is the one gate for
+/// it.** Review caught this, and the settings pane is what decides it rather than a reading
+/// of the feature: beside that checkbox the app promises that with it off "conversations
+/// stay in the app and nowhere else". A recap is conversation content in the vault, so
+/// writing one would have broken a promise made in plain words on the screen -- and it
+/// would have broken it quietly, on long conversations only, which is the worst way to
+/// break it. Gated here rather than in `fold` so that the setting governs the read as well
+/// as the write: a note left behind by a conversation from before the switch was thrown is
+/// not sent either. Nothing deletes it, because `daily/` is not deleted when the switch is
+/// thrown either and it is the operator's folder to empty.
 pub fn note_path(db: &MemoryDb, session_id: &str) -> Option<PathBuf> {
+    if !crate::vault::journal_enabled(db) {
+        return None;
+    }
+    where_the_note_would_be(db, session_id)
+}
+
+/// The same path, without asking whether a recap is allowed.
+///
+/// For deleting one only (`commands::forget_recap`). The journal gate above governs reading
+/// and writing, and must not govern removal: a conversation that was folded before the
+/// operator switched journalling off still has a note, and clearing that conversation has
+/// to take the note with it. Gating the delete on the setting would leave the summary of a
+/// cleared conversation sitting in the vault, to be read back the moment the setting was
+/// switched on again -- the setting says where conversation content may be written, not
+/// which of it may be thrown away.
+pub fn where_the_note_would_be(db: &MemoryDb, session_id: &str) -> Option<PathBuf> {
     crate::vault::resolve_note(db, &note_name(session_id)).ok()
 }
 
@@ -187,7 +216,26 @@ fn note_text(session_id: &str, recap: &Recap) -> String {
 /// meaning, and writing a stash each time would be churn in the data directory for it. The
 /// part of `save_note` that matters -- the name going through `resolve_note` before it
 /// becomes a path -- happens in `note_path`, above.
+///
+/// **Refuses to replace a note that has read further than this one.** `FOLDING` stops two
+/// folds of this process racing; this stops the case it cannot see, which is a note written
+/// by something else -- a second copy of the app on the same vault, or the operator's own
+/// editor. A recap going backwards is not a cosmetic loss: `covers` is where the next fold
+/// starts reading, so a mark that moves back makes the next fold re-read messages that may
+/// already have fallen out of the forty rows a turn can see, and those messages then appear
+/// in no recap at all. Equal is a rewrite of the same ground and allowed: a re-fold with a
+/// better summary of the same messages is an improvement.
 fn write(path: &Path, session_id: &str, recap: &Recap) -> Result<(), String> {
+    if let Some(existing) = read(path) {
+        if existing.covers > recap.covers {
+            return Err(format!(
+                "{} already covers {} messages, more than this fold's {}",
+                path.display(),
+                existing.covers,
+                recap.covers
+            ));
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
@@ -321,6 +369,27 @@ pub fn preamble(recap: &Recap, note: &str) -> Message {
     }
 }
 
+/// Whether this recap really holds everything this turn's window left out.
+///
+/// `first_index + dropped` is the conversation index of the oldest message that was sent,
+/// so it is also the count of messages the turn dropped off the front. A recap `covers` at
+/// least that many is complete for this turn; less than that and the messages in between
+/// are in neither the history nor the summary -- they are only in `daily/`.
+///
+/// **This exists because the notice must not overclaim, and it was overclaiming.** Review
+/// caught it: the first version asked only whether a recap existed, and then told both the
+/// operator and the model that what did not fit "was sent in its place". It is a real state
+/// rather than a hypothetical one -- a fold runs in the background and a prompt that grows
+/// (a longer question, more notes loaded, tool definitions switched on) can push messages
+/// out of the window between one fold and the next, so a recap is routinely one or two
+/// exchanges behind the cut on the turn that it arrives. Saying a thing was summarised when
+/// it was not is the one failure the operator has asked us not to commit, and in the
+/// model's prompt it is worse than cosmetic: a model told the earlier turns are in the
+/// summary will answer from the summary instead of reading the note that has them.
+pub fn covers_cut(recap: &Recap, first_index: usize, dropped: usize) -> bool {
+    recap.covers >= first_index + dropped
+}
+
 /// Folds `behind` into the recap and writes it. Runs on its own thread; see `start`.
 fn fold(
     path: &Path,
@@ -393,6 +462,25 @@ fn to_fold(
     (!behind.is_empty()).then_some((behind, target))
 }
 
+/// The recap notes with a fold running against them right now.
+///
+/// Keyed on the note's path rather than the session id, because the path is what a fold
+/// writes and two household members can hold the same session id in two different vaults
+/// (`spaces::Speaking`) -- keying on the id would make one member's fold wait on another's
+/// for no reason.
+static FOLDING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Removes the path from `FOLDING` however the fold ends, panic included.
+struct Folding(PathBuf);
+
+impl Drop for Folding {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = FOLDING.lock() {
+            busy.remove(&self.0);
+        }
+    }
+}
+
 /// Starts a fold for this conversation on a thread of its own, if there is anything to fold.
 ///
 /// `path` is resolved by the caller (see `note_path`). Nothing in here touches the database:
@@ -400,10 +488,25 @@ fn to_fold(
 /// connection, no settings and no `Speaking` of its own -- which is what makes it safe to
 /// run beside a turn that holds all three.
 ///
-/// Nothing waits for the thread and nothing joins it. A fold still running when the next
-/// turn starts is harmless: that turn reads whatever is on disk, and a write is a whole-file
-/// replace. Two folds racing is bounded by the caller -- one is started per turn, and a turn
-/// cannot begin before the last one has answered.
+/// Nothing waits for the thread and nothing joins it. **One fold at a time per note, and
+/// that is a correctness rule, not a politeness one.** The first version of this said that
+/// two folds racing was bounded by the caller, since one is started per turn and a turn
+/// cannot begin before the last has answered -- which review showed to be wrong about the
+/// thing that matters: the fold outlives the turn that started it. It is a second model
+/// call, and on the hardware this is for -- 2.8 tok/s measured on the office laptop -- a
+/// four-thousand-character summary takes minutes while turns take seconds. So the fold from
+/// turn five is still running when turn seven starts one. Both read the same `covers` from
+/// disk, both re-fold the same messages, and whichever finishes last wins: if that is the
+/// *older* one, it replaces a larger coverage mark with a smaller one, and the messages
+/// between the two marks are then folded a second time or, once they have fallen out of the
+/// forty rows a turn reads, not at all. On top of that, two folds are two concurrent
+/// requests to a local server that `Pace` has been sized around holding one model.
+///
+/// A turn that finds a fold already running starts nothing: there is nothing to queue, since
+/// the fold already in flight reads the newest window it was given and the next turn over
+/// the threshold will start another. `write` refuses to go backwards as well, which is the
+/// same guard for the case this set cannot see -- a second copy of the app, or a note left
+/// by a run that was killed.
 pub fn start(
     path: PathBuf,
     session_id: &str,
@@ -411,9 +514,22 @@ pub fn start(
     first_index: usize,
     through: usize,
 ) {
+    // A poisoned lock means a fold panicked. Starting another would be reasonable and doing
+    // nothing is safer: this feature exists to lose nothing, and `daily/` still has every
+    // word. An `insert` that returns false means a fold is already running against this
+    // note, which is not an error and not worth a line anywhere: the next turn past the
+    // threshold starts the next one.
+    let Ok(mut busy) = FOLDING.lock() else {
+        return;
+    };
+    if !busy.insert(path.clone()) {
+        return;
+    }
+    drop(busy);
     let session_id = session_id.to_string();
     let window = window.to_vec();
     std::thread::spawn(move || {
+        let _folding = Folding(path.clone());
         let previous = read(&path);
         let covered = previous.as_ref().map(|r| r.covers).unwrap_or(0);
         let Some((behind, through)) = to_fold(&window, first_index, through, covered) else {
@@ -652,5 +768,154 @@ mod tests {
     #[test]
     fn a_note_name_sits_under_the_recap_folder() {
         assert_eq!(note_name("drive1"), "recap/drive1.md");
+    }
+
+    /// A recap whose coverage stops short of this turn's cut is not treated as covering
+    /// it. The fault this guards was found by review, and it is a fabrication fault rather
+    /// than a mechanical one: the turn told the operator and the model that the dropped
+    /// messages "were sent in their place" whenever a recap existed at all, when a fold
+    /// running in the background is routinely an exchange or two behind the cut.
+    #[test]
+    fn a_recap_behind_the_cut_does_not_claim_to_cover_it() {
+        let recap = Recap {
+            text: "They asked for the laptop to be useful.".to_string(),
+            covers: 10,
+        };
+        // Window starts at message 8 and four of its front were dropped, so the cut is at
+        // 12 and the recap has read to 10: two messages are in neither.
+        assert!(
+            !covers_cut(&recap, 8, 4),
+            "two messages short of the cut is not covering it"
+        );
+        assert!(covers_cut(&recap, 8, 2), "exactly at the cut covers it");
+        assert!(covers_cut(&recap, 4, 2), "read past the cut covers it");
+        assert!(
+            covers_cut(&recap, 0, 0),
+            "nothing dropped is covered by anything"
+        );
+    }
+
+    /// A fold that has read less than the note on disk leaves the note alone. Two folds of
+    /// one conversation can only overlap across processes now that `FOLDING` serialises
+    /// them in this one, but the loss is the same either way: `covers` is where the next
+    /// fold starts reading, so a mark that moves backwards sends the next fold to messages
+    /// that may already be out of the window's reach.
+    #[test]
+    fn a_fold_never_replaces_a_note_that_has_read_further() {
+        let path = std::env::temp_dir().join(format!("recap-backwards-{}.md", std::process::id()));
+        let ahead = Recap {
+            text: "Read to twenty.".to_string(),
+            covers: 20,
+        };
+        write(&path, "drive1", &ahead).expect("write the further one");
+        let behind = Recap {
+            text: "Read to twelve.".to_string(),
+            covers: 12,
+        };
+        let refused = write(&path, "drive1", &behind);
+        let after = read(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(refused.is_err(), "a backwards write is refused");
+        assert_eq!(after, Some(ahead), "and the note is untouched");
+    }
+
+    /// Same ground, better words, is allowed: a re-fold covering exactly what the note
+    /// covers replaces it. Without this the guard above would freeze a recap the moment a
+    /// fold wrote one, and a conversation that paused on a threshold would never improve
+    /// its summary.
+    #[test]
+    fn a_fold_over_the_same_ground_is_allowed() {
+        let path = std::env::temp_dir().join(format!("recap-same-{}.md", std::process::id()));
+        write(
+            &path,
+            "drive1",
+            &Recap {
+                text: "First attempt.".to_string(),
+                covers: 12,
+            },
+        )
+        .expect("write");
+        let better = Recap {
+            text: "Second attempt, with the correction kept.".to_string(),
+            covers: 12,
+        };
+        let wrote = write(&path, "drive1", &better);
+        let after = read(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(wrote.is_ok(), "equal coverage is not backwards");
+        assert_eq!(after, Some(better));
+    }
+
+    /// Only one fold at a time per note, and the path is released when the fold ends.
+    /// Driving the real thing is what made this necessary: the fold is a second model call
+    /// and outlives the turn that started it, so at the 2.8 tok/s measured on the office
+    /// laptop the fold from one turn is still running when a later turn starts another.
+    #[test]
+    fn one_fold_at_a_time_per_note() {
+        let path = std::env::temp_dir().join(format!("recap-inflight-{}.md", std::process::id()));
+        {
+            let mut busy = FOLDING.lock().expect("lock");
+            assert!(busy.insert(path.clone()), "first claim taken");
+            assert!(!busy.insert(path.clone()), "second claim refused");
+        }
+        drop(Folding(path.clone()));
+        let busy = FOLDING.lock().expect("lock");
+        assert!(
+            !busy.contains(&path),
+            "and the note is free again once the fold ends"
+        );
+    }
+
+    /// A vault and a database wired together, with journalling at whatever the test needs.
+    fn vault_fixture(name: &str, journal: bool) -> (MemoryDb, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aether1_recap_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let db = MemoryDb::open(dir.join("memory.db")).expect("db");
+        db.set_setting(
+            "vault_path",
+            &serde_json::Value::String(dir.join("vault").to_string_lossy().to_string()),
+        )
+        .expect("vault path");
+        db.set_setting("vault_journal", &serde_json::Value::Bool(journal))
+            .expect("journal setting");
+        (db, dir)
+    }
+
+    /// With "Keep a dated note of each conversation" switched off there is no recap path at
+    /// all, so nothing is written and nothing is read back.
+    ///
+    /// Found by review, and the settings pane is what settles it rather than a reading of
+    /// this feature: beside that checkbox the app promises that with it off "conversations
+    /// stay in the app and nowhere else". A summary of the conversation in the vault breaks
+    /// that promise, and breaks it only on long conversations, which is the worst way.
+    #[test]
+    fn journalling_switched_off_means_no_recap_at_all() {
+        let (db, dir) = vault_fixture("journal_off", false);
+        assert!(
+            note_path(&db, "drive1").is_none(),
+            "no path to write to or read from"
+        );
+        let (on, dir_on) = vault_fixture("journal_on", true);
+        assert!(
+            note_path(&on, "drive1").is_some(),
+            "and the default setting still has one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_on);
+    }
+
+    /// Deleting the note is not gated on the setting, because a conversation folded before
+    /// the switch was thrown still has one and clearing that conversation has to take it.
+    #[test]
+    fn a_note_can_still_be_found_for_deletion_with_journalling_off() {
+        let (db, dir) = vault_fixture("journal_off_delete", false);
+        let path = where_the_note_would_be(&db, "drive1").expect("a path to delete");
+        assert!(
+            path.ends_with("recap/drive1.md"),
+            "and it is this conversation's note: {}",
+            path.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

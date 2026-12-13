@@ -428,24 +428,60 @@ impl MemoryDb {
         Ok(())
     }
 
-    /// How many messages this conversation has, ever.
+    /// The newest `limit` messages, and how many of the conversation came before them --
+    /// both read inside one transaction.
     ///
-    /// The only way to say *where* in a conversation a message sits. `get_messages` reads
-    /// the newest rows and `Message` carries no id, so a caller holding a window of rows
-    /// cannot otherwise tell whether its oldest row is the conversation's third or its
-    /// three-hundredth -- and the recap (`llm::recap`) has to know exactly that, because it
-    /// records how far it has read as a count. The obvious alternative, keying on
-    /// `Message::timestamp`, does not work and the reason is worth writing down: the column
-    /// has one-second resolution, so a question and its answer routinely share a value. A
-    /// boundary expressed as a timestamp therefore cuts in the middle of a pair, and a
-    /// message on the wrong side of it is neither sent nor summarised -- which is the exact
-    /// silent loss the recap exists to stop.
-    pub fn message_count(&self, session_id: &str) -> rusqlite::Result<usize> {
-        self.connect()?.query_row(
+    /// **The count is the only way to say *where* in a conversation a message sits.**
+    /// `get_messages` reads the newest rows and `Message` carries no id, so a caller
+    /// holding a window of rows cannot otherwise tell whether its oldest row is the
+    /// conversation's third or its three-hundredth -- and the recap (`llm::recap`) has to
+    /// know exactly that, because it records how far it has read as a count. The obvious
+    /// alternative, keying on `Message::timestamp`, does not work and the reason is worth
+    /// writing down: the column has one-second resolution, so a question and its answer
+    /// routinely share a value. A boundary expressed as a timestamp therefore cuts in the
+    /// middle of a pair, and a message on the wrong side of it is neither sent nor
+    /// summarised -- which is the exact silent loss the recap exists to stop.
+    ///
+    /// **One transaction, because the pair is only meaningful if nothing was inserted
+    /// between the two reads.** Review caught this as two calls, and the failure it avoids
+    /// is specific: each read opened its own connection, so another request storing a
+    /// message in the same conversation in between made the count describe a conversation
+    /// one row longer than the window did. The offset then came out one too high, and the
+    /// recap -- whose coverage mark is an offset plus a length -- recorded having folded a
+    /// message it never saw. That message is in `daily/` and in no recap. Two requests at
+    /// once on one conversation is not exotic here: the companion, the LAN page and
+    /// `--serve` all reach the same engine.
+    ///
+    /// Returns `(messages oldest first, how many came before the first of them)`.
+    pub fn history_window(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<(Vec<Message>, usize)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let total: usize = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
             params![session_id],
             |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
-        )
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT sender, text, timestamp FROM messages \
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<Message> = stmt
+            .query_map(params![session_id, limit], |row| {
+                Ok(Message {
+                    sender: row.get(0)?,
+                    text: row.get(1)?,
+                    timestamp: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        rows.reverse(); // oldest first, as `get_messages` returns them
+        let before = total.saturating_sub(rows.len());
+        Ok((rows, before))
     }
 
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {

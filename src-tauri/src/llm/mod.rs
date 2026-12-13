@@ -22,6 +22,14 @@ mod recap;
 pub fn recap_dir() -> &'static str {
     recap::RECAP_DIR
 }
+
+/// Where this conversation's recap note is, for the one caller outside this module that has
+/// to delete it: see `commands::forget_recap`. Deliberately the ungated path -- a note left
+/// by a conversation folded before journalling was switched off still has to go when that
+/// conversation is cleared.
+pub fn recap_note_path(db: &db::MemoryDb, session_id: &str) -> Option<std::path::PathBuf> {
+    recap::where_the_note_would_be(db, session_id)
+}
 pub mod routing;
 pub mod seats;
 mod stt;
@@ -2552,21 +2560,16 @@ impl LlmEngine {
         once the system prompt is finished and the window is known. A fixed count read
         here was the whole rule until then, and it cut a conversation at four exchanges
         on a 16,384-token window that was under half full -- see `history_within_budget`. */
-        let stored = self
+        /* Where this window sits in the whole conversation comes back with it, from one
+        transaction -- see `db::history_window`. The recap records its coverage as a count
+        from the conversation's first message, so it needs that offset to place the rows it
+        is handed, and the offset is only true of the window it was read with. */
+        let (stored, first_index) = self
             .db
-            .get_messages(session_id, HISTORY_ROWS_CEILING)
+            .history_window(session_id, HISTORY_ROWS_CEILING)
             .unwrap_or_default();
-        /* Where this window sits in the whole conversation, which is the only thing that
-        says whether its oldest row is the third message or the three-hundredth. The recap
-        records its coverage as a count from the conversation's first message, so it needs
-        this to place the rows it is handed -- see `db::message_count` for why a timestamp
-        cannot do the job. The read is cheap and only the trailing trim below can shorten
-        the window, never its front, so one subtraction is exact. */
-        let first_index = self
-            .db
-            .message_count(session_id)
-            .unwrap_or(stored.len())
-            .saturating_sub(stored.len());
+        /* Only the trailing trim below can shorten this window, and never at its front, so
+        the offset above stays true of `history[0]`. */
         let history = without_trailing_user_turn(stored);
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
@@ -2899,11 +2902,12 @@ impl LlmEngine {
         and only the first said anything. The number is the news, and it is different every
         turn. (The model was already told every turn, for the same reason, by #352.)
 
-        Three shapes, because the operator can act on a different thing in each: the recap
-        was sent, the recap is being written and arrives next turn, or there is no local
-        model to write one -- which is the only one of the three they can do something about,
-        so it is the only one that says what. All three name where the exact words are, which
-        is #352's point and does not stop being true. */
+        Four shapes, because the operator can act on a different thing in each: the recap
+        was sent and covers the cut, the recap was sent but is a fold or two behind it, the
+        recap is being written and arrives next turn, or there is no local model to write one
+        -- which is the only one of the four they can do something about, so it is the only
+        one that says what. All four name where the exact words are, which is #352's point
+        and does not stop being true. */
         let kept_in = match &dropped_turns_in {
             Some(notes) => format!(", kept in full in {notes}"),
             None => String::new(),
@@ -2912,11 +2916,25 @@ impl LlmEngine {
             "{dropped} older message{} did not fit this model's window",
             if dropped == 1 { "" } else { "s" }
         );
+        /* How much of this turn's cut the recap on disk actually reaches -- see
+        `recap::covers_cut`. Everything below branches on this rather than on whether a
+        recap exists, because a fold runs in the background and the cut can move past it. */
+        let recap_reach = recap
+            .as_ref()
+            .map(|r| (recap::covers_cut(r, first_index, dropped), r.covers));
         let cut_trace = if dropped == 0 {
             String::new()
-        } else if recap.is_some() {
+        } else if matches!(recap_reach, Some((true, _))) {
             crate::tools::protocol::trace_of(&format!(
                 "{went}{kept_in}. What they said was sent as `{recap_note}` in their place"
+            ))
+        } else if let Some((false, covers)) = recap_reach {
+            let behind = (first_index + dropped).saturating_sub(covers);
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. `{recap_note}` was sent in their place, and it is {behind} \
+                 message{} short of this cut -- those are in the note above and not in the \
+                 summary until the next one is written",
+                if behind == 1 { "" } else { "s" }
             ))
         } else if crate::tools::support::any_local_checker().is_some() {
             crate::tools::protocol::trace_of(&format!(
@@ -2967,10 +2985,15 @@ impl LlmEngine {
             exactly those messages sits at the front of it -- and a model told something is
             missing goes looking for it, which is a tool round spent on a question already
             answered one message up. */
-            let what_is_there = if recap.is_some() {
+            let what_is_there = if matches!(recap_reach, Some((true, _))) {
                 "so its {dropped} oldest messages were replaced by the summary at the top \
                  of the history above. The summary is a summary: it is lossy on purpose, and \
                  every exchange is also written to the vault word for word, in {notes}."
+            } else if recap_reach.is_some() {
+                "so its {dropped} oldest messages are not in the history above. The summary \
+                 at the top of it covers the earlier ones but not the most recent of them, \
+                 so do not treat it as holding all of them. Every exchange is written to the \
+                 vault word for word, in {notes}."
             } else {
                 "so its {dropped} oldest messages are not in the history above. They are not \
                  lost: every exchange is written to the vault word for word, and these are \

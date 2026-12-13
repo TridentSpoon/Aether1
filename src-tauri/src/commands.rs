@@ -817,9 +817,11 @@ pub fn delete_session(engine: &LlmEngine, session_id: String) -> Result<(), Stri
     if session_id == DEFAULT_SESSION {
         return Err("The first conversation can be cleared, but not deleted".to_string());
     }
+    let session_id = crate::spaces::current().storage_key(&session_id);
+    forget_recap(engine, &session_id);
     engine
         .db()
-        .delete_session(&crate::spaces::current().storage_key(&session_id))
+        .delete_session(&session_id)
         .map_err(|e| e.to_string())
 }
 
@@ -837,10 +839,39 @@ pub fn get_messages(
 
 pub fn clear_messages(engine: &LlmEngine, session_id: Option<String>) -> Result<(), String> {
     let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    forget_recap(engine, &session_id);
     engine
         .db()
         .clear_history(&session_id)
         .map_err(|e| e.to_string())
+}
+
+/// Deletes a conversation's recap note, if it has one.
+///
+/// **Clearing a conversation has to clear its summary too, and review caught that it did
+/// not.** `llm::recap` keeps what the dropped part of a long conversation said in
+/// `recap/<session>.md`, and the note is keyed on the conversation id -- which the app
+/// reuses, because "default" is the conversation every session-unaware caller lands in and
+/// cannot be deleted at all. So without this, somebody who cleared a long conversation got
+/// an empty transcript on screen and a summary of everything they had just cleared sent to
+/// the model on their very next question. Deleting the rows and leaving the summary is not
+/// a partial delete, it is the wrong one: the operator asked for the conversation to be
+/// gone, and the summary is the one copy of it that was still being read back to them.
+///
+/// `daily/` is untouched, and that is the same answer as everywhere else: it is the
+/// verbatim archive the operator asked for, written by a setting they gave once, and it is
+/// their folder to empty. The difference is that nothing sends a day note to a model
+/// unasked, where the recap goes out every turn.
+///
+/// Failure is swallowed on purpose. A note that cannot be removed -- a vault on a disk that
+/// has gone away, a file the operator has made read-only -- must not make clearing a
+/// conversation fail, because the rows are the thing they asked to be rid of. It is written
+/// before the rows go, so the one ordering that can be wrong is a cleared summary with the
+/// conversation still there, which the next question simply re-folds.
+fn forget_recap(engine: &LlmEngine, storage_key: &str) {
+    if let Some(path) = llm::recap_note_path(engine.db(), storage_key) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Throws away the model-speed scoreboard.
@@ -4301,6 +4332,39 @@ mod tests {
             std::env::temp_dir().join(format!("aether1_resume_{name}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         LlmEngine::new(llm::MemoryDb::open(path).unwrap())
+    }
+
+    /// Clearing a conversation takes its recap with it.
+    ///
+    /// Found by review, and the shape of the fault is why it matters: conversation ids are
+    /// reused -- "default" cannot even be deleted -- so without this, somebody who cleared
+    /// a long conversation got an empty transcript on screen and a summary of everything
+    /// they had just cleared sent to the model on their next question. The one copy of the
+    /// conversation still being read back to them was the one the clear left behind.
+    #[test]
+    fn clearing_a_conversation_removes_its_recap() {
+        let engine = resume_engine("clear_recap");
+        let dir = std::env::temp_dir().join(format!("aether1_clear_recap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine
+            .db()
+            .set_setting(
+                "vault_path",
+                &serde_json::Value::String(dir.to_string_lossy().to_string()),
+            )
+            .unwrap();
+        let path = llm::recap_note_path(engine.db(), "default").expect("a recap path");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\ncovers: 4\n---\n\nWhat they said earlier.\n").unwrap();
+        engine.db().add_message("default", "user", "hello").unwrap();
+
+        clear_messages(&engine, None).expect("clear");
+
+        assert!(
+            !path.exists(),
+            "the recap goes with the rows it summarised"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
