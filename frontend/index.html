@@ -918,6 +918,17 @@
                          points, and this line is the only visible sign the folder has a link
                          in it at all -- everything else about such a note looks ordinary. -->
                     <div id="note-linked" class="hidden text-[10px] font-mono text-slate-400"></div>
+                    <!-- Shown when the note's text on disk is no longer what the app last
+                         wrote: it was changed from outside. The companion is reading the
+                         sealed copy until the operator says which one is right. -->
+                    <div id="note-seal" class="hidden border border-amber-500/40 rounded p-2 text-[11px] font-mono text-amber-300 space-y-2">
+                        <div id="note-seal-text"></div>
+                        <div class="flex items-center gap-3">
+                            <button type="button" id="btn-seal-accept" class="text-emerald-300 hover:text-emerald-100 cursor-pointer">Keep what's on disk</button>
+                            <button type="button" id="btn-seal-restore" class="text-amber-300 hover:text-amber-100 cursor-pointer">Restore the sealed copy</button>
+                        </div>
+                        <details id="note-seal-copy" class="hidden"><summary class="cursor-pointer text-slate-400">The sealed copy</summary><pre id="note-seal-copy-text" class="whitespace-pre-wrap text-slate-300 mt-1"></pre></details>
+                    </div>
                     <div id="notes-body" class="flex-1 min-h-0 overflow-y-auto bg-slate-900/60 border border-cyan-500/20 rounded p-4 text-sm text-slate-200 leading-relaxed note-render">
                         <p class="text-xs font-mono text-slate-500">Pick a note above.</p>
                     </div>

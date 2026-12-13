@@ -521,6 +521,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
+        .route("/api/vault/seal/accept", post(vault_seal_accept))
+        .route("/api/vault/seal/restore", post(vault_seal_restore))
         .route("/api/vault/graph", get(vault_graph))
         .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
@@ -3393,6 +3395,42 @@ async fn vault_restore_note(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(saved))
+}
+
+/// The operator keeping a note as it is on disk after it was changed outside the app. Sealed
+/// as theirs from then on. A POST behind the same Origin and pairing rules as every other
+/// write here, and `Speaking::for_caller` points it at the caller's own vault.
+async fn vault_seal_accept(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_accept(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+async fn vault_seal_restore(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_restore(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

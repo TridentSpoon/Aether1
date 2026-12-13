@@ -16893,6 +16893,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const noteEditor = document.getElementById('note-editor');
     const noteSaveStatus = document.getElementById('note-save-status');
     const noteLinked = document.getElementById('note-linked');
+    const noteSeal = document.getElementById('note-seal');
+    const noteSealText = document.getElementById('note-seal-text');
+    const noteSealCopy = document.getElementById('note-seal-copy');
+    const noteSealCopyText = document.getElementById('note-seal-copy-text');
+    const btnSealAccept = document.getElementById('btn-seal-accept');
+    const btnSealRestore = document.getElementById('btn-seal-restore');
     const btnNoteEdit = document.getElementById('btn-note-edit');
     const btnNoteSave = document.getElementById('btn-note-save');
     const btnNoteCancel = document.getElementById('btn-note-cancel');
@@ -16930,6 +16936,42 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
+    }
+
+    async function sealAction(kind, name) {
+        if (IS_TAURI) return tauriInvoke(`vault_seal_${kind}_rust`, { name });
+        const res = await apiFetch(`/api/vault/seal/${kind}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+    }
+
+    /* What the vault says about this note's text against what the app last wrote. Nothing
+       is drawn for a note that is as it was left. */
+    function renderSeal(seal) {
+        const state = seal && seal.state;
+        const who = seal && seal.author ? seal.author : 'the app';
+        const messages = {
+            changed: `This note was changed outside the app after ${who} last wrote it. Aurora is reading the sealed copy, not this text, until you choose.`,
+            removed: `This note was deleted outside the app after ${who} last wrote it. Aurora is reading the sealed copy.`,
+            new: 'This note was put here outside the app and has never been sealed, so Aurora treats it as something she did not write.',
+            unverifiable: 'The seal on this vault cannot be checked, so none of its notes can be confirmed to be what was written.',
+        };
+        const message = messages[state];
+        noteSeal.classList.toggle('hidden', !message);
+        noteSealText.textContent = message || '';
+        btnSealAccept.dataset.whole = state === 'unverifiable' ? '1' : '';
+        const actionable = state === 'changed' || state === 'removed' || state === 'new' || state === 'unverifiable';
+        btnSealAccept.classList.toggle('hidden', !actionable || state === 'removed');
+        btnSealAccept.textContent = state === 'unverifiable'
+            ? "Start a new seal from what's on disk"
+            : "Keep what's on disk";
+        btnSealRestore.classList.toggle('hidden', !(state === 'changed' || state === 'removed'));
+        const copy = seal && seal.sealed;
+        noteSealCopy.classList.toggle('hidden', !copy);
+        noteSealCopyText.textContent = copy || '';
     }
 
     async function undoNoteSave(name) {
@@ -17168,6 +17210,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 noteLinked.textContent = '';
                 noteLinked.classList.add('hidden');
             }
+            renderSeal(view.seal);
             btnNoteEdit.disabled = !!view.truncated;
             btnNoteEdit.title = view.truncated
                 ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
@@ -17275,6 +17318,28 @@ document.addEventListener('DOMContentLoaded', () => {
             btnNoteSave.disabled = false;
         }
     });
+
+    for (const [button, kind, said] of [
+        [btnSealAccept, 'accept', 'Kept. It is sealed as yours from now on.'],
+        [btnSealRestore, 'restore', 'Put back the sealed copy.'],
+    ]) {
+        button.addEventListener('click', async () => {
+            if (!openNoteName) return;
+            voiceEngine.playSFX('click');
+            button.disabled = true;
+            try {
+                /* "*" is the whole vault: a seal that cannot be trusted is started over, not
+                   mended one note at a time. */
+                await sealAction(kind, button.dataset.whole === '1' ? '*' : openNoteName);
+                await openNote(openNoteName);
+                showNoteStatus(said);
+            } catch (err) {
+                showNoteStatus(`Could not do that: ${err.message || err}`, 'bad');
+            } finally {
+                button.disabled = false;
+            }
+        });
+    }
 
     btnNoteUndo.addEventListener('click', async () => {
         if (!openNoteName) return;
