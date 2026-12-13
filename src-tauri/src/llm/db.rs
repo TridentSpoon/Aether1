@@ -1929,6 +1929,37 @@ mod tests {
         assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
     }
 
+    /// The window is capped and the offset is not -- the difference between the two is what
+    /// a turn has to own up to leaving out, and where in the conversation the rows it does
+    /// hold actually sit.
+    ///
+    /// #359 and #360 each added a count helper of their own for these two readings of the
+    /// same number; this is the one call that serves both, and it serves them from one
+    /// transaction so that they cannot disagree.
+    #[test]
+    fn a_conversation_is_counted_past_what_a_turn_reads_back() {
+        let db = temp_db("history_count");
+        for i in 0..45 {
+            db.add_message("c1", "user", &format!("question {i}"))
+                .unwrap();
+        }
+        db.add_message("c2", "user", "somebody else's").unwrap();
+
+        let (rows, before) = db.history_window("c1", 40).unwrap();
+        assert_eq!(rows.len(), 40, "the read is capped");
+        assert_eq!(before, 5, "and the five it could not reach are counted");
+        assert_eq!(
+            rows[0].text, "question 5",
+            "the offset belongs to this window's oldest row"
+        );
+        assert_eq!(before + rows.len(), 45, "which is the whole conversation");
+
+        let (rows, before) = db.history_window("c2", 40).unwrap();
+        assert_eq!((rows.len(), before), (1, 0), "one conversation only");
+        let (rows, before) = db.history_window("never-spoken", 40).unwrap();
+        assert_eq!((rows.len(), before), (0, 0));
+    }
+
     #[test]
     fn one_conversation_cannot_see_another() {
         let db = temp_db("sessions_isolation");

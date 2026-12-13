@@ -5,7 +5,7 @@
 // spent and reports the rest as a number of messages left off the front. Driven at `48bdd10`
 // against a 16,384-token window, eight turns of ordinary length, the window pinned at turn
 // five and every turn after dropped one more exchange -- and the operator was told once, by a
-// notice that `told_history_cut` deliberately says only the first time. By turn eight three
+// notice that was deliberately said only the first time. By turn eight three
 // exchanges were gone and nothing on screen said so.
 //
 // Dropping is the right thing to do with *tokens* and the wrong thing to do with what
@@ -371,10 +371,11 @@ pub fn preamble(recap: &Recap, note: &str) -> Message {
 
 /// Whether this recap really holds everything this turn's window left out.
 ///
-/// `first_index + dropped` is the conversation index of the oldest message that was sent,
-/// so it is also the count of messages the turn dropped off the front. A recap `covers` at
-/// least that many is complete for this turn; less than that and the messages in between
-/// are in neither the history nor the summary -- they are only in `daily/`.
+/// `cut_at` is the conversation index of the oldest message that was sent, which is also the
+/// count of messages missing from the front of the turn: the ones the forty-row ceiling
+/// never read, plus the ones the budget cut. A recap that `covers` at least that many is
+/// complete for this turn; less than that and the messages in between are in neither the
+/// history nor the summary -- they are only in `daily/`.
 ///
 /// **This exists because the notice must not overclaim, and it was overclaiming.** Review
 /// caught it: the first version asked only whether a recap existed, and then told both the
@@ -386,8 +387,8 @@ pub fn preamble(recap: &Recap, note: &str) -> Message {
 /// it was not is the one failure the operator has asked us not to commit, and in the
 /// model's prompt it is worse than cosmetic: a model told the earlier turns are in the
 /// summary will answer from the summary instead of reading the note that has them.
-pub fn covers_cut(recap: &Recap, first_index: usize, dropped: usize) -> bool {
-    recap.covers >= first_index + dropped
+pub fn covers_cut(recap: &Recap, cut_at: usize) -> bool {
+    recap.covers >= cut_at
 }
 
 /// Folds `behind` into the recap and writes it. Runs on its own thread; see `start`.
@@ -784,13 +785,13 @@ mod tests {
         // Window starts at message 8 and four of its front were dropped, so the cut is at
         // 12 and the recap has read to 10: two messages are in neither.
         assert!(
-            !covers_cut(&recap, 8, 4),
+            !covers_cut(&recap, 8 + 4),
             "two messages short of the cut is not covering it"
         );
-        assert!(covers_cut(&recap, 8, 2), "exactly at the cut covers it");
-        assert!(covers_cut(&recap, 4, 2), "read past the cut covers it");
+        assert!(covers_cut(&recap, 8 + 2), "exactly at the cut covers it");
+        assert!(covers_cut(&recap, 4 + 2), "read past the cut covers it");
         assert!(
-            covers_cut(&recap, 0, 0),
+            covers_cut(&recap, 0),
             "nothing dropped is covered by anything"
         );
     }
