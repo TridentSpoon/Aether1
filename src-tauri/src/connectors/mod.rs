@@ -294,8 +294,13 @@ fn explain_start(session: &client::Session, why: String) -> String {
 /// does not get to add an argument, because the command line is the record's and not the
 /// call's.
 fn operator_named_paths(server: &Server) -> Result<Vec<crate::code_policy::Mount>, String> {
-    let home = crate::paths::home_dir();
-    let data = crate::paths::app_data_dir();
+    // The protected roots are compared as the disk has them, the same way the named path is:
+    // with `HOME` or the data directory behind a link, the lexical spelling would never
+    // match the resolved one and the whole check would be a no-op.
+    let home = crate::paths::home_dir().map(|p| canonical_or_self(&p));
+    let data = crate::paths::app_data_dir().map(|p| canonical_or_self(&p));
+    // The one folder inside the data directory this connector may be pointed at: its own.
+    let own = data.as_ref().map(|d| d.join(DIR_NAME).join(&server.name));
     let mut mounts = Vec::new();
     let mut named = Vec::new();
     named.push(server.command.as_str());
@@ -307,8 +312,8 @@ fn operator_named_paths(server: &Server) -> Result<Vec<crate::code_policy::Mount
         }
         // Compared as the disk has it, so a link cannot name a folder under a harmless
         // spelling.
-        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(why) = too_broad(&real, home.as_deref(), data.as_deref()) {
+        let real = canonical_or_self(path);
+        if let Some(why) = too_broad(&real, home.as_deref(), data.as_deref(), own.as_deref()) {
             return Err(format!(
                 "{}: {raw} cannot be given to a connector -- {why}. Name the one folder it \
                  needs instead.",
@@ -321,6 +326,11 @@ fn operator_named_paths(server: &Server) -> Result<Vec<crate::code_policy::Mount
         });
     }
     Ok(mounts)
+}
+
+/// A path as the disk has it, or as written when it cannot be resolved.
+fn canonical_or_self(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Why a path is too much to hand to somebody else's program, or `None` if it is fine.
@@ -340,15 +350,16 @@ fn too_broad(
     path: &std::path::Path,
     home: Option<&std::path::Path>,
     data: Option<&std::path::Path>,
+    own: Option<&std::path::Path>,
 ) -> Option<String> {
     if path.parent().is_none() {
         return Some("it is the whole disk".to_string());
     }
     if let Some(data) = data {
-        let connectors = data.join(DIR_NAME);
-        // A script that lives in a connector's own folder is the one thing in the data
-        // directory a connector may be pointed at.
-        if path.starts_with(&connectors) {
+        // A script that lives in the connector's *own* folder is the one thing in the data
+        // directory it may be pointed at. Not the `connectors` folder, and not a sibling's:
+        // that is another connector's saved state.
+        if own.is_some_and(|own| path.starts_with(own)) {
             return None;
         }
         if data.starts_with(path) {
@@ -366,9 +377,16 @@ fn too_broad(
             return Some("it is, or contains, the home folder".to_string());
         }
         for sensitive in [".ssh", ".gnupg", ".aws", ".kube", ".config/gcloud"] {
-            if path.starts_with(home.join(sensitive)) {
+            let credentials = home.join(sensitive);
+            if path.starts_with(&credentials) {
                 return Some(format!(
                     "it is inside ~/{sensitive}, which holds credentials"
+                ));
+            }
+            // And what contains them: `~/.config` holds `gcloud`, so naming it names it.
+            if credentials.starts_with(path) {
+                return Some(format!(
+                    "it contains ~/{sensitive}, which holds credentials"
                 ));
             }
         }
@@ -696,10 +714,10 @@ mod tests {
         use std::path::Path;
         let home = Path::new("/home/me");
         let data = Path::new("/home/me/.local/share/aether1");
-        assert!(too_broad(Path::new("/"), Some(home), Some(data)).is_some());
-        assert!(too_broad(Path::new("/home/me"), Some(home), Some(data)).is_some());
+        assert!(too_broad(Path::new("/"), Some(home), Some(data), None).is_some());
+        assert!(too_broad(Path::new("/home/me"), Some(home), Some(data), None).is_some());
         // Above the home folder is above everything in it.
-        assert!(too_broad(Path::new("/home"), Some(home), Some(data)).is_some());
+        assert!(too_broad(Path::new("/home"), Some(home), Some(data), None).is_some());
     }
 
     #[test]
@@ -714,7 +732,7 @@ mod tests {
             "/home/me/.local/share/aether1/github_token",
         ] {
             assert!(
-                too_broad(Path::new(refused), Some(home), Some(data)).is_some(),
+                too_broad(Path::new(refused), Some(home), Some(data), None).is_some(),
                 "{refused} should be refused"
             );
         }
@@ -730,7 +748,7 @@ mod tests {
             "/home/me/.gnupg",
         ] {
             assert!(
-                too_broad(Path::new(refused), Some(home), None).is_some(),
+                too_broad(Path::new(refused), Some(home), None, None).is_some(),
                 "{refused}"
             );
         }
@@ -741,6 +759,7 @@ mod tests {
         use std::path::Path;
         let home = Path::new("/home/me");
         let data = Path::new("/home/me/.local/share/aether1");
+        let own = Path::new("/home/me/.local/share/aether1/connectors/weather");
         for fine in [
             "/home/me/projects/site",
             "/tmp/scratch",
@@ -748,7 +767,7 @@ mod tests {
             "/home/me/.local/share/aether1/connectors/weather/server.py",
         ] {
             assert_eq!(
-                too_broad(Path::new(fine), Some(home), Some(data)),
+                too_broad(Path::new(fine), Some(home), Some(data), Some(own)),
                 None,
                 "{fine}"
             );
@@ -787,5 +806,57 @@ mod tests {
             "2 tools offered \u{b7} mcp-time 1.0.0 \u{b7} protocol 2025-06-18"
         );
         assert_eq!(status_line(&server("bare")), "0 tools offered");
+    }
+
+    /// Another connector's saved state, and the folder that holds all of them, are not this
+    /// connector's to read.
+    #[test]
+    fn a_connector_may_only_be_pointed_at_its_own_folder() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        let data = Path::new("/home/me/.local/share/aether1");
+        let own = Path::new("/home/me/.local/share/aether1/connectors/weather");
+        for refused in [
+            "/home/me/.local/share/aether1/connectors",
+            "/home/me/.local/share/aether1/connectors/mail",
+            "/home/me/.local/share/aether1/connectors/mail/token",
+        ] {
+            assert!(
+                too_broad(Path::new(refused), Some(home), Some(data), Some(own)).is_some(),
+                "{refused} should be refused"
+            );
+        }
+    }
+
+    /// `~/.config` contains `~/.config/gcloud`, so naming it hands the credentials over.
+    #[test]
+    fn a_folder_that_contains_a_credential_folder_is_refused_too() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        assert!(too_broad(Path::new("/home/me/.config"), Some(home), None, None).is_some());
+        // But a sibling that holds none is fine.
+        assert_eq!(
+            too_broad(Path::new("/home/me/.config/htop"), Some(home), None, None),
+            None
+        );
+    }
+
+    /// With `HOME` behind a link the resolved path never matches the spelling the protected
+    /// root was given in, so the roots are resolved the way the named path is.
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_root_behind_a_link_is_compared_as_the_disk_has_it() {
+        let base = std::env::temp_dir().join(format!("aether1_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real_home");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link_home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let home = canonical_or_self(&link);
+        let named = canonical_or_self(&real);
+        assert_eq!(home, named, "a link and its target are the same folder");
+        assert!(too_broad(&named, Some(&home), None, None).is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
