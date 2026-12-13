@@ -627,10 +627,65 @@ const REPLY_RESERVE: u64 = 4;
 /// 16,384-token window for bytes that are not separately sent -- halving the conversation
 /// on exactly the path a model that refuses a tool list lands on.
 fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
-    let fixed = estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas);
     window
         .saturating_sub(window / REPLY_RESERVE)
-        .saturating_sub(fixed)
+        .saturating_sub(fixed_cost(system_prompt, prompt, schemas))
+}
+
+/// What this turn costs before a word of the conversation is counted: the prompt itself,
+/// the question, and the tool definitions where they are sent separately.
+fn fixed_cost(system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
+    estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas)
+}
+
+/// What the model is told about its own budget, in the same arithmetic the harness just
+/// used to decide what fits.
+///
+/// **The operator has had this since #311 and the model has never had any of it.** Driven
+/// against a recording server on 2026-12-13: the prompt as it went over the wire contained
+/// the word "token" nought times, "context" nought, "window" nought. The request carried
+/// `num_ctx` -- so the window was known exactly and told to the *server*, never to the
+/// model. The only thing the model was ever told was the `[EARLIER IN THIS CONVERSATION]`
+/// notice, which is said after an exchange has already fallen off the front: it learns the
+/// window is full one turn too late to do anything about it, and so cannot choose to keep
+/// an answer short, write a result to a note instead of carrying it, or say plainly that
+/// the conversation is getting long.
+///
+/// Every figure here was already worked out by `conversation_budget` and then discarded.
+/// It goes at the very end of the prompt, after the readings, for the reason in
+/// `system_prompt`: it differs every turn by construction, so on the trailing part of the
+/// prompt it costs the attention cache nothing. Nothing above it moves.
+///
+/// Estimates are named as estimates. `estimate_tokens` is four characters to a token, so
+/// the honest word for what it yields is "about"; a figure dressed up as exact would be the
+/// one thing the never-fabricate rule forbids.
+fn budget_block(window: Option<u64>, fixed: u64, sent: usize, stored: usize) -> String {
+    let conversation = format!(
+        "{sent} of the {stored} message{} in this conversation {} in the history above",
+        if stored == 1 { "" } else { "s" },
+        if sent == 1 { "is" } else { "are" }
+    );
+    match window {
+        Some(window) => {
+            let reserve = window / REPLY_RESERVE;
+            format!(
+                "\n[YOUR BUDGET THIS TURN]\nThis model's context window is {window} tokens. \
+                 This prompt, the question and the tool definitions come to about {fixed} of \
+                 them, and {reserve} are held back so you have room to answer. {conversation}. \
+                 The figures are estimates from the text's length, not a count from the \
+                 server. If the room left is tight, keep the answer short and put anything \
+                 worth keeping in a note rather than carrying it in the conversation.\n"
+            )
+        }
+        /* No window to report, and inventing one would be worse than saying so: the model
+        would then reason about a budget nobody measured. The blind path is the gateway and
+        the first turn against a local server, before its probe has answered. */
+        None => format!(
+            "\n[YOUR BUDGET THIS TURN]\nThis provider does not say how big this model's \
+             context window is, so the conversation is held to a fixed number of messages \
+             instead of being measured. {conversation}.\n"
+        ),
+    }
 }
 
 /// How many of these messages fit in `budget` tokens, counting back from the newest.
@@ -2807,13 +2862,18 @@ impl LlmEngine {
 
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
-        let (history, dropped, blind) = match self.window_tokens(&config) {
+        let window_for_budget = self.window_tokens(&config);
+        // Kept so the model can be told the same arithmetic further down; 0 on the blind
+        // path, where `budget_block` says there was nothing to measure against instead.
+        let mut fixed_cost_tokens = 0u64;
+        let (history, dropped, blind) = match window_for_budget {
             Some(window) => {
                 let schemas = if tools_on && native_tools_for(&config) {
                     registry.schemas_json()
                 } else {
                     String::new()
                 };
+                fixed_cost_tokens = fixed_cost(&system_prompt, prompt, &schemas);
                 let (kept, dropped) = history_within_budget(
                     history,
                     conversation_budget(window, &system_prompt, prompt, &schemas),
@@ -2953,6 +3013,15 @@ impl LlmEngine {
                  about what was said earlier.\n"
             ));
         }
+        /* And last of all, what the budget actually is. After the cut notice because the
+        notice explains what already happened and this explains what is left, and after the
+        readings for the cache reason in `system_prompt`. */
+        system_prompt.push_str(&budget_block(
+            window_for_budget,
+            fixed_cost_tokens,
+            history.len(),
+            stored_rows,
+        ));
         /* What the conversation already vouches for, for the link audit: every link the
         operator typed, and from each earlier answer only the sources it cited -- see
         `sources::vouched` for why an answer's other links are not taken on trust. */
@@ -3382,6 +3451,58 @@ impl LlmEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The meter has to agree with the cut, or it is worse than no meter: a model told it
+    /// has room, on the turn the harness is dropping an exchange, would be reasoning from
+    /// a number the harness itself does not believe.
+    #[test]
+    fn the_budget_the_model_is_told_is_the_budget_the_harness_used() {
+        let window = 16_384u64;
+        let prompt = "a question";
+        let system = "x".repeat(20_000); // about 5,000 tokens
+        let schemas = "y".repeat(8_000); // about 2,000 tokens
+        let fixed = fixed_cost(&system, prompt, &schemas);
+        let block = budget_block(Some(window), fixed, 4, 5);
+
+        assert!(block.contains(&window.to_string()), "{block}");
+        assert!(block.contains(&fixed.to_string()), "{block}");
+        // The reply reserve named to the model is the one history_within_budget was held to.
+        assert!(
+            block.contains(&(window / REPLY_RESERVE).to_string()),
+            "{block}"
+        );
+        assert_eq!(
+            window - window / REPLY_RESERVE - fixed,
+            conversation_budget(window, &system, prompt, &schemas),
+            "the three figures in the block must account for the budget exactly"
+        );
+    }
+
+    /// No window is a thing to say, not a number to invent.
+    ///
+    /// A fabricated window is the worst possible content for this block: the model would
+    /// trim an answer, or decline to look something up, against a limit nobody measured.
+    #[test]
+    fn a_provider_that_reports_no_window_is_told_as_much() {
+        let block = budget_block(None, 0, 2, 9);
+        assert!(
+            !block.contains('0'),
+            "no figure may be stated at all: {block}"
+        );
+        assert!(block.contains("does not say how big"), "{block}");
+        assert!(block.contains("2 of the 9 messages"), "{block}");
+    }
+
+    /// One message is one message. The count a conversation crosses first is 1, and
+    /// "1 messages are" is the kind of seam an operator reads as carelessness.
+    #[test]
+    fn the_budget_block_counts_one_message_in_english() {
+        let block = budget_block(Some(8_192), 100, 1, 1);
+        assert!(
+            block.contains("1 of the 1 message in this conversation is"),
+            "{block}"
+        );
+    }
 
     /// A Config with only the fields these tests care about set; everything else is the
     /// cheapest valid value, because a provider decision must not depend on a persona or
