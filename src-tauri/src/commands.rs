@@ -1981,6 +1981,16 @@ pub fn vault_restore_note(engine: &LlmEngine, name: &str) -> Result<crate::vault
     crate::vault::restore_note(engine.db(), name)
 }
 
+/// The operator keeping a note's text as it is on disk, after it was changed outside the app.
+pub fn vault_seal_accept(engine: &LlmEngine, name: &str) -> Result<(), String> {
+    crate::vault::seal::accept(engine.db(), name)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+pub fn vault_seal_restore(engine: &LlmEngine, name: &str) -> Result<(), String> {
+    crate::vault::seal::restore(engine.db(), name)
+}
+
 /// The vault as a graph, for drawing.
 pub fn vault_graph(engine: &LlmEngine) -> crate::vault::reader::Graph {
     crate::vault::reader::graph(engine.db())

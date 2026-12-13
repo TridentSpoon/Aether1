@@ -37,6 +37,7 @@ pub mod curator;
 pub mod dewey;
 pub mod reader;
 pub mod related;
+pub mod seal;
 pub mod search;
 
 /// Cuts `text` to at most `limit` *characters*, adding an ellipsis when it does.
@@ -221,6 +222,7 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         if !path.exists() {
             std::fs::write(&path, contents)
                 .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            seal::record(db, name, "starter");
         }
     }
 
@@ -230,6 +232,8 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
     if crate::spaces::current() == crate::spaces::Space::Owner {
         import_old_memories(db, &root)?;
     }
+    // Once, over whatever is already here. See `seal` for what the ledger is for.
+    seal::baseline(db);
     Ok(root)
 }
 
@@ -407,7 +411,12 @@ pub fn archive_destination(
 /// the link still works after the move -- and because silently deleting a line from a file
 /// the operator writes in themselves is not a thing a memory system should do. Best-effort:
 /// failing to annotate the index is not a reason to fail the archive.
-fn mark_archived_in_index(root: &Path, relative: &str) {
+fn mark_archived_in_index(db: &MemoryDb, relative: &str) {
+    // Not built on when it was changed outside the app: annotating a forged index would seal it.
+    if seal::guard(db, "INDEX.md").is_err() {
+        return;
+    }
+    let root = vault_path(db);
     let index = root.join("INDEX.md");
     let Ok(contents) = std::fs::read_to_string(&index) else {
         return;
@@ -432,6 +441,7 @@ fn mark_archived_in_index(root: &Path, relative: &str) {
         .collect();
     if changed {
         let _ = std::fs::write(&index, format!("{}\n", updated.join("\n")));
+        seal::record(db, "INDEX.md", "app");
     }
 }
 
@@ -444,7 +454,8 @@ pub fn archive(db: &MemoryDb, relative: &str) -> Result<String, String> {
     }
     std::fs::rename(&from, &to)
         .map_err(|e| format!("could not move {} to {}: {e}", from.display(), to.display()))?;
-    mark_archived_in_index(&vault_path(db), relative.trim());
+    seal::moved(db, relative.trim(), &destination);
+    mark_archived_in_index(db, relative.trim());
     Ok(destination)
 }
 
@@ -466,6 +477,7 @@ pub fn unarchive(db: &MemoryDb, archived: &str, original: &str) -> Result<(), St
             to.display()
         )
     })?;
+    seal::moved(db, archived.trim(), original.trim());
     Ok(())
 }
 
@@ -587,6 +599,9 @@ pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, 
 
     std::fs::write(&path, content)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    // The operator typing into their own note and pressing Save is the approval, and it is
+    // also what replaces whatever was sealed, changed outside the app or not.
+    seal::record(db, relative, &seal::author());
 
     Ok(Saved {
         name: relative.to_string(),
@@ -611,6 +626,7 @@ pub fn restore_note(db: &MemoryDb, relative: &str) -> Result<Saved, String> {
     std::fs::write(&path, &previous)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     let _ = std::fs::remove_file(&stash);
+    seal::record(db, relative, &seal::author());
 
     Ok(Saved {
         name: relative.to_string(),
@@ -638,9 +654,12 @@ pub fn prime(db: &MemoryDb) -> String {
         root.display()
     );
 
+    seal::baseline(db);
     for name in ALWAYS_LOADED {
-        let path = root.join(name);
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        /* The sealed text where the file has been changed from outside the app, and a
+        sentence saying so -- see `seal`. A note that is as the app left it comes through
+        exactly as before, with nothing added to the prompt. */
+        let Some((contents, notice)) = seal::for_prompt(db, name) else {
             continue;
         };
         let contents = if contents.len() > MAX_PRIMED_BYTES {
@@ -661,6 +680,9 @@ pub fn prime(db: &MemoryDb) -> String {
             contents
         };
         block.push_str(&format!("\n--- {name} ---\n{contents}"));
+        if let Some(notice) = notice {
+            block.push_str(&format!("\n{notice}"));
+        }
         consulted::record(name, consulted::How::Primed);
     }
 
@@ -670,7 +692,7 @@ pub fn prime(db: &MemoryDb) -> String {
     vault's contents would invalidate on every note written. */
     block.push_str(&dewey::class_table());
 
-    block.push_str(&goals_note(&root));
+    block.push_str(&goals_note(db));
     block.push_str(&consolidation_note(&root));
     block
 }
@@ -715,8 +737,10 @@ fn has_operator_content(text: &str) -> bool {
 /// Only when the note says something. Instructing a model to aim at goals that read
 /// "_Nothing recorded yet._" four times over invites it to invent some, and a companion
 /// that decides what the operator is working toward is worse than one that does not ask.
-fn goals_note(root: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(root.join("goals.md")) else {
+fn goals_note(db: &MemoryDb) -> String {
+    // The sealed text where the file was changed from outside -- the sentence below must be
+    // about the goals the prompt actually carries, not about a line somebody appended.
+    let Some((text, _)) = seal::for_prompt(db, "goals.md") else {
         return String::new();
     };
     if !has_operator_content(&text) {
@@ -768,6 +792,7 @@ fn consolidation_note(root: &Path) -> String {
 pub fn remember(db: &MemoryDb, fact: &str) -> Result<String, String> {
     let root = ensure(db)?;
     let path = root.join("memories.md");
+    seal::guard(db, "memories.md")?;
 
     let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| {
         String::from(
@@ -782,11 +807,13 @@ pub fn remember(db: &MemoryDb, fact: &str) -> Result<String, String> {
 
     std::fs::write(&path, contents)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, "memories.md", "aurora");
 
     // A note the index doesn't mention is a note nothing will ever go looking for. Older
     // vaults were created before memories.md was listed, so link it in rather than
     // leaving them quietly broken.
     link_from_index(
+        db,
         &root,
         "memories",
         "things the operator asked to be remembered",
@@ -951,6 +978,8 @@ pub fn journal_exchange(
     std::fs::create_dir_all(&daily)
         .map_err(|e| format!("could not create {}: {e}", daily.display()))?;
     let path = note_for_day(&daily, &date);
+    let seal_name = relative_name(db, &path);
+    seal::guard(db, &seal_name)?;
 
     let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| {
         /* Filed under 600 as it is created, because an unfiled note is one `find_memory`
@@ -976,8 +1005,9 @@ pub fn journal_exchange(
 
     std::fs::write(&path, contents)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, &seal_name, "journal");
 
-    Ok(relative_name(db, &path))
+    Ok(seal_name)
 }
 
 /// Which note today's exchange is appended to.
@@ -1009,7 +1039,10 @@ fn note_for_day(daily: &Path, date: &str) -> PathBuf {
 
 /// Adds a link to INDEX.md if it isn't already there. Best-effort: failing to update the
 /// index is not a reason to lose what was being remembered.
-fn link_from_index(root: &Path, note: &str, description: &str) {
+fn link_from_index(db: &MemoryDb, root: &Path, note: &str, description: &str) {
+    if seal::guard(db, "INDEX.md").is_err() {
+        return;
+    }
     let index = root.join("INDEX.md");
     let Ok(contents) = std::fs::read_to_string(&index) else {
         return;
@@ -1023,7 +1056,9 @@ fn link_from_index(root: &Path, note: &str, description: &str) {
         updated.push('\n');
     }
     updated.push_str(&format!("- {link} — {description}.\n"));
-    let _ = std::fs::write(&index, updated);
+    if std::fs::write(&index, updated).is_ok() {
+        seal::record(db, "INDEX.md", "app");
+    }
 }
 
 /// A readable listing of the vault: where it is and what is in it. Answers "what do you
@@ -1218,6 +1253,8 @@ mod tests {
             "# Goals\n\n## Now\n\nGet the 4 GB laptop useful.\n",
         )
         .unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "goals.md").unwrap();
         assert!(prime(&db).contains("aim the answer at the goal"));
     }
 
@@ -1834,6 +1871,8 @@ mod tests {
         let (db, root) = fixture("prime");
         ensure(&db).unwrap();
         std::fs::write(root.join("profile.md"), "# Profile\n\nPrefers helix.\n").unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(block.contains("MEMORY VAULT"));
@@ -1882,6 +1921,8 @@ mod tests {
         let (db, root) = fixture("oversize");
         ensure(&db).unwrap();
         std::fs::write(root.join("profile.md"), "x".repeat(MAX_PRIMED_BYTES * 2)).unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(
@@ -1905,6 +1946,8 @@ mod tests {
         );
         assert!(!note.is_char_boundary(MAX_PRIMED_BYTES));
         std::fs::write(root.join("profile.md"), note).unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(block.contains("note truncated"));
@@ -1954,6 +1997,8 @@ mod tests {
         ensure(&db).unwrap();
         // An older vault, created before memories.md was part of the starter index.
         std::fs::write(root.join("INDEX.md"), "# Index\n\n- [[profile]]\n").unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "INDEX.md").unwrap();
 
         remember(&db, "the laptop is called tycho").unwrap();
         let index = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
@@ -2112,7 +2157,7 @@ mod tests {
         let (db, root) = fixture("archive");
         ensure(&db).unwrap();
         std::fs::write(root.join("projects/sourdough.md"), "# Sourdough\n").unwrap();
-        link_from_index(&root, "sourdough", "the starter");
+        link_from_index(&db, &root, "sourdough", "the starter");
 
         let destination = archive(&db, "projects/sourdough.md").unwrap();
         assert_eq!(destination, "archive/projects/sourdough.md");

@@ -4384,6 +4384,8 @@ mod tests {
         crate::vault::ensure(engine.db()).unwrap();
         let profile = crate::vault::vault_path(engine.db()).join("profile.md");
         std::fs::write(&profile, "# Profile\n\nThe operator prefers helix.\n").unwrap();
+        // Written by hand, an edit from outside the app: the operator keeps it, which seals it.
+        crate::vault::seal::accept(engine.db(), "profile.md").unwrap();
 
         let config = engine.load_config();
         let prompt = engine.system_prompt(&config);
