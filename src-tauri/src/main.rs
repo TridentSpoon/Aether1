@@ -2580,6 +2580,46 @@ fn get_messages_rust(
     commands::get_messages(&engine, limit, session_id)
 }
 
+/// Whether the conversation was left mid-turn; see `commands::interrupted_turn`.
+#[tauri::command(async)]
+fn interrupted_turn_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    commands::interrupted_turn(&engine, session_id)
+}
+
+/// Carries an interrupted turn on, streaming the answer. The twin of
+/// `resume_after_action_rust`, for the same reason it is `async`: it runs a whole model turn.
+#[tauri::command(async)]
+fn resume_interrupted_turn_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    managed_ollama: tauri::State<background_services::ManagedOllama>,
+    session_id: Option<String>,
+    stream_id: String,
+) -> Result<serde_json::Value, String> {
+    background_services::note_use(&engine, &managed_ollama);
+    let thought_app = app.clone();
+    let thought_stream = stream_id.clone();
+    commands::resume_interrupted_turn(
+        &engine,
+        session_id,
+        &mut |delta| {
+            let _ = app.emit(
+                "chat-delta",
+                serde_json::json!({ "stream_id": stream_id, "delta": delta }),
+            );
+        },
+        &mut |delta| {
+            let _ = thought_app.emit(
+                "chat-reasoning",
+                serde_json::json!({ "stream_id": thought_stream, "delta": delta }),
+            );
+        },
+    )
+}
+
 /// Rust-native equivalent of DELETE /api/messages (backend/main.py).
 #[tauri::command(async)]
 fn clear_messages_rust(
@@ -4246,6 +4286,8 @@ fn main() {
             pending_actions_rust,
             approve_action_rust,
             resume_after_action_rust,
+            interrupted_turn_rust,
+            resume_interrupted_turn_rust,
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,

@@ -2171,25 +2171,35 @@ pub fn resume_after_action(
     // The answer that follows is grounded in this output, so it is numbered as a source of
     // that turn like any result the tool loop runs itself -- see `sources::carry`.
     tools::sources::carry(&record.tool, &record.args, &result);
-    let envelope = tools::protocol::format_results(&[(record.tool, Ok(result))]);
+    let results = vec![(record.tool, Ok(result))];
+    answer_from_results(engine, &session_id, &results, sink, thought)
+}
+
+/// One model turn answered from tool output the model did not just ask for, stored as only
+/// the reply. Shared by the two ways such output arrives: an approved action, and the steps
+/// of a turn that was interrupted. The caller has already `carry`d each result that should
+/// be numbered as a source.
+fn answer_from_results(
+    engine: &LlmEngine,
+    session_id: &str,
+    results: &[(String, Result<String, String>)],
+    sink: llm::Sink,
+    thought: llm::Sink,
+) -> Result<Value, String> {
+    let envelope = tools::protocol::format_results(results);
     let mut reasoning = String::new();
     let mut tapped = |delta: &str| {
         reasoning.push_str(delta);
         thought(delta);
     };
-    let reply = engine.generate_response_streamed_with_media(
-        &envelope,
-        &session_id,
-        &[],
-        sink,
-        &mut tapped,
-    );
+    let reply =
+        engine.generate_response_streamed_with_media(&envelope, session_id, &[], sink, &mut tapped);
     tools::sources::drop_carried();
     let cited = tools::sources::cited_in(&reply);
     tools::sources::taken();
     let agent_name = engine.agent_name();
     engine.add_message(
-        &session_id,
+        session_id,
         &agent_name.to_lowercase(),
         &tools::sources::for_storage(&reply, &cited),
     );
@@ -2200,6 +2210,94 @@ pub fn resume_after_action(
         "agent_name": agent_name,
         "sources": tools::sources::to_json(&cited),
     }))
+}
+
+/// What the log says a tool did, in words a model can answer from.
+///
+/// A step the crash caught in the middle has no result: it was started and never finished,
+/// and whether it took effect is not something the machine knows. It is handed over as
+/// exactly that, never as success and never as nothing -- the model would otherwise either
+/// claim the work was done or do it a second time.
+fn step_outcome(step: &llm::ActionRecord) -> Result<String, String> {
+    match step.status {
+        llm::ActionStatus::Executed => Ok(step.result.clone().unwrap_or_default()),
+        llm::ActionStatus::Failed => Err(step
+            .result
+            .clone()
+            .unwrap_or_else(|| "it failed".to_string())),
+        _ => Err(
+            "it was started when the app stopped and never finished, so it is not known \
+                  whether it took effect. Say so rather than assuming either way."
+                .to_string(),
+        ),
+    }
+}
+
+/// Whether this conversation has a question that tools were run for and nobody answered --
+/// what a crash, a closed laptop or a restarted model server leaves behind -- and what
+/// they did. Nothing is run to find out: it reads the log.
+///
+/// A turn still being answered right now is not interrupted, and says nothing here.
+pub fn interrupted_turn(engine: &LlmEngine, session_id: Option<String>) -> Result<Value, String> {
+    let key = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    if engine.turn_in_flight(&key) {
+        return Ok(serde_json::json!({ "interrupted": false }));
+    }
+    let Some(turn) = engine
+        .db()
+        .interrupted_turn(&key)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(serde_json::json!({ "interrupted": false }));
+    };
+    let steps: Vec<Value> = turn
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "tool": s.tool,
+                "status": s.status.as_str(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "interrupted": true,
+        "asked": turn.asked,
+        "asked_at": turn.asked_at,
+        "steps": steps,
+    }))
+}
+
+/// Carries an interrupted turn on: hands what its tools already did back to the model and
+/// stores the answer. **Re-runs none of the steps that finished** -- not a read, not a
+/// write -- so a step that finished stays finished and is never paid for twice. (The model
+/// may still ask for a *new* tool call to answer, as in any turn; that is a new step, not a
+/// repeat.) The answer is stored the way any other is; the results themselves are
+/// transient, like the tool loop's.
+pub fn resume_interrupted_turn(
+    engine: &LlmEngine,
+    session_id: Option<String>,
+    sink: llm::Sink,
+    thought: llm::Sink,
+) -> Result<Value, String> {
+    let key = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    if engine.turn_in_flight(&key) {
+        return Err("This conversation is still being answered.".to_string());
+    }
+    let turn = engine
+        .db()
+        .interrupted_turn(&key)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is no interrupted turn to carry on.".to_string())?;
+    let mut results = Vec::with_capacity(turn.steps.len());
+    for step in &turn.steps {
+        let outcome = step_outcome(step);
+        if let Ok(text) = &outcome {
+            tools::sources::carry(&step.tool, &step.args, text);
+        }
+        results.push((step.tool.clone(), outcome));
+    }
+    answer_from_results(engine, &key, &results, sink, thought)
 }
 
 /// Reverses an action that ran.
@@ -4535,6 +4633,195 @@ mod tests {
             !stored.iter().any(|m| m.text.contains("[TOOL RESULTS]")),
             "the envelope was stored as a message: {stored:?}"
         );
+    }
+
+    /// Logs a tool call the way `tools::run` does for an automatic one: in, then out.
+    fn finished_step(engine: &LlmEngine, session: &str, tool: &str, result: &str) -> i64 {
+        let id = engine
+            .db()
+            .log_action(
+                tool,
+                &serde_json::json!({}),
+                false,
+                llm::ActionStatus::Running,
+                None,
+                Some(session),
+            )
+            .unwrap();
+        engine
+            .db()
+            .set_action_outcome(
+                id,
+                llm::ActionStatus::Executed,
+                Some(result),
+                None,
+                Some("automatic"),
+            )
+            .unwrap();
+        id
+    }
+
+    /// The defect this exists for, driven first on the real binary: a turn stores its
+    /// question, runs a tool, and is killed before it answers. The tool's row survived
+    /// complete and the transcript held only the question, with nothing joining them.
+    #[test]
+    fn a_question_whose_tools_finished_but_was_never_answered_is_interrupted() {
+        let engine = resume_engine("interrupted");
+        engine.add_message("sess-i", "user", "How busy is this machine?");
+        finished_step(&engine, "sess-i", "telemetry_detail", "CPU 12%");
+
+        let value = interrupted_turn(&engine, Some("sess-i".to_string())).unwrap();
+        assert_eq!(value["interrupted"], true, "{value}");
+        assert_eq!(value["asked"], "How busy is this machine?");
+        assert_eq!(value["steps"][0]["tool"], "telemetry_detail");
+        assert_eq!(value["steps"][0]["status"], "executed");
+    }
+
+    #[test]
+    fn an_answered_question_is_not_interrupted() {
+        let engine = resume_engine("answered");
+        engine.add_message("sess-a", "user", "How busy?");
+        finished_step(&engine, "sess-a", "telemetry_detail", "CPU 12%");
+        engine.add_message("sess-a", "aurora", "Quiet.");
+        let value = interrupted_turn(&engine, Some("sess-a".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Nothing ran, so there is nothing recorded to carry on from -- that is just a
+    /// question, and asking it again is the way forward.
+    #[test]
+    fn a_question_no_tool_ran_for_is_not_interrupted() {
+        let engine = resume_engine("no_tools");
+        engine.add_message("sess-n", "user", "Hello?");
+        let value = interrupted_turn(&engine, Some("sess-n".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// A card still waiting on the operator is the way forward for that turn. A second
+    /// route to answering it would let one turn be answered twice.
+    #[test]
+    fn a_turn_waiting_on_a_card_is_left_to_the_card() {
+        let engine = resume_engine("card");
+        engine.add_message("sess-c", "user", "Tidy my notes");
+        finished_step(&engine, "sess-c", "search_memory", "found");
+        engine
+            .db()
+            .log_action(
+                "write_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-c"),
+            )
+            .unwrap();
+        let value = interrupted_turn(&engine, Some("sess-c".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Another conversation's tools are not this one's steps.
+    #[test]
+    fn another_conversations_tools_are_not_carried_over() {
+        let engine = resume_engine("other");
+        engine.add_message("sess-x", "user", "Question");
+        finished_step(&engine, "sess-y", "telemetry_detail", "CPU 12%");
+        let value = interrupted_turn(&engine, Some("sess-x".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Carrying a turn on answers once and stores only the answer. With no model configured
+    /// nothing can ask for a new tool, so the log gaining no row shows the replay itself
+    /// runs none -- a finished step is not paid for twice. Once answered, the turn is no
+    /// longer interrupted and cannot be carried on a second time.
+    #[test]
+    fn carrying_an_interrupted_turn_on_answers_it_once_and_reruns_no_step() {
+        let engine = resume_engine("carry");
+        engine.add_message("sess-r", "user", "How busy is this machine?");
+        finished_step(&engine, "sess-r", "telemetry_detail", "CPU 12%");
+        let before = engine.db().recent_actions(50).unwrap().len();
+
+        let mut streamed = String::new();
+        let value = resume_interrupted_turn(
+            &engine,
+            Some("sess-r".to_string()),
+            &mut |d| streamed.push_str(d),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(
+            !value["reply"].as_str().unwrap_or_default().is_empty(),
+            "{value}"
+        );
+        assert!(!streamed.is_empty(), "the answer has to reach the sink too");
+
+        assert_eq!(
+            engine.db().recent_actions(50).unwrap().len(),
+            before,
+            "carrying a turn on must not run a tool"
+        );
+        let stored = engine.db().get_messages("sess-r", 8).unwrap();
+        assert!(stored.iter().any(|m| m.sender != "user"), "{stored:?}");
+        assert!(
+            !stored.iter().any(|m| m.text.contains("[TOOL RESULTS]")),
+            "the envelope was stored as a message: {stored:?}"
+        );
+
+        assert_eq!(
+            interrupted_turn(&engine, Some("sess-r".to_string())).unwrap()["interrupted"],
+            false
+        );
+        assert!(resume_interrupted_turn(
+            &engine,
+            Some("sess-r".to_string()),
+            &mut |_| {},
+            &mut |_| {}
+        )
+        .is_err());
+    }
+
+    /// A tool the crash caught in the middle is handed over as unknown -- not as success,
+    /// which would have the model claim work nobody saw finish, and not as absent, which
+    /// would have it do the work a second time.
+    #[test]
+    fn a_step_caught_mid_run_is_reported_as_unknown_not_as_done() {
+        let engine = resume_engine("mid_run");
+        engine.add_message("sess-m", "user", "Write the note");
+        let id = engine
+            .db()
+            .log_action(
+                "append_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Running,
+                None,
+                Some("sess-m"),
+            )
+            .unwrap();
+        let turn = engine.db().interrupted_turn("sess-m").unwrap().unwrap();
+        assert_eq!(turn.steps[0].id, id);
+        let outcome = step_outcome(&turn.steps[0]);
+        let words = outcome.expect_err("an unfinished step has no result");
+        assert!(words.contains("not known"), "{words}");
+    }
+
+    /// An automatic call is logged as running, not proposed. Logged as proposed, a crash
+    /// in the middle of the tool left a row `pending_actions` offered as an approval card:
+    /// a question nobody asked, whose "yes" would have run the tool again.
+    #[test]
+    fn an_automatic_call_cut_off_leaves_no_approval_card() {
+        let engine = resume_engine("phantom");
+        engine
+            .db()
+            .log_action(
+                "telemetry_detail",
+                &serde_json::json!({}),
+                false,
+                llm::ActionStatus::Running,
+                None,
+                Some("sess-p"),
+            )
+            .unwrap();
+        assert!(engine.db().pending_actions().unwrap().is_empty());
     }
 
     /// A proposal raised outside a chat (the CLI, or a build older than the column) has no

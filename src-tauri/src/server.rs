@@ -489,6 +489,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/turn/interrupted", get(get_interrupted_turn))
+        .route("/api/turn/resume", post(resume_interrupted_turn))
         .route("/api/whoami", get(whoami))
         .route("/api/members", get(list_members).post(add_member))
         .route("/api/members/rename", post(rename_member))
@@ -2745,6 +2747,42 @@ async fn get_messages(
     // A refused conversation id is the caller's mistake, not the server's.
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(rows))
+}
+
+/// Whether this conversation was left mid-turn, and what its tools had already done.
+async fn get_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::interrupted_turn(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The browser twin of `resume_interrupted_turn_rust`: waits for the whole answer, as
+/// `resume_after_action` does, for the same reason. Only the conversation's own space can
+/// carry it on -- the key is derived from the caller, so there is no way to name another's.
+async fn resume_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::resume_interrupted_turn(&engine, q.session_id, &mut |_| {}, &mut |_| {})
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 async fn clear_messages(

@@ -26,6 +26,17 @@ pub struct Message {
     pub timestamp: String,
 }
 
+/// A question that was asked, had tools run for it, and was never answered. See
+/// `MemoryDb::interrupted_turn`.
+#[derive(Debug, Clone)]
+pub struct InterruptedTurn {
+    pub asked: String,
+    pub asked_at: String,
+    /// What the log holds for it, oldest first: finished, failed, or started and never
+    /// finished -- that last one is a tool the crash caught in the middle.
+    pub steps: Vec<ActionRecord>,
+}
+
 /// One conversation, as the history list sees it. The list is derived from the messages
 /// table rather than kept as its own bookkeeping, so a session that exists only because
 /// something was said in it -- including the original hard-coded "default" -- shows up
@@ -1193,6 +1204,64 @@ impl MemoryDb {
                 action_from_row,
             )
             .optional()
+    }
+
+    /// The turn this conversation was in the middle of when the app stopped, if it was.
+    ///
+    /// A turn stores its question first and its answer last, so a conversation whose newest
+    /// message is the operator's has a question nobody answered. When tools ran for that
+    /// question the log still holds what they did -- written as they finished, which is the
+    /// only reason this can be answered at all. The steps are the log's rows for this
+    /// conversation from the moment the question was stored; nothing about a turn is kept
+    /// anywhere else, so none of it can be stale against the transcript.
+    ///
+    /// `None` when there is nothing to carry on: the last word was an answer, no tool ran,
+    /// or something is still waiting on the operator (that card is the way forward, and a
+    /// second route would let a turn be answered twice).
+    pub fn interrupted_turn(&self, session_key: &str) -> rusqlite::Result<Option<InterruptedTurn>> {
+        let conn = self.connect()?;
+        let last: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT sender, text, timestamp FROM messages \
+                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((sender, asked, asked_at)) = last else {
+            return Ok(None);
+        };
+        if sender != "user" {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+             session_id \
+             FROM action_log WHERE session_id = ?1 AND ts >= ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<ActionRecord> = stmt
+            .query_map(params![session_key, asked_at], action_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.iter().any(|r| r.status == ActionStatus::Proposed) {
+            return Ok(None);
+        }
+        let steps: Vec<ActionRecord> = rows
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    ActionStatus::Executed | ActionStatus::Failed | ActionStatus::Running
+                )
+            })
+            .collect();
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InterruptedTurn {
+            asked,
+            asked_at,
+            steps,
+        }))
     }
 
     /// Most recent first -- the order an operator reading back what happened wants.

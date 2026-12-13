@@ -3815,7 +3815,7 @@ document.addEventListener('DOMContentLoaded', () => {
     /// operator has just watched the tool run and knows what is happening. It speaks the
     /// finished reply rather than chunking it as it arrives -- a resumed answer is short,
     /// and the chunked speech chain is the send path's complication, not this one's.
-    async function resumeAfterAction(actionId) {
+    async function resumeAfterAction(actionId, opts = {}) {
         const replyDiv = appendMessage(currentAgentName, '');
         answerBegan();
         let rendered = '';
@@ -3840,13 +3840,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 });
                 try {
-                    data = await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
+                    data = opts.turn
+                        ? await tauriInvoke('resume_interrupted_turn_rust', { sessionId: currentSessionId, streamId })
+                        : await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
                 } finally {
                     unlisten();
                     unlistenReasoning();
                 }
             } else {
-                data = await toolsApi(`/api/actions/${actionId}/resume`, { method: 'POST' });
+                data = await toolsApi(
+                    opts.turn
+                        ? `/api/turn/resume?session_id=${encodeURIComponent(currentSessionId)}`
+                        : `/api/actions/${actionId}/resume`,
+                    { method: 'POST' }
+                );
             }
         } catch (e) {
             // The tool ran and its output is on the card above; only the second answer
@@ -15983,6 +15990,55 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {
             console.warn("Could not load messages", e);
         }
+        await offerInterruptedTurn();
+    }
+
+    /* A question that was asked, had tools run for it, and was never answered: the app
+       stopped between the two. The log holds what the tools did, so this says so and offers
+       to answer from it. The notice costs nothing to find out, and "Continue" hands the finished
+       results to the model without re-running any of them.
+
+       Offered once the history is on screen, and only for the newest question: asking
+       anything new moves it on, so there is no dismiss to build and nothing to forget. */
+    async function offerInterruptedTurn() {
+        let turn;
+        try {
+            turn = IS_TAURI
+                ? await tauriInvoke('interrupted_turn_rust', { sessionId: currentSessionId })
+                : await (async () => {
+                    const resp = await apiFetch(`/api/turn/interrupted?session_id=${encodeURIComponent(currentSessionId)}`);
+                    return resp.ok ? resp.json() : null;
+                })();
+        } catch (e) {
+            console.warn('Could not check for an interrupted turn', e);
+            return;
+        }
+        if (!turn || !turn.interrupted) return;
+
+        const unfinished = turn.steps.filter((s) => s.status === 'running').length;
+        const done = turn.steps.length - unfinished;
+        const parts = [];
+        if (done) parts.push(`${done} tool${done === 1 ? '' : 's'} finished (${turn.steps.filter((s) => s.status !== 'running').map((s) => s.tool).join(', ')})`);
+        if (unfinished) parts.push(`${unfinished} was cut off partway, so what it did is not known`);
+
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/40 bg-cyan-950/20';
+        card.dataset.interruptedTurn = 'true';
+        const text = document.createElement('div');
+        text.className = 'text-xs font-mono text-cyan-100';
+        text.textContent = `This question was never answered. The app stopped after ${parts.join('; ')}. Continue answers from what is already recorded, without re-running it.`;
+        const button = document.createElement('button');
+        button.className = 'mt-2 text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+        button.textContent = '\u25B6 Continue';
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            card.remove();
+            await resumeAfterAction(null, { turn: true });
+        });
+        card.appendChild(text);
+        card.appendChild(button);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
     }
 
     /* Fetched once and reused: the catalogue depends on nothing but the build, so re-fetching

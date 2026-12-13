@@ -788,6 +788,31 @@ pub struct LlmEngine {
     /// for the same reason: it is true of every turn from then on, and saying it every
     /// turn would train the operator to stop reading the line.
     told_history_cut: Mutex<std::collections::HashSet<String>>,
+    /// Conversations with a turn being answered *right now*, by storage key and how many.
+    /// Held for the length of `generate_response_streamed_with_media` and nothing longer,
+    /// so it is only ever a fact about this instant -- never stored, which is the whole
+    /// point (see `code_tasks.rs` on why a stored "running" is a lie after a crash). Its one
+    /// reader asks whether a turn that has tool results and no reply is *interrupted* or
+    /// merely *still going*, and those need opposite answers.
+    turns_in_flight: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Marks a conversation as mid-turn until it is dropped, on every path out of the turn.
+struct TurnInFlight<'a> {
+    map: &'a Mutex<std::collections::HashMap<String, usize>>,
+    key: String,
+}
+
+impl Drop for TurnInFlight<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -806,7 +831,16 @@ impl LlmEngine {
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
             told_history_cut: Mutex::new(std::collections::HashSet::new()),
+            turns_in_flight: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Whether a turn is being answered in this conversation at this moment.
+    pub fn turn_in_flight(&self, session_key: &str) -> bool {
+        self.turns_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_key)
     }
 
     /// What the configured endpoint can run, cached for `AVAILABLE_TTL`.
@@ -2410,6 +2444,18 @@ impl LlmEngine {
     ) -> String {
         let config = self.load_config();
         let start = Instant::now();
+        let _in_flight = {
+            *self
+                .turns_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(session_id.to_string())
+                .or_insert(0) += 1;
+            TurnInFlight {
+                map: &self.turns_in_flight,
+                key: session_id.to_string(),
+            }
+        };
         /* Opened first, before anything can return, so that whatever the caller drains
         afterwards belongs to this turn even when it was answered without a model. */
         crate::tools::sources::begin();
