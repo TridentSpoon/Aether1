@@ -34,6 +34,7 @@
 //!     and it belongs in `code_proxy`, not here.
 
 pub mod client;
+pub mod recipes;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -103,6 +104,11 @@ pub struct Server {
     pub reported_name: String,
     #[serde(default)]
     pub reported_version: String,
+    /// Environment the program is started with, set by the recipe it came from and nothing
+    /// else: a page cannot post one, and a connector whose command changes loses it. `{own}`
+    /// stands for the connector's own writable folder and is filled in at start.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// One tool, as a server described it.
@@ -249,6 +255,12 @@ fn launch(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
         // one: it leaves `--ro-bind / /` in place, and a stub connector asked for
         // `/home/<operator>/secret.txt` and was handed it. See `Access::system_only`.
         &access,
+    )
+    .envs(
+        server
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.replace("{own}", &root.to_string_lossy()))),
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -467,6 +479,51 @@ pub fn probe(db: &MemoryDb, name: &str) -> Result<Server, String> {
     }
     save(db, &servers)?;
     Ok(server)
+}
+
+/// Adds a recipe's connector, checks it, and keeps it only if it starts.
+///
+/// Called from two places that both mean "the operator said yes": the Add button on a recipe
+/// in Settings, and the approval of an `add_connector` card. Neither is a decision this
+/// function makes. It refuses what a recipe says cannot work, because offering a connector
+/// known not to run is worse than not offering it, and it undoes itself when the program
+/// will not start, so a failed add leaves nothing behind to tidy.
+pub fn add_from_recipe(db: &MemoryDb, id: &str, folder: Option<&str>) -> Result<Server, String> {
+    let recipe = recipes::get(id).ok_or_else(|| {
+        format!(
+            "there is no recipe called {id:?}; the recipes are: {}",
+            recipes::RECIPES
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    if recipe.needs_network {
+        return Err(format!("{}: {}", recipe.id, recipe.caveat));
+    }
+    let before = load(db);
+    if before
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(recipe.id))
+    {
+        return Err(format!("{} is already set up", recipe.id));
+    }
+    recipes::has_room(&before)?;
+    let mut after = before.clone();
+    after.push(recipes::build(recipe, folder)?);
+    // The same checks a hand-typed connector gets, including the floor on named folders.
+    save(db, &after)?;
+    match probe(db, recipe.id) {
+        Ok(server) => Ok(server),
+        Err(why) => {
+            let _ = save(db, &before);
+            Err(format!(
+                "{} was not added: {why}. If the program is not installed: {} {}",
+                recipe.id, recipe.install, "AETHER1 does not install it for you."
+            ))
+        }
+    }
 }
 
 /// What the settings pane says about a checked connector: how many tools, who the server

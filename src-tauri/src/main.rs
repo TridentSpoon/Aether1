@@ -2703,6 +2703,22 @@ fn check_connector_rust(
     commands::probe_connector(&engine, &name)
 }
 
+/// Rust-native equivalent of GET /api/connectors/recipes.
+#[tauri::command(async)]
+fn connector_recipes_rust(engine: tauri::State<LlmEngine>) -> Vec<connectors::recipes::RecipeView> {
+    commands::connector_recipes(&engine)
+}
+
+/// Rust-native equivalent of POST /api/connectors/recipes/add.
+#[tauri::command(async)]
+fn add_connector_recipe_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    folder: Option<String>,
+) -> Result<connectors::Server, String> {
+    commands::add_connector_recipe(&engine, &id, folder.as_deref())
+}
+
 /// Rust-native equivalent of GET /api/browser/status.
 #[tauri::command(async)]
 fn browser_status_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
@@ -4331,6 +4347,8 @@ fn main() {
             connectors_rust,
             save_connectors_rust,
             check_connector_rust,
+            connector_recipes_rust,
+            add_connector_recipe_rust,
             allow_connector_tool_rust,
             browser_status_rust,
             browser_take_over_rust,

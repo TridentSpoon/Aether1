@@ -16920,6 +16920,99 @@ document.addEventListener('DOMContentLoaded', () => {
         return res.json();
     }
 
+    async function fetchConnectorRecipes() {
+        if (IS_TAURI) return tauriInvoke('connector_recipes_rust');
+        const res = await apiFetch('/api/connectors/recipes');
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        return res.json();
+    }
+
+    async function addConnectorRecipe(id, folder) {
+        if (IS_TAURI) return tauriInvoke('add_connector_recipe_rust', { id, folder: folder || null });
+        const res = await apiFetch('/api/connectors/recipes/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, folder: folder || null }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    /* The recipes the backend knows, one row each. Text goes in with textContent: a recipe's
+       words are ours, but the habit costs nothing and the folder box is the operator's. */
+    async function renderConnectorRecipes() {
+        const box = document.getElementById('connector-recipes');
+        const errorEl = document.getElementById('connector-recipe-error');
+        if (!box) return;
+        let recipes = [];
+        try {
+            recipes = await fetchConnectorRecipes();
+        } catch (err) {
+            box.textContent = `The recipes could not be read: ${err.message || err}`;
+            return;
+        }
+        box.textContent = '';
+        for (const r of recipes) {
+            const row = document.createElement('div');
+            row.className = 'border border-cyan-500/40 rounded p-2 bg-slate-900';
+            row.dataset.recipe = r.id;
+            const head = document.createElement('div');
+            head.className = 'text-xs font-mono text-cyan-300';
+            head.textContent = `${r.title} (${r.command})`;
+            row.appendChild(head);
+            const about = document.createElement('p');
+            about.className = 'text-[10px] font-mono text-slate-400 leading-snug';
+            about.textContent = r.summary + (r.caveat ? ` ${r.caveat}` : '');
+            row.appendChild(about);
+            let folderEl = null;
+            if (r.folder) {
+                folderEl = document.createElement('input');
+                folderEl.type = 'text';
+                folderEl.placeholder = '/absolute/path/to/a/folder';
+                folderEl.autocomplete = 'off';
+                folderEl.setAttribute('aria-label', `Folder for ${r.title}`);
+                folderEl.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200 mt-1';
+                row.appendChild(folderEl);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'flex items-center gap-2 mt-1';
+            if (r.needs_network) {
+                const no = document.createElement('span');
+                no.className = 'text-[10px] font-mono text-slate-400';
+                no.textContent = 'Cannot be added yet.';
+                actions.appendChild(no);
+            } else if (r.added) {
+                const done = document.createElement('span');
+                done.className = 'text-[10px] font-mono text-slate-400';
+                done.textContent = 'Already added.';
+                actions.appendChild(done);
+            } else {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'text-xs font-mono text-cyan-300 hover:text-cyan-100 border border-cyan-500/40 rounded px-2 py-1 bg-cyan-950/40 cursor-pointer';
+                btn.textContent = 'Add';
+                btn.addEventListener('click', async () => {
+                    if (errorEl) errorEl.textContent = '';
+                    btn.disabled = true;
+                    try {
+                        await addConnectorRecipe(r.id, folderEl ? folderEl.value.trim() : '');
+                        await loadConnectors();
+                    } catch (err) {
+                        if (errorEl) errorEl.textContent = String(err.message || err);
+                        btn.disabled = false;
+                    }
+                });
+                actions.appendChild(btn);
+                const install = document.createElement('span');
+                install.className = 'text-[10px] font-mono text-slate-500';
+                install.textContent = r.install || '';
+                actions.appendChild(install);
+            }
+            row.appendChild(actions);
+            box.appendChild(row);
+        }
+    }
+
     function renderConnectors(servers) {
         if (!connectorsList) return;
         connectorsList.textContent = '';
@@ -17033,6 +17126,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!connectorsList) return;
         try {
             renderConnectors(await fetchConnectors());
+            renderConnectorRecipes();
         } catch (err) {
             connectorsList.textContent = '';
             const failed = document.createElement('p');

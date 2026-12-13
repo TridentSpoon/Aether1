@@ -69,7 +69,7 @@ impl Tool for FindConnector {
             // connected is a fact about the machine and the model should stop asking, while
             // no match is a fact about the query and different words might work.
             let connected = connectors::all_tools(ctx.db).len();
-            return Ok(Outcome::text(if connected == 0 {
+            let base = if connected == 0 {
                 "No connectors are set up on this machine, so there are no outside tools to \
                  reach. Say so rather than describing what one would have done."
                     .to_string()
@@ -78,7 +78,8 @@ impl Tool for FindConnector {
                     "None of the {connected} connector tools match that. Say so, or try \
                      different words."
                 )
-            }));
+            };
+            return Ok(Outcome::text(format!("{base}{}", recipe_hint(ctx, task))));
         }
         Ok(Outcome::text(describe(&matches)))
     }
@@ -136,6 +137,40 @@ fn describe(matches: &[connectors::Match]) -> String {
         "Call one with use_connector. The operator is asked before it runs unless they have \
          already said this tool may run without asking.",
     );
+    out
+}
+
+/// A line about the recipes that would answer `task`, for when no connector does.
+///
+/// Only recipes not already added and not known to be unable to run; the model is told what
+/// to do about it, which is ask. Nothing is added by this, and nothing about recipes sits in
+/// the prompt until a search comes up empty -- the same discovery-by-call the rest of this
+/// module is built on.
+fn recipe_hint(ctx: &ToolContext, task: &str) -> String {
+    let have = connectors::load(ctx.db);
+    let offers: Vec<_> = connectors::recipes::matching(task)
+        .into_iter()
+        .filter(|r| !r.needs_network && !have.iter().any(|s| s.name == r.id))
+        .take(3)
+        .collect();
+    if offers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nA recipe exists that could do this, and is not set up yet. Offer it; do not add it \
+         yourself -- `add_connector` puts the question to the operator:",
+    );
+    for r in offers {
+        out.push_str(&format!(
+            "\n- {:?}: {}{}",
+            r.id,
+            r.summary,
+            match r.folder {
+                Some(what) => format!(" (needs {what})"),
+                None => String::new(),
+            }
+        ));
+    }
     out
 }
 
@@ -230,6 +265,78 @@ impl Tool for UseConnector {
                 format!("run {tool} on the {name} connector with {arguments}")
             }
             _ => format!("run {tool} on the {name} connector"),
+        }
+    }
+}
+
+// -------------------------------------------------------------- add_connector
+
+pub struct AddConnector;
+
+impl Tool for AddConnector {
+    fn name(&self) -> &'static str {
+        "add_connector"
+    }
+
+    fn description(&self) -> &'static str {
+        "Ask the operator to set up a connector from a known recipe, after find_connector says one exists. They are asked first; nothing is added unless they agree."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "recipe": {
+                    "type": "string",
+                    "description": "The recipe's id, exactly as find_connector gave it."
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "The full path of the folder, only for a recipe that needs one."
+                }
+            },
+            "required": ["recipe"]
+        })
+    }
+
+    fn mutating(&self) -> bool {
+        true
+    }
+
+    /// Asked every time. A connector is somebody else's program that will be started on this
+    /// machine whenever Aurora wants a tool from it; "always allow adding connectors" would
+    /// be a standing yes to that, given before anybody has said which program.
+    fn always_allowable(&self) -> bool {
+        false
+    }
+
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let recipe = args
+            .get("recipe")
+            .and_then(Value::as_str)
+            .ok_or("missing required string argument \"recipe\"")?;
+        let folder = args.get("folder").and_then(Value::as_str);
+        let server = connectors::add_from_recipe(ctx.db, recipe, folder)?;
+        Ok(Outcome::text(format!(
+            "Added the {} connector: {}. It runs confined, with no network, and each tool it \
+             offers still asks before it runs unless the operator says otherwise.",
+            server.name, server.status
+        )))
+    }
+
+    fn preview(&self, args: &Value) -> String {
+        let id = args
+            .get("recipe")
+            .and_then(Value::as_str)
+            .unwrap_or("a connector");
+        let what = connectors::recipes::get(id)
+            .map(|r| format!("{} ({})", r.title.to_lowercase(), r.command))
+            .unwrap_or_else(|| id.to_string());
+        match args.get("folder").and_then(Value::as_str) {
+            Some(folder) => {
+                format!("set up the {id} connector -- {what} -- with read access to {folder}")
+            }
+            None => format!("set up the {id} connector -- {what}"),
         }
     }
 }
@@ -390,5 +497,87 @@ mod tests {
             )
             .expect_err("it is refused");
         assert!(err.contains("must be an object"), "{err}");
+    }
+
+    /// When nothing set up answers a request, the model is told a recipe could -- and told to
+    /// ask, because adding one is the operator's decision.
+    #[test]
+    fn an_empty_search_points_at_the_recipe_that_would_answer() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let reply = FindConnector
+            .call(&json!({ "task": "what time is it in Tokyo" }), &ctx)
+            .expect("it answers");
+        assert!(reply.result.contains("\"time\""), "{}", reply.result);
+        assert!(reply.result.contains("add_connector"), "{}", reply.result);
+        assert!(
+            reply.result.contains("do not add it yourself"),
+            "{}",
+            reply.result
+        );
+    }
+
+    /// A recipe already set up is not offered again, and one that cannot run is not offered.
+    #[test]
+    fn a_recipe_already_added_or_unable_to_run_is_not_offered() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let web = FindConnector
+            .call(&json!({ "task": "fetch a web page" }), &ctx)
+            .expect("it answers");
+        assert!(!web.result.contains("add_connector"), "{}", web.result);
+
+        let have = Server {
+            name: "time".into(),
+            command: "true".into(),
+            ..Server::default()
+        };
+        connectors::save(&db, &[have]).expect("it saves");
+        let again = FindConnector
+            .call(&json!({ "task": "what time is it in Tokyo" }), &ctx)
+            .expect("it answers");
+        assert!(!again.result.contains("add_connector"), "{}", again.result);
+    }
+
+    #[test]
+    fn add_connector_is_always_asked_about_and_says_what_it_would_set_up() {
+        assert!(AddConnector.mutating());
+        assert!(!AddConnector.always_allowable());
+        let said = AddConnector.preview(&json!({ "recipe": "files", "folder": "/srv/docs" }));
+        assert!(said.contains("files"), "{said}");
+        assert!(said.contains("/srv/docs"), "{said}");
+        assert!(said.contains("mcp-server-filesystem"), "{said}");
+    }
+
+    #[test]
+    fn adding_what_a_recipe_says_cannot_work_is_refused() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "fetch" }), &ctx)
+            .expect_err("a recipe that needs a network cannot be added");
+        assert!(why.contains("Cannot work yet"), "{why}");
+        assert!(connectors::load(&db).is_empty(), "and nothing was saved");
+    }
+
+    #[test]
+    fn an_unknown_recipe_is_refused_naming_the_ones_there_are() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "teleport" }), &ctx)
+            .expect_err("there is no such recipe");
+        assert!(why.contains("time") && why.contains("files"), "{why}");
+    }
+
+    #[test]
+    fn a_folder_the_floor_refuses_is_refused_for_a_recipe_too() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "files", "folder": "/" }), &ctx)
+            .expect_err("the whole disk is not a folder to hand over");
+        assert!(why.contains("whole disk"), "{why}");
+        assert!(connectors::load(&db).is_empty());
     }
 }
