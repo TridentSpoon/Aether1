@@ -2453,6 +2453,16 @@ fn resume_after_action_rust(
     )
 }
 
+/// The operator's answer to a question the companion asked; see `commands::answer_question`.
+#[tauri::command(async)]
+fn answer_question_rust(
+    engine: tauri::State<LlmEngine>,
+    id: i64,
+    answer: String,
+) -> Result<serde_json::Value, String> {
+    commands::answer_question(&engine, id, &answer, "operator")
+}
+
 #[tauri::command(async)]
 fn undo_action_rust(engine: tauri::State<LlmEngine>, id: i64) -> Result<serde_json::Value, String> {
     commands::undo_action(&engine, id)
@@ -4298,6 +4308,7 @@ fn main() {
             pending_actions_rust,
             approve_action_rust,
             resume_after_action_rust,
+            answer_question_rust,
             interrupted_turn_rust,
             resume_interrupted_turn_rust,
             undo_action_rust,

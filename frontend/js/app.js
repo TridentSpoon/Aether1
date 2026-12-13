@@ -3348,7 +3348,123 @@ document.addEventListener('DOMContentLoaded', () => {
         return resp.status === 204 ? null : resp.json();
     }
 
+    /* A question the companion cannot answer for herself. It is a proposal underneath -- it
+       survives a restart, expires, and is answered by a route that checks who is asking --
+       but it asks for words, not permission, so it does not wear the approval card: no
+       "stop asking", no approver gate. Whoever's conversation it is answers it, and the
+       answer goes back to the model the way an approved action's result does.
+
+       With options the answer is a tap on one of them; without, a line of text. A reply the
+       backend refuses saves nothing and leaves the card answerable. */
+    function renderQuestionCard(action) {
+        const args = action.args || {};
+        const options = Array.isArray(args.options) ? args.options : [];
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/50 bg-cyan-950/20';
+        card.dataset.actionId = action.id;
+        card.dataset.question = 'true';
+
+        const header = document.createElement('div');
+        header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/30 text-xs font-mono text-cyan-300';
+        header.innerHTML = `<span>\u2753 <strong>ASKING YOU</strong></span><span>${new Date().toLocaleTimeString()}</span>`;
+        card.appendChild(header);
+
+        const question = document.createElement('div');
+        question.className = 'text-cyan-100 text-sm my-2 break-words';
+        question.textContent = args.question || action.preview || '';
+        card.appendChild(question);
+
+        const status = document.createElement('div');
+        status.className = 'text-xs font-mono text-slate-400 mt-2';
+        const controls = document.createElement('div');
+        controls.className = 'flex flex-wrap gap-2 mt-2';
+        const all = [];
+
+        const settle = (text, tone) => {
+            all.forEach((el) => { el.disabled = true; });
+            controls.classList.add('hidden');
+            status.textContent = text;
+            status.className = `text-xs font-mono mt-2 ${tone || 'text-slate-400'}`;
+        };
+
+        const send = async (text) => {
+            const typed = (text || '').trim();
+            if (!typed) return;
+            all.forEach((el) => { el.disabled = true; });
+            status.textContent = 'Sending\u2026';
+            try {
+                const data = IS_TAURI
+                    ? await tauriInvoke('answer_question_rust', { id: action.id, answer: typed })
+                    : await toolsApi(`/api/actions/${action.id}/answer`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ answer: typed })
+                    });
+                settle(`\u2714 You answered: ${typed}`, 'text-emerald-300');
+                if (data && data.session_id) await resumeAfterAction(action.id);
+            } catch (e) {
+                // Refused answers save nothing, so the question is still there to answer.
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+
+        if (options.length) {
+            options.forEach((option) => {
+                const btn = document.createElement('button');
+                btn.className = 'text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+                btn.textContent = String(option);
+                btn.onclick = () => send(String(option));
+                controls.appendChild(btn);
+                all.push(btn);
+            });
+        } else {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.maxLength = 500;
+            input.placeholder = 'Type your answer';
+            input.className = 'flex-1 min-w-[12rem] text-xs font-mono bg-slate-900 border border-cyan-500/40 text-cyan-100 px-2 py-1 rounded';
+            const sendBtn = document.createElement('button');
+            sendBtn.className = 'text-xs font-mono border border-emerald-500/50 text-emerald-300 px-3 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/40 cursor-pointer';
+            sendBtn.textContent = '\u2714 Answer';
+            sendBtn.onclick = () => send(input.value);
+            input.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') { ev.preventDefault(); send(input.value); }
+            });
+            controls.appendChild(input);
+            controls.appendChild(sendBtn);
+            all.push(input, sendBtn);
+        }
+
+        const skip = document.createElement('button');
+        skip.className = 'text-xs font-mono border border-slate-500/50 text-slate-300 px-3 py-1 rounded bg-slate-900/40 hover:bg-slate-800/40 cursor-pointer';
+        skip.textContent = 'Skip';
+        skip.onclick = async () => {
+            all.forEach((el) => { el.disabled = true; });
+            try {
+                if (IS_TAURI) await tauriInvoke('reject_action_rust', { id: action.id });
+                else await toolsApi(`/api/actions/${action.id}/reject`, { method: 'POST' });
+                settle('Skipped', 'text-slate-400');
+            } catch (e) {
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+        controls.appendChild(skip);
+        all.push(skip);
+
+        card.appendChild(controls);
+        card.appendChild(status);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+        voiceEngine.playSFX('alert');
+        return card;
+    }
+
     function renderApprovalCard(action) {
+        if (action.tool === 'ask_operator') return renderQuestionCard(action);
         const card = document.createElement('div');
         card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-amber-500/50 bg-amber-950/20';
         card.dataset.actionId = action.id;

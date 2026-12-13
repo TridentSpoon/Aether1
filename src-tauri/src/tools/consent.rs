@@ -201,6 +201,49 @@ pub fn approve(
     outcome.map(|o| o.result)
 }
 
+/// Records the operator's answer to a question the companion asked, and returns the text to
+/// hand back to the model.
+///
+/// The answer is checked against the question *before* anything is claimed, so one that
+/// does not fit (a choice that was not offered, an empty or over-long reply) is refused and
+/// the question stays open -- nothing is saved, and it can be answered again. Only then is
+/// the proposal claimed in one statement, as `approve` does, so two answers arriving
+/// together cannot both land. The answer becomes the proposal's result, which is how
+/// `resume_after_action` hands it to the model.
+pub fn answer(db: &MemoryDb, id: i64, answer: &str, answered_by: &str) -> Result<String, String> {
+    let _ = db.expire_stale_proposals(PROPOSAL_TTL_MINUTES);
+    let record = db
+        .get_action(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no action {id}"))?;
+    if record.tool != super::ask::NAME {
+        return Err(format!("{} is not a question", record.tool));
+    }
+    if record.status != ActionStatus::Proposed {
+        return Err(format!(
+            "that question is already {}, so it cannot be answered",
+            record.status.as_str()
+        ));
+    }
+    let checked = super::ask::check_answer(&record.args, answer)?;
+    if !db
+        .claim_proposal(id, ActionStatus::Running)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("that question was answered a moment ago".to_string());
+    }
+    let result = format!("The operator answered: {checked}");
+    db.set_action_outcome(
+        id,
+        ActionStatus::Executed,
+        Some(&result),
+        None,
+        Some(answered_by),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 /// Reverses an action that ran, using the undo payload it recorded at the time.
 ///
 /// Only an executed action can be undone, and only once -- the row moves to `undone`, so a
