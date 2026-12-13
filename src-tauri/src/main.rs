@@ -1940,8 +1940,14 @@ fn code_run_approved_rust(
     engine: tauri::State<LlmEngine>,
     command: String,
     remember_similar: bool,
+    before: Option<Vec<String>>,
 ) -> Result<String, String> {
-    commands::code_run_approved(&engine, &command, remember_similar)
+    commands::code_run_approved(
+        &engine,
+        &command,
+        remember_similar,
+        before.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Makes ~/Projects/<name> and makes it the AETHER CODE project folder.
@@ -1951,9 +1957,14 @@ fn code_new_project_rust(engine: tauri::State<LlmEngine>, name: String) -> Resul
 }
 
 /// Where an approved command runs, and the line To terminal types to run it there too.
+/// `before` is the suggestion's lines above it, so a cd among them carries.
 #[tauri::command(async)]
-fn code_run_folder_rust(engine: tauri::State<LlmEngine>, command: String) -> serde_json::Value {
-    commands::code_run_folder(&engine, &command)
+fn code_run_folder_rust(
+    engine: tauri::State<LlmEngine>,
+    command: String,
+    before: Option<Vec<String>>,
+) -> serde_json::Value {
+    commands::code_run_folder(&engine, &command, before.as_deref().unwrap_or_default())
 }
 
 #[tauri::command(async)]
@@ -2713,6 +2724,18 @@ fn vault_restore_note_rust(
     name: String,
 ) -> Result<vault::Saved, String> {
     commands::vault_restore_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/accept.
+#[tauri::command(async)]
+fn vault_seal_accept_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_accept(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/restore.
+#[tauri::command(async)]
+fn vault_seal_restore_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_restore(&engine, &name)
 }
 
 /// Rust-native equivalent of GET /api/vault/graph.
@@ -4264,6 +4287,8 @@ fn main() {
             vault_note_rust,
             vault_save_note_rust,
             vault_restore_note_rust,
+            vault_seal_accept_rust,
+            vault_seal_restore_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,

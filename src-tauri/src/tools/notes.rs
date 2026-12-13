@@ -79,6 +79,9 @@ impl Tool for AppendNote {
         let relative = string_arg(args, "note")?;
         let content = string_arg(args, "content")?;
         let path = vault::resolve_note(ctx.db, relative)?;
+        // Not onto a note whose text was changed outside the app: reading it, adding to it
+        // and sealing the result would turn whatever was put there into something she wrote.
+        vault::seal::guard(ctx.db, relative)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -107,6 +110,7 @@ impl Tool for AppendNote {
 
         std::fs::write(&path, &next)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        vault::seal::record(ctx.db, relative, "aurora");
 
         Ok(Outcome::reversible(
             format!("Added {} bytes to {relative}", content.len()),
@@ -154,6 +158,9 @@ impl Tool for WriteNote {
         let relative = string_arg(args, "note")?;
         let content = string_arg(args, "content")?;
         let path = vault::resolve_note(ctx.db, relative)?;
+        // Not onto a note whose text was changed outside the app: reading it, adding to it
+        // and sealing the result would turn whatever was put there into something she wrote.
+        vault::seal::guard(ctx.db, relative)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -170,6 +177,7 @@ impl Tool for WriteNote {
 
         std::fs::write(&path, content)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        vault::seal::record(ctx.db, relative, "aurora");
 
         Ok(Outcome::reversible(
             format!(
@@ -266,6 +274,7 @@ fn undo_note(undo: &Value, ctx: &ToolContext) -> Result<String, String> {
     if undo.get("created").and_then(Value::as_bool) == Some(true) {
         std::fs::remove_file(&path)
             .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+        vault::seal::forget(ctx.db, relative);
         return Ok(format!("Removed {relative} again"));
     }
 
@@ -275,6 +284,7 @@ fn undo_note(undo: &Value, ctx: &ToolContext) -> Result<String, String> {
         .ok_or("the undo record has no previous contents")?;
     std::fs::write(&path, previous)
         .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
+    vault::seal::record(ctx.db, relative, "aurora");
     Ok(format!("Restored {relative}"))
 }
 

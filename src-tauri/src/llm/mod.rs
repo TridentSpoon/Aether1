@@ -2737,6 +2737,12 @@ impl LlmEngine {
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
+        /* When the turns that do not fit are named below, they are named by the day they
+        happened on, so the dates have to be taken while the whole history is still here.
+        Timestamps only: the text of a dropped turn is not wanted, and this runs on every
+        turn of every conversation. */
+        let history_stamps: Vec<String> = history.iter().map(|m| m.timestamp.clone()).collect();
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
         let (history, dropped, blind) = match self.window_tokens(&config) {
@@ -2766,8 +2772,21 @@ impl LlmEngine {
         asked for `HISTORY_ROWS_CEILING` and the rest were left in the table. They are as
         absent from the turn as the ones the budget cut, so they are counted here -- without
         this, a long conversation was told that four messages had been left out while forty
-        were. */
+        were. Kept apart from `dropped_from_read` below, which is a count of *these* rows and
+        is what the note lookup can name. */
+        let dropped_from_read = dropped;
         let dropped = dropped + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
+        /* Which notes hold the turns that did not fit. Worked out once and used twice: the
+        operator is told in the trace below, and the model is told in the prompt after it. */
+        let dropped_turns_in = if dropped_from_read > 0 {
+            crate::vault::dropped_turns_note(
+                &self.db,
+                &history_stamps[..dropped_from_read.min(history_stamps.len())],
+            )
+        } else {
+            None
+        };
+
         /* Said when the window first starts cutting, and again whenever the count has
         doubled -- not every turn, which would train the operator to stop reading the line,
         and not once, which would leave a two-message notice standing in for forty. */
@@ -2782,23 +2801,95 @@ impl LlmEngine {
             }
         };
         let cut_trace = if dropped > 0 && tell_again {
-            crate::tools::protocol::trace_of(&if blind {
-                format!(
-                    "{dropped} older messages were not sent with this one: {} does not say \
-                     how big this model's window is, so the conversation is held to the \
-                     newest {HISTORY_ROWS_BLIND}",
-                    config.provider.key()
-                )
-            } else {
-                format!(
-                    "{dropped} older messages did not fit this model's window and were \
-                     not sent with this one"
-                )
+            /* Where they went, not merely that they went. The operator asked that nothing
+            be culled when a conversation passes its limit, and nothing is: the journal has
+            written every exchange into `daily/` verbatim all along. What was missing was
+            anybody being told so -- this line used to end at "were not sent with this
+            one", which reads exactly like the beginning of the conversation is gone. */
+            /* Both halves agree with the count. "1 older messages" was in the line this
+            replaces, and a conversation crosses the budget one message at a time, so one
+            is the count the operator sees first and most often. */
+            let (said, kept) = match (blind, dropped == 1) {
+                /* No window to measure against, so the reason is the provider's silence
+                rather than a window that filled -- see `window_tokens`. */
+                (true, true) => (
+                    format!(
+                        "1 older message was not sent with this one: {} does not say how \
+                         big this model's window is, so the conversation is held to the \
+                         newest {HISTORY_ROWS_BLIND}",
+                        config.provider.key()
+                    ),
+                    "it is kept in full in",
+                ),
+                (true, false) => (
+                    format!(
+                        "{dropped} older messages were not sent with this one: {} does not \
+                         say how big this model's window is, so the conversation is held to \
+                         the newest {HISTORY_ROWS_BLIND}",
+                        config.provider.key()
+                    ),
+                    "they are kept in full in",
+                ),
+                (false, true) => (
+                    "1 older message did not fit this model's window and was not sent \
+                     with this one"
+                        .to_string(),
+                    "it is kept in full in",
+                ),
+                (false, false) => (
+                    format!(
+                        "{dropped} older messages did not fit this model's window and \
+                         were not sent with this one"
+                    ),
+                    "they are kept in full in",
+                ),
+            };
+            crate::tools::protocol::trace_of(&match &dropped_turns_in {
+                Some(notes) => format!("{said} -- {kept} {notes}"),
+                None => said,
             })
         } else {
             String::new()
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
+
+        /* And the model is told the same thing, because the trace above is the operator's
+        line and the model never sees it. Said on **every** turn the window is cutting,
+        unlike the trace, which is said once: the operator only needs telling that this
+        conversation has started overflowing, while the model needs to know on the turn it
+        is actually asked about something it cannot see.
+
+        Appended here rather than in `per_turn` because `dropped` is not known until the
+        prompt has been assembled and measured -- that is the whole point of budgeting
+        against the finished prompt. It therefore adds a line the budget did not count;
+        `REPLY_RESERVE` holds back a quarter of the window, which absorbs one sentence
+        comfortably. It lands after the telemetry, on the part of the prompt that differs
+        every turn anyway, so it costs the attention cache nothing. */
+        if let Some(notes) = &dropped_turns_in {
+            /* What to do about it depends on whether this turn has tools. Review caught
+            this: the turn below is sent without tool definitions when they are off, and
+            there is no tool loop, so telling the model to `read_file` would be telling it
+            to do something it cannot do on this turn. That is not a harmless extra
+            sentence -- a model told it can look something up, and then unable to, answers
+            from a guess instead, which is the one failure this whole notice exists to
+            prevent. With tools off the honest instruction is the opposite: say you cannot
+            see it, and say where it is, so the operator can open the file themselves. */
+            let what_to_do = if tools_on {
+                "If the operator refers to something you cannot see, read that with \
+                 read_file rather than saying you do not recall it."
+            } else {
+                "You have no tools on this turn, so you cannot open it yourself. If the \
+                 operator refers to something you cannot see, say so plainly and tell them \
+                 which note it is in."
+            };
+            system_prompt.push_str(&format!(
+                "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
+                 model's window, so its {dropped} oldest messages are not in the history \
+                 above. They are not lost: every exchange is written to the vault word for \
+                 word, and these are in {notes}. {what_to_do} Never answer from a guess \
+                 about what was said earlier.\n"
+            ));
+        }
         /* What the conversation already vouches for, for the link audit: every link the
         operator typed, and from each earlier answer only the sources it cited -- see
         `sources::vouched` for why an answer's other links are not taken on trust. */
@@ -4360,6 +4451,8 @@ mod tests {
         crate::vault::ensure(engine.db()).unwrap();
         let profile = crate::vault::vault_path(engine.db()).join("profile.md");
         std::fs::write(&profile, "# Profile\n\nThe operator prefers helix.\n").unwrap();
+        // Written by hand, an edit from outside the app: the operator keeps it, which seals it.
+        crate::vault::seal::accept(engine.db(), "profile.md").unwrap();
 
         let config = engine.load_config();
         let prompt = engine.system_prompt(&config);

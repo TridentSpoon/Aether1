@@ -108,17 +108,42 @@ impl Tool for ReadFile {
         // A note fetched by name is the strongest form of "this is where the answer came
         // from", so it is worth reporting to the HUD. Only vault files: the rest of the
         // filesystem is not the operator's memory and does not belong in that footer.
-        if let Some(note) = crate::vault::note_in_vault(ctx.db, &path) {
-            crate::vault::consulted::record(&note, crate::vault::consulted::How::Read);
+        let note = crate::vault::note_in_vault(ctx.db, &path);
+        if let Some(note) = &note {
+            crate::vault::consulted::record(note, crate::vault::consulted::How::Read);
         }
+
+        /* What the vault was sealed as, where a note has been changed from outside the app:
+        the sealed text and a sentence saying so, rather than the file -- see `vault::seal`.
+        A note nobody touched comes through exactly as before. */
+        let (shown, notice): (std::borrow::Cow<str>, Option<String>) = match note.as_deref() {
+            Some(note) => match crate::vault::seal::for_prompt(ctx.db, note) {
+                // Whatever the seal returns stands in for the file, including nothing at all
+                // for a note planted from outside: the text is withheld, not warned about.
+                Some((sealed, notice))
+                    if notice.is_some()
+                        && !matches!(
+                            crate::vault::seal::check(ctx.db, note),
+                            crate::vault::seal::State::Unverifiable
+                        ) =>
+                {
+                    (std::borrow::Cow::Owned(sealed), notice)
+                }
+                // As before, size cap and all, for a note that is as it was left.
+                Some((_, notice)) => (std::borrow::Cow::Borrowed(text), notice),
+                None => (std::borrow::Cow::Borrowed(text), None),
+            },
+            None => (std::borrow::Cow::Borrowed(text), None),
+        };
+        let notice = notice.map(|n| format!("\n{n}")).unwrap_or_default();
 
         Ok(Outcome::text(if truncated {
             format!(
-                "{} (first {MAX_FILE_BYTES} bytes of {total}):\n{text}\n[truncated]",
+                "{} (first {MAX_FILE_BYTES} bytes of {total}):\n{shown}\n[truncated]{notice}",
                 path.display(),
             )
         } else {
-            format!("{}:\n{text}", path.display())
+            format!("{}:\n{shown}{notice}", path.display())
         }))
     }
 }

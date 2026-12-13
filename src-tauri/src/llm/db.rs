@@ -861,6 +861,37 @@ impl MemoryDb {
     /// strings. `localtime` matters -- a journal note filed under yesterday's date because
     /// the machine is west of UTC is a note the operator cannot find by looking for the day
     /// it happened on.
+    /// The local calendar date a stored timestamp fell on, as `"2026-09-14"`.
+    ///
+    /// **A message's `timestamp` is UTC and a journal note's name is local, so one cannot be
+    /// used to find the other without this.** The column defaults to `CURRENT_TIMESTAMP`,
+    /// which SQLite writes in UTC, while `local_now` above deliberately asks for
+    /// `localtime` -- for the reason its own comment gives, that a note filed under the
+    /// wrong day is a note the operator cannot find.
+    ///
+    /// The gap is not hypothetical and it is not small where it bites. Measured: at UTC+2,
+    /// a message sent at 00:30 local is stored as `2026-12-12 22:30`, so taking the date
+    /// off the stamp gives the 12th while the note it was written to is named the 13th.
+    /// West of UTC it goes the other way -- 19:30 in Los Angeles is stored as the next day.
+    /// Either way the lookup misses, and a pointer that misses is no pointer at all.
+    ///
+    /// Converted by SQLite rather than arithmetic here, so this and `local_now` are the
+    /// same conversion by construction and cannot drift apart over a timezone or a DST
+    /// boundary. `None` when the text is not a timestamp SQLite recognises, which is the
+    /// honest answer: a date guessed from an unparseable stamp would point somewhere wrong.
+    pub fn local_date_of(&self, utc_timestamp: &str) -> Option<String> {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT date(?1, 'localtime')",
+                    params![utc_timestamp],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn local_now(&self) -> (String, String) {
         self.connect()
             .and_then(|conn| {
