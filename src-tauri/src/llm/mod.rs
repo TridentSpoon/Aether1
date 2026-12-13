@@ -13,6 +13,15 @@ pub mod ledger;
 mod persona;
 mod pricing;
 pub(crate) mod providers;
+mod recap;
+
+/// The vault folder the conversation recaps live in, for `vault::ensure`.
+///
+/// A function rather than a re-export because `recap` is private to this module: what the
+/// vault needs to know about recaps is the name of their folder and nothing else.
+pub fn recap_dir() -> &'static str {
+    recap::RECAP_DIR
+}
 pub mod routing;
 pub mod seats;
 mod stt;
@@ -615,12 +624,35 @@ fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: 
         .saturating_sub(fixed)
 }
 
+/// What a turn decided to send of its conversation, and what that cost.
+struct Sent {
+    /// Every message the turn read, in the order they were said -- not only the ones it is
+    /// sending. The front of this is what the recap fold reads, and holding the whole
+    /// window is what lets the fold run without going back to the database (see
+    /// `recap::start`).
+    window: Vec<Message>,
+    /// How many were left off the front because they did not fit, which is also the index
+    /// in `window` where what is sent begins.
+    dropped: usize,
+    /// The tokens the sent ones came to. Read by `recap::due`, which starts the next fold
+    /// once a conversation has spent most of its budget -- *before* the window cuts, so the
+    /// recap is on disk by the time it does.
+    spent: u64,
+}
+
+impl Sent {
+    /// The messages actually going to the model.
+    fn kept(&self) -> &[Message] {
+        &self.window[self.dropped..]
+    }
+}
+
 /// How many of these messages fit in `budget` tokens, counting back from the newest.
 ///
 /// Returns them in the order they were said, with the number left off the front. Counting
 /// backwards is the point: the newest turns are the ones the question is about, and a
 /// forward walk would spend the budget on what the conversation has moved past.
-fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, usize) {
+fn history_within_budget(history: Vec<Message>, budget: u64) -> Sent {
     let total = history.len();
     let mut spent = 0u64;
     let mut kept = 0usize;
@@ -633,7 +665,11 @@ fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, u
         kept += 1;
     }
     let kept = kept.min(total);
-    (history[total - kept..].to_vec(), total - kept)
+    Sent {
+        window: history,
+        dropped: total - kept,
+        spent,
+    }
 }
 
 impl Config {
@@ -784,10 +820,6 @@ pub struct LlmEngine {
     /// Conversations that have already been told Auto is sending them off this machine, so
     /// the fuller notice is the first online turn's and not every one's.
     told_going_online: Mutex<std::collections::HashSet<String>>,
-    /// Conversations that have already been told the window is cutting their oldest turns,
-    /// for the same reason: it is true of every turn from then on, and saying it every
-    /// turn would train the operator to stop reading the line.
-    told_history_cut: Mutex<std::collections::HashSet<String>>,
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -805,7 +837,6 @@ impl LlmEngine {
             reported_missing: Mutex::new(std::collections::HashSet::new()),
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
-            told_history_cut: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -2475,11 +2506,22 @@ impl LlmEngine {
         once the system prompt is finished and the window is known. A fixed count read
         here was the whole rule until then, and it cut a conversation at four exchanges
         on a 16,384-token window that was under half full -- see `history_within_budget`. */
-        let history = without_trailing_user_turn(
-            self.db
-                .get_messages(session_id, HISTORY_ROWS_CEILING)
-                .unwrap_or_default(),
-        );
+        let stored = self
+            .db
+            .get_messages(session_id, HISTORY_ROWS_CEILING)
+            .unwrap_or_default();
+        /* Where this window sits in the whole conversation, which is the only thing that
+        says whether its oldest row is the third message or the three-hundredth. The recap
+        records its coverage as a count from the conversation's first message, so it needs
+        this to place the rows it is handed -- see `db::message_count` for why a timestamp
+        cannot do the job. The read is cheap and only the trailing trim below can shorten
+        the window, never its front, so one subtraction is exact. */
+        let first_index = self
+            .db
+            .message_count(session_id)
+            .unwrap_or(stored.len())
+            .saturating_sub(stored.len());
+        let history = without_trailing_user_turn(stored);
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
         /* A child's turn follows child-safe rules (`moderation`). The same text for every
@@ -2705,43 +2747,106 @@ impl LlmEngine {
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
+        /* What the dropped part of this conversation said, from the last background fold --
+        see `recap`. Read before the budget is worked out because it is charged against the
+        same budget the conversation is: a recap that crowded out the recent turns would be
+        protecting the beginning of a conversation by cutting its end. The note's path is
+        resolved here, on the answering thread, because `vault::vault_path` reads a
+        thread-local for whose vault this is. */
+        let recap_note = recap::note_name(session_id);
+        let recap_path = recap::note_path(&self.db, session_id);
+        let recap = recap_path.as_deref().and_then(recap::read);
+        let recap_preamble = recap
+            .as_ref()
+            .map(|recap| recap::preamble(recap, &recap_note));
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
-        let (history, dropped) = match self.window_tokens(&config) {
+        let (sent, budget) = match self.window_tokens(&config) {
             Some(window) => {
                 let schemas = if tools_on && native_tools_for(&config) {
                     registry.schemas_json()
                 } else {
                     String::new()
                 };
-                history_within_budget(
-                    history,
-                    conversation_budget(window, &system_prompt, prompt, &schemas),
-                )
+                let budget = conversation_budget(window, &system_prompt, prompt, &schemas);
+                let recap_cost = recap_preamble
+                    .as_ref()
+                    .map(|preamble| estimate_tokens(&preamble.text))
+                    .unwrap_or(0);
+                let budget = budget.saturating_sub(recap_cost);
+                (history_within_budget(history, budget), budget)
             }
             /* Nothing to budget against, so the rule that applied before a budget existed
-            still does: the newest few rows and no claim about why. */
+            still does: the newest few rows and no claim about why. A budget of zero here
+            says "unknown", and `recap::due` reads it that way: a conversation whose window
+            nobody has reported is not folded on a guess. */
             None => {
                 let blind = HISTORY_ROWS_BLIND as usize;
                 let over = history.len().saturating_sub(blind);
-                (history[over..].to_vec(), 0)
+                (
+                    Sent {
+                        window: history[over..].to_vec(),
+                        dropped: 0,
+                        spent: 0,
+                    },
+                    0,
+                )
             }
         };
-        /* Said once a conversation, like the going-online line above it and for the same
-        reason: from the turn the window starts cutting, it is true of every turn after. */
-        let cut_trace = if dropped > 0
-            && self
-                .told_history_cut
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string())
-        {
+        let dropped = sent.dropped;
+        /* The next fold, started here and waited for nowhere. At three quarters of the
+        budget rather than at the cut, so the recap for the turn that *does* cut is already
+        on disk -- which is the whole difference between this and making the operator watch
+        a summary being written. */
+        if let Some(path) = recap_path.clone() {
+            if recap::due(sent.spent, budget, dropped) {
+                recap::start(
+                    path,
+                    session_id,
+                    &sent.window,
+                    first_index,
+                    recap::through(dropped, sent.window.len()),
+                );
+            }
+        }
+        /* The recap goes in front of the turns it summarises. */
+        let mut history = sent.kept().to_vec();
+        if let Some(preamble) = recap_preamble {
+            history.insert(0, preamble);
+        }
+        /* What the operator is told, and it is now said every time the cut moves rather
+        than once a conversation. The old notice was said once, on the reasoning that from
+        the turn the window starts cutting it is true of every turn after -- which is right
+        about a *state* and wrong about a *loss*: driven at `48bdd10`, turns six, seven and
+        eight of a long conversation each threw another exchange away in silence. With a
+        recap the news is good and worth repeating; without one, the operator is told that
+        there is no model on this machine to write it, because that is the thing they can
+        actually act on. */
+        let cut_trace = if dropped == 0 {
+            String::new()
+        } else if recap.is_some() {
             crate::tools::protocol::trace_of(&format!(
-                "{dropped} older messages did not fit this model's window and were \
-                 not sent with this one"
+                "{dropped} older message{} did not fit this model's window; what they said \
+                 is in `{recap_note}`, which was sent instead",
+                if dropped == 1 { "" } else { "s" }
+            ))
+        } else if crate::tools::support::any_local_checker().is_some() {
+            crate::tools::protocol::trace_of(&format!(
+                "{dropped} older message{} did not fit this model's window; a summary of \
+                 them is being written to `{recap_note}` and will be sent from the next \
+                 question on",
+                if dropped == 1 { "" } else { "s" }
             ))
         } else {
-            String::new()
+            crate::tools::protocol::trace_of(&format!(
+                "{dropped} older message{} did not fit this model's window and were not \
+                 sent with this one. No model is running on this machine to summarise them, \
+                 and a summary is never asked of a cloud one -- start a local server and \
+                 they will be kept as `{recap_note}` instead of dropped. Nothing is lost \
+                 from the transcript either way",
+                if dropped == 1 { "" } else { "s" }
+            ))
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
         /* What the conversation already vouches for, for the link audit: every link the
@@ -4675,10 +4780,10 @@ mod tests {
             })
             .collect();
         // 16,384 less a quarter for the reply, less a generous 8,000 for prompt and tools.
-        let (kept, dropped) = history_within_budget(rows, 16_384 - 4_096 - 8_000);
-        assert_eq!(dropped, 0, "every row fits, so none is dropped");
+        let sent = history_within_budget(rows, 16_384 - 4_096 - 8_000);
+        assert_eq!(sent.dropped, 0, "every row fits, so none is dropped");
         assert_eq!(
-            kept.len(),
+            sent.kept().len(),
             20,
             "and all twenty are sent, not the first eight"
         );
@@ -4695,15 +4800,21 @@ mod tests {
                 timestamp: i.to_string(),
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 250);
-        assert_eq!(kept.len(), 2, "two of 100 tokens fit in 250");
-        assert_eq!(dropped, 8);
+        let sent = history_within_budget(rows, 250);
+        assert_eq!(sent.kept().len(), 2, "two of 100 tokens fit in 250");
+        assert_eq!(sent.dropped, 8);
         assert_eq!(
-            kept.iter()
+            sent.kept()
+                .iter()
                 .map(|m| m.timestamp.as_str())
                 .collect::<Vec<_>>(),
             ["8", "9"],
             "the newest two, in the order they were said"
+        );
+        assert_eq!(
+            sent.window.len(),
+            10,
+            "and the whole window is kept, so the recap fold can read what was dropped"
         );
     }
 
@@ -4719,9 +4830,9 @@ mod tests {
                 timestamp: String::new(),
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 0);
-        assert_eq!(kept.len(), HISTORY_ROWS_FLOOR);
-        assert_eq!(dropped, 4);
+        let sent = history_within_budget(rows, 0);
+        assert_eq!(sent.kept().len(), HISTORY_ROWS_FLOOR);
+        assert_eq!(sent.dropped, 4);
     }
 
     /// The text protocol writes the catalogue into the system prompt, so charging the
@@ -4767,9 +4878,9 @@ mod tests {
 
     #[test]
     fn an_empty_history_drops_nothing() {
-        let (kept, dropped) = history_within_budget(Vec::new(), 1_000);
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 0);
+        let sent = history_within_budget(Vec::new(), 1_000);
+        assert!(sent.kept().is_empty());
+        assert_eq!(sent.dropped, 0);
     }
 
     /// A turn whose generation failed leaves a user row with no reply after it. That is the

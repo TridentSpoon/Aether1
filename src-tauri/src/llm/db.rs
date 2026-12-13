@@ -409,6 +409,26 @@ impl MemoryDb {
         Ok(())
     }
 
+    /// How many messages this conversation has, ever.
+    ///
+    /// The only way to say *where* in a conversation a message sits. `get_messages` reads
+    /// the newest rows and `Message` carries no id, so a caller holding a window of rows
+    /// cannot otherwise tell whether its oldest row is the conversation's third or its
+    /// three-hundredth -- and the recap (`llm::recap`) has to know exactly that, because it
+    /// records how far it has read as a count. The obvious alternative, keying on
+    /// `Message::timestamp`, does not work and the reason is worth writing down: the column
+    /// has one-second resolution, so a question and its answer routinely share a value. A
+    /// boundary expressed as a timestamp therefore cuts in the middle of a pair, and a
+    /// message on the wrong side of it is neither sent nor summarised -- which is the exact
+    /// silent loss the recap exists to stop.
+    pub fn message_count(&self, session_id: &str) -> rusqlite::Result<usize> {
+        self.connect()?.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )
+    }
+
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
