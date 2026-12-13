@@ -314,13 +314,38 @@ are all out, read-only or not. `gh api` is judged by its method and by the flags
 body, because its verb is a flag rather than a subcommand. Fail closed: a pair this table has
 not heard of is refused.
 
-## 5. The LAN server
+## 5. The served HUD: loopback and LAN
 
 Loopback by default (`127.0.0.1:8378`); `--lan` is an explicit opt-in that binds `0.0.0.0`,
 switches on TLS, and puts the whole router behind authentication. A 12-word BIP-39 pairing
 phrase, stored hashed and compared in constant time, is exchanged at `/api/pair` for a
 per-device token; devices are revocable individually, failed attempts are rate-limited per
 IP, and the certificate fingerprint is printed for the operator to check.
+
+**Loopback has a key too.** It used to have none, on the reasoning that reaching
+`127.0.0.1` already meant being on this machine. True, and not enough: every program on the
+machine is on it, and a request with no `Origin` header passed the check against other sites'
+pages, so any local program could `POST /api/settings` as the owner -- `code_run_unconfined`
+included, which switches the coding sandbox off. So loopback now goes through the same
+`require_lan_token` middleware as `--lan`, with the same socket tickets, and with one device
+behind it: this computer, the owner's (`serve_auth::load_local`). Its key is 32 random bytes
+kept as itself in `backend/serve_local_token`, mode 0600, and answered to by
+`backend/serve_local_device.json` -- a file of its own, never `serve_devices.json`, so the key
+is no way in over `--lan`. A key that does not match its device file is replaced, not
+trusted. Nothing pairs with loopback: `/api/pair` is not mounted there.
+
+A browser gets the key from `backend/serve_local_open.html`, which `start.sh` opens: a page
+with no script that redirects to `http://localhost:8378/#aether1-key=<key>`. A fragment is
+never sent to a server, opening a file keeps the key out of the process list where a command
+line with an address in it would be, and `lan-auth.js` stores the key and strips it from the
+address before anything else runs. All three files are on `fs_guard`'s denied names, and the
+coding sandbox's view of `backend/` is an empty tmpfs.
+
+On loopback, a write (anything but GET, HEAD and OPTIONS) with no `Origin` is also refused
+(`server::unsigned_write`). Every browser sends an Origin on a write, so the HUD is untouched;
+a script has to send `Origin: http://localhost:8378` as well as the key. That is a speed bump,
+not a lock -- a program can set any header it likes -- and the key is what actually stops one.
+`--lan` is exempt, because its paired peers are AETHER1 instances that send no Origin.
 
 Two consequences worth stating rather than discovering:
 

@@ -94,6 +94,7 @@ pub fn register<R: Runtime>(
     app: &AppHandle<R>,
     chord: &str,
     handoff_chord: Option<&str>,
+    ask_chord: Option<&str>,
 ) -> Result<(), String> {
     let manager = app.global_shortcut();
     // unregister_all() rather than unregistering the previous chords specifically: these are
@@ -122,6 +123,27 @@ pub fn register<R: Runtime>(
         }
     }
 
+    // The Ask chord, kept the same way and for the same reason as the hand-off's: a chord
+    // the operator has mistyped must not take the window toggle down with it, because the
+    // toggle is how they get back to the Settings pane to correct it.
+    let mut ask_error = None;
+    if let Some(ask_chord) = ask_chord.map(str::trim).filter(|c| !c.is_empty()) {
+        match ask_chord.parse::<Shortcut>() {
+            Ok(shortcut) => {
+                if let Err(e) = manager.on_shortcut(shortcut, |app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        request_ask(app);
+                    }
+                }) {
+                    ask_error = Some(format!("could not register {ask_chord:?}: {e}"));
+                }
+            }
+            Err(e) => {
+                ask_error = Some(format!("{ask_chord:?} is not a valid shortcut: {e}"));
+            }
+        }
+    }
+
     let result = chord
         .parse::<Shortcut>()
         .map_err(|e| format!("{chord:?} is not a valid shortcut: {e}"))
@@ -140,8 +162,28 @@ pub fn register<R: Runtime>(
     if let Some(e) = handoff_error {
         eprintln!("[AETHER1] The answer hand-off chord was not registered: {e}");
     }
+    if let Some(e) = ask_error {
+        eprintln!("[AETHER1] The Ask window chord was not registered: {e}");
+    }
     result
 }
+
+/// Asks the application to summon the Ask window.
+///
+/// A free function on the handle rather than an event, unlike the hand-off: there the HUD
+/// is the only thing that knows what the last answer was, so the page has to be asked. Here
+/// everything needed -- the clipboard, the verb catalogue -- is on this side, and a window
+/// that may not exist yet cannot be sent an event anyway.
+pub fn request_ask<R: Runtime>(app: &AppHandle<R>) {
+    use tauri::Emitter;
+    // Emitted rather than called directly because `summon_ask_window` lives in main.rs and
+    // is written against the concrete `tauri::AppHandle`; this module is generic over the
+    // runtime so that `aether1 doctor`, which has no windows at all, can still link it.
+    let _ = app.emit(ASK_REQUESTED_EVENT, ());
+}
+
+/// The event `request_ask` fires, listened for once in main.rs.
+pub const ASK_REQUESTED_EVENT: &str = "ask-window-requested";
 
 /// Asks the HUD to type the last answer into whatever has the focus.
 ///
@@ -167,30 +209,49 @@ pub fn reregister_from_settings<R: Runtime>(app: &AppHandle<R>) -> Result<(), St
     } else {
         None
     };
+    // On unless cleared, unlike the hand-off: see the note on ask::ENABLED_SETTING.
+    let ask_chord = crate::ask::chord(db.db());
     if chord.trim().is_empty() {
         // An empty chord is how the operator turns the hotkey off. Nothing was attempted, so
         // the registration question goes back to having no answer rather than a false one.
         let _ = app.global_shortcut().unregister_all();
         REGISTERED.store(-1, std::sync::atomic::Ordering::Relaxed);
-        // The hand-off chord is registered by the same call, so an empty toggle must not
-        // take it down with it: register with the toggle left out instead of returning.
+        // The other two chords are registered by the same call, so an empty toggle must not
+        // take them down with it: register them with the toggle left out instead of
+        // returning.
         if let Some(handoff_chord) = handoff_chord.as_deref() {
-            let _ = register_handoff_only(app, handoff_chord);
+            let _ = register_one(app, handoff_chord, request_handoff);
+        }
+        if let Some(ask_chord) = ask_chord.as_deref() {
+            let _ = register_one(app, ask_chord, request_ask);
         }
         return Ok(());
     }
-    register(app, chord.trim(), handoff_chord.as_deref())
+    register(
+        app,
+        chord.trim(),
+        handoff_chord.as_deref(),
+        ask_chord.as_deref(),
+    )
 }
 
-/// The hand-off chord on its own, for the install that has turned the HUD toggle off.
-fn register_handoff_only<R: Runtime>(app: &AppHandle<R>, chord: &str) -> Result<(), String> {
+/// One chord on its own, for the install that has turned the HUD toggle off.
+///
+/// Takes what to do rather than being written once per chord: there are two of these now
+/// (the hand-off and the Ask window) and a third copy of eleven lines differing by one
+/// function call is how two of them end up disagreeing about what an unparseable chord does.
+fn register_one<R: Runtime>(
+    app: &AppHandle<R>,
+    chord: &str,
+    act: fn(&AppHandle<R>),
+) -> Result<(), String> {
     let shortcut: Shortcut = chord
         .parse()
         .map_err(|e| format!("{chord:?} is not a valid shortcut: {e}"))?;
     app.global_shortcut()
-        .on_shortcut(shortcut, |app, _shortcut, event| {
+        .on_shortcut(shortcut, move |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
-                request_handoff(app);
+                act(app);
             }
         })
         .map_err(|e| format!("could not register {chord:?}: {e}"))

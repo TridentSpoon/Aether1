@@ -61,6 +61,26 @@ pub const MANIFEST: &str = "SKILL.md";
 /// is what lands in the context window, and three skills are no cheaper than one long one.
 const MAX_REPLY_BYTES: usize = 6 * 1024;
 
+/// What a skill's own declared text may cost in a reply header, per field.
+///
+/// The spec caps `description` at 1,024 characters and `compatibility` at 500, and nothing
+/// enforces either here: a `SKILL.md` is a file on the operator's machine, and the reader
+/// is deliberately forgiving about what it finds. Reading block scalars made this worth a
+/// cap rather than a comment -- before it, an over-long description was one byte, and now
+/// it is however long the file says. A header that cannot be cut is a reply budget that is
+/// not a budget, and the field this protects is the one a stranger's skill controls.
+///
+/// Generous against the spec's own limits on purpose: a skill that keeps to them is never
+/// touched, and one that does not loses only the tail of a sentence.
+const MAX_DECLARED_BYTES: usize = 1_200;
+
+/// What the list of a skill's other files may cost, per skill.
+///
+/// Small on purpose. The point of the list is that the model knows a `scripts/` folder
+/// exists, not that it can plan against every file in it -- `list_dir` reaches the folder
+/// once its path is known, and the path is on the line above.
+const MAX_BUNDLED_BYTES: usize = 200;
+
 /// The most matches described in one reply, however much budget is left.
 ///
 /// Past a handful the model is choosing between things it cannot all have read, and a
@@ -84,6 +104,24 @@ pub struct Skill {
     pub body: String,
     /// The `SKILL.md` itself, so a reply can tell the model what to `read_file`.
     pub manifest: PathBuf,
+    /// What the skill says it needs of the machine, from the spec's optional
+    /// `compatibility` field. Empty when it declares none, which is most skills.
+    ///
+    /// Worth reading here and nowhere else in the field, because AETHER1 is the thing that
+    /// knows the answer: "requires Python 3.14 and uv" is a question about this machine,
+    /// and an agent that is only a client of an endpoint can do nothing with it but repeat
+    /// it. Shown to the model so a skill whose needs are not met is not followed blindly.
+    pub compatibility: String,
+    /// What else is in the skill's folder, beside the `SKILL.md` -- the names only, a
+    /// directory marked with a trailing slash.
+    ///
+    /// The spec's progressive disclosure has three steps, and this is what makes the third
+    /// one reachable: the body of a `SKILL.md` says "see REFERENCE.md" or "run
+    /// scripts/extract.py", and those paths are relative to a folder the model has never
+    /// been told the contents of. Reading them already works -- they sit under the data
+    /// directory, which `fs_guard` allows -- but only if the model knows they are there,
+    /// and the body that would have said so is the first thing the reply budget cuts.
+    pub bundled: Vec<String>,
 }
 
 /// Splits a `SKILL.md` into its frontmatter and its body.
@@ -95,7 +133,7 @@ pub struct Skill {
 ///
 /// Returns `(frontmatter, body)`. A file with no frontmatter is all body, which is the
 /// forgiving reading: prose with no header is still a usable description of a job.
-fn split_frontmatter(text: &str) -> (&str, &str) {
+pub(crate) fn split_frontmatter(text: &str) -> (&str, &str) {
     // A leading BOM would stop the delimiter matching and the failure would look like a
     // skill with no frontmatter at all -- confusing, and editors on Windows write them.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -117,31 +155,107 @@ fn split_frontmatter(text: &str) -> (&str, &str) {
     ("", text)
 }
 
-/// Reads one flat `key: value` out of frontmatter.
+/// Reads one top-level `key: value` out of frontmatter.
 ///
 /// Only top-level keys, and only the first occurrence. Nested keys are skipped by the
 /// indentation test rather than parsed: a `metadata:` block in a skill written for another
 /// agent must not have its children mistaken for top-level fields.
-fn frontmatter_value(frontmatter: &str, key: &str) -> Option<String> {
-    for line in frontmatter.lines() {
+///
+/// **Block scalars are read, and the reason is measured rather than theoretical.** The
+/// published skills at `github.com/anthropics/skills` write the longest descriptions as
+/// YAML block scalars -- `description: >` or `description: |-` with the text indented
+/// underneath -- because a description is now a paragraph of trigger rules, not a line.
+/// Three of the nineteen there do (`academy-guide`, `claude-api`, `discernment-nudge`), and
+/// read as flat `key: value` the value of each is the indicator itself: a description of
+/// `">"`, one byte, with 992, 1068 and 983 characters of trigger text dropped on the floor.
+/// A skill nothing can match is a skill that is not installed, and the failure is silent --
+/// which is the worst shape a failure can have here, because the operator sees the folder
+/// sitting in the skills directory.
+///
+/// Folded (`>`) joins its lines with spaces and literal (`|`) keeps the newlines, which is
+/// what the YAML spec says and, for a description that will be matched word by word, the
+/// difference does not matter. The chomping indicators (`-` and `+`) are accepted and
+/// ignored for the same reason: they decide trailing newlines, and the value is trimmed.
+pub(crate) fn frontmatter_value(frontmatter: &str, key: &str) -> Option<String> {
+    let mut lines = frontmatter.lines();
+    while let Some(line) = lines.next() {
         if line.starts_with(char::is_whitespace) {
             continue;
         }
-        let (name, value) = line.split_once(':')?;
+        // A top-level line with no colon is not a key. It used to end the search for every
+        // key, because the `?` returned from the whole function rather than from the line,
+        // so one stray line hid every field under it.
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
         if name.trim() != key {
             continue;
         }
         let value = value.trim();
+
+        // `>`, `|`, and either with a chomping indicator: the value is the indented block
+        // that follows, not this line.
+        if let Some(folded) = block_scalar_style(value) {
+            let mut parts: Vec<String> = Vec::new();
+            for line in lines.by_ref() {
+                // The block ends at the next line that is not indented -- the next
+                // top-level key. An empty line inside it is a paragraph break, kept.
+                if !line.trim().is_empty() && !line.starts_with(char::is_whitespace) {
+                    break;
+                }
+                parts.push(line.trim().to_string());
+            }
+            let joined = if folded {
+                parts.join(" ")
+            } else {
+                parts.join("\n")
+            };
+            return Some(joined.trim().to_string());
+        }
+
         // Quoted because the value contains a colon, which the format requires. Strip the
-        // pair rather than leaving quotes in prose the operator will read.
-        let value = value
+        // pair rather than leaving quotes in prose the operator will read, and put back the
+        // characters the quoting had to escape -- a description that reaches the operator
+        // reading `\"deck,\"` was written `"deck,"` and should read that way.
+        if let Some(inner) = value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
+            .filter(|_| value.len() >= 2)
+        {
+            return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+        if let Some(inner) = value
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .filter(|_| value.len() >= 2)
+        {
+            return Some(inner.replace("''", "'"));
+        }
         return Some(value.to_string());
     }
     None
+}
+
+/// Whether a frontmatter value is a block-scalar indicator, and whether it folds.
+///
+/// `Some(true)` for `>`, `>-`, `>+` (folded -- newlines become spaces), `Some(false)` for
+/// `|`, `|-`, `|+` (literal), `None` for anything that is an ordinary value. An explicit
+/// indentation indicator (`>2`) is accepted too: the block is found by indentation here,
+/// not by counting, so the digit changes nothing.
+fn block_scalar_style(value: &str) -> Option<bool> {
+    let mut chars = value.chars();
+    let folded = match chars.next()? {
+        '>' => true,
+        '|' => false,
+        _ => return None,
+    };
+    // Anything after the indicator must be a chomping or indentation indicator, otherwise
+    // this is a value that merely begins with one of those characters.
+    if chars.all(|c| matches!(c, '-' | '+') || c.is_ascii_digit()) {
+        Some(folded)
+    } else {
+        None
+    }
 }
 
 /// Reads a skill from its folder. `None` when there is no `SKILL.md` to read.
@@ -160,7 +274,35 @@ fn read_skill(folder: &Path) -> Option<Skill> {
         description: frontmatter_value(frontmatter, "description").unwrap_or_default(),
         body: body.trim().to_string(),
         manifest,
+        compatibility: frontmatter_value(frontmatter, "compatibility").unwrap_or_default(),
+        bundled: bundled_in(folder),
     })
+}
+
+/// The names of everything in a skill's folder except the `SKILL.md`, sorted, directories
+/// marked with a trailing slash.
+///
+/// Top level only. The spec says to keep file references one level deep from `SKILL.md`,
+/// and a recursive walk of a real skill is not a list anybody wants in a context window:
+/// the published `xlsx` skill has 53 files and `canvas-design` 83, nearly all of them font
+/// and schema files that the `SKILL.md` names when it needs them.
+fn bundled_in(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == MANIFEST {
+                return None;
+            }
+            let is_dir = entry.path().is_dir();
+            Some(if is_dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// Every skill installed on this machine, sorted by name.
@@ -275,20 +417,79 @@ fn truncate(text: &str, max: usize) -> String {
     )
 }
 
+/// Cuts to a byte budget on a character boundary, with an ellipsis rather than a notice.
+///
+/// Separate from `truncate`, which tells the model to go and read the whole file. That is
+/// the right answer for a body and the wrong one for a header field: the frontmatter *is*
+/// what the skill declares about itself, and "read the file for the rest of the
+/// description" is advice nobody can act on usefully.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Joins names with commas up to a budget, saying how many were left out.
+fn truncate_list(names: &[String], max: usize) -> String {
+    let mut out = String::new();
+    for (i, name) in names.iter().enumerate() {
+        let piece = if i == 0 {
+            name.clone()
+        } else {
+            format!(", {name}")
+        };
+        if out.len() + piece.len() > max {
+            return format!("{out} and {} more", names.len() - i);
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
 /// Renders matches for the model, inside the shared budget.
 fn describe(matches: &[Skill]) -> String {
     let mut out = String::new();
     let mut spent = 0usize;
     for skill in matches.iter().take(MAX_MATCHES) {
         let header = format!(
-            "## {}\n{}\n{}\n\n",
+            "## {}\n{}\n{}\n{}{}\n",
             skill.name,
             if skill.description.is_empty() {
-                "(this skill declares no description)"
+                "(this skill declares no description)".to_string()
             } else {
-                &skill.description
+                clip(&skill.description, MAX_DECLARED_BYTES)
             },
-            skill.manifest.display()
+            skill.manifest.display(),
+            if skill.compatibility.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "needs: {}\n",
+                    clip(&skill.compatibility, MAX_DECLARED_BYTES)
+                )
+            },
+            // The folder's own contents, so the instructions below can be followed. A body
+            // that says "run scripts/extract.py" is useless if the model has to guess
+            // whether `scripts` is there, and guessing wrong looks to the operator like the
+            // skill being ignored.
+            if skill.bundled.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "also in this folder ({}): {}\n",
+                    skill
+                        .manifest
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    truncate_list(&skill.bundled, MAX_BUNDLED_BYTES)
+                )
+            }
         );
         // Whatever is left of the budget, shared out between the matches still to come, so
         // a long first skill cannot spend everything and leave the rest as bare names.
@@ -386,6 +587,8 @@ mod tests {
             description: description.to_string(),
             body: body.to_string(),
             manifest: PathBuf::from("/tmp").join(name).join(MANIFEST),
+            compatibility: String::new(),
+            bundled: Vec::new(),
         }
     }
 
@@ -435,6 +638,138 @@ mod tests {
 
     /// A `metadata:` block is in the published format, and its children are indented. A
     /// reader that took them for top-level keys would read another agent's tags as ours.
+    /// The shape the published skills actually use for a long description, and the one
+    /// that used to come back as a single `>`. Every byte of the frontmatter here is from
+    /// `academy-guide` at github.com/anthropics/skills, cut to three lines.
+    #[test]
+    fn a_folded_description_is_read_and_not_its_indicator() {
+        let text = "---\nname: academy-guide\ndescription: >\n  Stop and check this skill before finishing any reply to a question about how\n  to use Claude or a Claude product.\nlicense: Complete terms in LICENSE.txt\n---\n# Body\n";
+        let (front, body) = split_frontmatter(text);
+        assert_eq!(
+            frontmatter_value(front, "description").as_deref(),
+            Some(
+                "Stop and check this skill before finishing any reply to a question about how to use Claude or a Claude product."
+            )
+        );
+        // The block must end at the next top-level key rather than swallowing it.
+        assert_eq!(
+            frontmatter_value(front, "license").as_deref(),
+            Some("Complete terms in LICENSE.txt")
+        );
+        assert_eq!(
+            frontmatter_value(front, "name").as_deref(),
+            Some("academy-guide")
+        );
+        assert_eq!(body.trim(), "# Body");
+    }
+
+    /// `|-` is the other spelling in use (`claude-api` writes its trigger rules this way),
+    /// and a literal block keeps its line breaks.
+    #[test]
+    fn a_literal_description_keeps_its_lines() {
+        let text = "---\nname: claude-api\ndescription: |-\n  Reference for the Claude API.\n  TRIGGER -- read this first.\n---\nbody\n";
+        let (front, _) = split_frontmatter(text);
+        assert_eq!(
+            frontmatter_value(front, "description").as_deref(),
+            Some("Reference for the Claude API.\nTRIGGER -- read this first.")
+        );
+    }
+
+    /// A value that merely begins with one of the indicator characters is not a block.
+    #[test]
+    fn a_value_starting_with_a_pipe_is_still_a_value() {
+        let text = "---\nname: x\ndescription: |use this for pipes| and such\n---\nbody\n";
+        let (front, _) = split_frontmatter(text);
+        assert_eq!(
+            frontmatter_value(front, "description").as_deref(),
+            Some("|use this for pipes| and such")
+        );
+    }
+
+    /// One top-level line without a colon used to end the search for every key, because
+    /// the `?` returned from the function rather than from the line.
+    #[test]
+    fn a_stray_line_does_not_hide_the_keys_under_it() {
+        let text = "---\nname: x\nthis line is not a key\ndescription: what it is for\n---\nbody\n";
+        let (front, _) = split_frontmatter(text);
+        assert_eq!(
+            frontmatter_value(front, "description").as_deref(),
+            Some("what it is for")
+        );
+    }
+
+    /// The published `docx`, `pptx` and `xlsx` skills quote their descriptions because the
+    /// text contains quotation marks, and the operator should not read the escapes.
+    #[test]
+    fn escapes_inside_a_quoted_description_come_back_out() {
+        let text = "---\nname: pptx\ndescription: \"Trigger whenever the user mentions \\\"deck,\\\" or \\\"slides.\\\"\"\n---\nbody\n";
+        let (front, _) = split_frontmatter(text);
+        assert_eq!(
+            frontmatter_value(front, "description").as_deref(),
+            Some("Trigger whenever the user mentions \"deck,\" or \"slides.\"")
+        );
+    }
+
+    /// What `compatibility` is for: the skill states a requirement of the machine, and
+    /// AETHER1 is the thing that is on the machine.
+    #[test]
+    fn a_skill_may_say_what_it_needs_of_the_machine() {
+        let dir = std::env::temp_dir().join(format!("a1-skill-needs-{}", std::process::id()));
+        let folder = dir.join("pdf-forms");
+        std::fs::create_dir_all(folder.join("scripts")).unwrap();
+        std::fs::write(
+            folder.join(MANIFEST),
+            "---\nname: pdf-forms\ndescription: Fill in a PDF form.\ncompatibility: Requires Python 3.14+ and uv\n---\nRun scripts/fill.py\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("scripts").join("fill.py"), "print('x')\n").unwrap();
+        std::fs::write(folder.join("REFERENCE.md"), "details\n").unwrap();
+
+        let skills = installed_in(&dir);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].compatibility, "Requires Python 3.14+ and uv");
+        // Top level only, the SKILL.md itself left out, a directory marked.
+        assert_eq!(skills[0].bundled, vec!["REFERENCE.md", "scripts/"]);
+
+        // And all of it reaches the model, so a body that says "run scripts/fill.py" can
+        // be acted on rather than guessed at.
+        let reply = describe(&skills);
+        assert!(
+            reply.contains("needs: Requires Python 3.14+ and uv"),
+            "{reply}"
+        );
+        assert!(reply.contains("REFERENCE.md, scripts/"), "{reply}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A skill's own declared text cannot spend the whole reply. The header used to be the
+    /// one part of a reply that could not be cut, and reading block scalars is what made
+    /// that worth closing: before it an over-long description was one byte.
+    #[test]
+    fn a_huge_declared_field_cannot_blow_the_reply_budget() {
+        let long = "x".repeat(40 * 1024);
+        let mut s = skill("greedy", &long, "body");
+        s.compatibility = long.clone();
+        let reply = describe(&[s]);
+        assert!(
+            reply.len() < MAX_REPLY_BYTES + 512,
+            "reply was {} bytes",
+            reply.len()
+        );
+        assert!(reply.contains("xxx..."), "the cut is marked");
+    }
+
+    /// A skill with a great many files must not spend the reply on a file listing.
+    #[test]
+    fn a_long_file_list_is_cut_and_counted() {
+        let names: Vec<String> = (0..60).map(|i| format!("file-{i:02}.md")).collect();
+        let listed = truncate_list(&names, MAX_BUNDLED_BYTES);
+        assert!(listed.len() <= MAX_BUNDLED_BYTES + 20, "{listed}");
+        assert!(listed.ends_with("more"), "{listed}");
+        assert!(listed.starts_with("file-00.md, file-01.md"), "{listed}");
+    }
+
     #[test]
     fn nested_keys_are_not_read_as_top_level_ones() {
         let front = "name: real\nmetadata:\n  name: nested\n  description: nested\n";

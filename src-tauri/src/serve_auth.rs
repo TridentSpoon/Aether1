@@ -286,6 +286,40 @@ struct Device {
     label: String,
     token_hash: String,
     paired_at: u64,
+    /// Whose device this is. See `DeviceOwner`.
+    #[serde(default)]
+    belongs: DeviceOwner,
+}
+
+/// Whose a paired device is.
+///
+/// Three cases, and the default is the one that keeps a working install working. A device
+/// gets its token by proving the **pairing phrase**, and the phrase is the owner's own
+/// secret -- so a device that paired is, unless somebody says otherwise, a device the owner
+/// let in and is holding. That is both the safe reading and the true one, and it is why
+/// `Owner` is the `Default`: a `serve_devices.json` written before members existed has no
+/// such field, and every device in it got there through the owner's phrase.
+///
+/// Reading those as `Shared` was the other option and would have been safety theatre
+/// pointing the wrong way: it would have quietly taken approval away from a laptop the
+/// owner had already paired and been able to approve from, to guard against kitchen screens
+/// that did not exist yet because this is the change that introduces them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceOwner {
+    /// The owner's own device.
+    #[default]
+    Owner,
+    /// Another member's, by `members` id. The member may since have been removed, in which
+    /// case it resolves to nobody and the device can talk and approve nothing -- which is
+    /// how removing a member takes their devices' authority with them without having to
+    /// find and revoke each one.
+    Member(String),
+    /// Nobody's in particular: a screen on a wall, a tablet in the kitchen. Marked
+    /// deliberately, never inferred. Resolves to `members::Caller::Shared`, which approves
+    /// nothing whoever is standing in front of it, because the person in front of a shared
+    /// screen is not something the credential the browser is holding can establish.
+    Shared,
 }
 
 /// What a listing shows. Deliberately not the hash: nothing outside this module has any use
@@ -294,6 +328,17 @@ pub struct DeviceSummary {
     pub id: String,
     pub label: String,
     pub paired_at: u64,
+    pub owner: DeviceOwner,
+}
+
+/// Which device a token belongs to, and whose that device is. What `identify` answers.
+///
+/// Carries the label and not the hash, for the same reason `DeviceSummary` does: this ends
+/// up in refusals and action records that an operator reads and sometimes pastes into a
+/// message asking for help.
+pub struct Identified {
+    pub label: String,
+    pub owner: DeviceOwner,
 }
 
 /// Holds the phrase's hash -- never the phrase, never a token in the clear -- plus one entry
@@ -344,15 +389,48 @@ fn stamp(path: &Path) -> Option<Stamp> {
 }
 
 impl ServeAuth {
-    /// Whether this token belongs to a device that is still paired.
-    pub fn accepts(&self, presented_token: &str) -> bool {
+    /// Which device presented this token, and whose it is. `None` if no paired device has
+    /// it, which is the answer that used to be a bare `false` from `accepts`.
+    ///
+    /// Replaced `accepts` rather than joining it. A household needs more than whether to
+    /// let a request in -- it needs to know whose request it is -- and keeping a boolean
+    /// beside this would have left a second, weaker answer to the same question for a
+    /// future caller to reach for by mistake.
+    ///
+    /// Every entry is compared whether or not an earlier one matched, exactly as before, so
+    /// the time taken says nothing about which device it was or how far down the list. The
+    /// one difference from the old fold is that a match writes the entry down instead of a
+    /// bit, which is a pointer-sized store on a path that has already hashed the token; the
+    /// comparison itself is not back on a short-circuiting footing.
+    pub fn identify(&self, presented_token: &str) -> Option<Identified> {
         let presented = hash_token(presented_token);
         let devices = self.devices();
-        // Every device is checked even after a match, so the time taken says nothing about
-        // which entry matched or how far down the list it was.
-        devices.iter().fold(false, |found, device| {
-            constant_time_eq(presented.as_bytes(), device.token_hash.as_bytes()) | found
+        let mut found: Option<&Device> = None;
+        for device in &devices {
+            if constant_time_eq(presented.as_bytes(), device.token_hash.as_bytes()) {
+                found = Some(device);
+            }
+        }
+        found.map(|device| Identified {
+            label: device.label.clone(),
+            owner: device.belongs.clone(),
         })
+    }
+
+    /// Records whose a device is. The owner's own call -- nothing a device presents can say
+    /// whose it is, which is the point: a credential that could name its own holder would
+    /// let a kitchen screen claim to be a person.
+    pub fn set_device_owner(&self, id: &str, owner: DeviceOwner) -> Result<bool, String> {
+        self.reload_if_changed();
+        let mut devices = self.lock();
+        let Some(device) = devices.iter_mut().find(|device| device.id == id) else {
+            return Ok(false);
+        };
+        device.belongs = owner;
+        save_devices(&self.devices_file, &devices)?;
+        drop(devices);
+        self.restamp();
+        Ok(true)
     }
 
     /// Whether this is the live one-time pairing code.
@@ -483,7 +561,11 @@ impl ServeAuth {
 
     /// Mints a token for a newly paired device and remembers it. The token is returned once,
     /// here, and never again -- only its hash is kept.
-    pub fn add_device(&self, label: &str) -> Result<String, String> {
+    ///
+    /// `owner` is decided at the moment of pairing, because that is the moment somebody is
+    /// present to say. A device paired by proving the owner's phrase and *not* said to be
+    /// anybody else's is the owner's: see `DeviceOwner`.
+    pub fn add_device(&self, label: &str, owner: DeviceOwner) -> Result<String, String> {
         let token = mint_token()?;
         let token_hash = hash_token(&token);
         let device = Device {
@@ -491,6 +573,7 @@ impl ServeAuth {
             label: tidy_label(label),
             token_hash,
             paired_at: now_seconds(),
+            belongs: owner,
         };
         {
             let mut devices = self.lock();
@@ -508,6 +591,7 @@ impl ServeAuth {
                 id: device.id,
                 label: device.label,
                 paired_at: device.paired_at,
+                owner: device.belongs,
             })
             .collect()
     }
@@ -653,6 +737,9 @@ fn load_or_create_at(path: &Path, devices_file: &Path) -> Result<(ServeAuth, Set
             label: "paired before devices had tokens of their own".to_string(),
             token_hash: phrase_hash.clone(),
             paired_at: now_seconds(),
+            // The phrase is the owner's own secret, so the one credential this install had
+            // in the wild was the owner's. See `DeviceOwner`.
+            belongs: DeviceOwner::Owner,
         });
         save_devices(devices_file, &devices)?;
     }
@@ -680,6 +767,148 @@ fn load_or_create_at(path: &Path, devices_file: &Path) -> Result<(ServeAuth, Set
 /// on first run.
 pub fn load_or_create() -> Result<(ServeAuth, Setup), String> {
     load_or_create_at(&hash_path(), &devices_path())
+}
+
+/// The name the one loopback device goes by, in refusals and action records.
+pub const LOCAL_DEVICE_LABEL: &str = "this computer";
+
+/// Where loopback's own token is kept in the clear, readable by this user alone. The one
+/// credential in this module that is stored as itself rather than as a hash, and why: a
+/// browser on this machine has to be handed it, and the only thing that can hand it over is
+/// something that can read it back -- `start.sh`, through the open page below.
+fn local_token_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_token")
+}
+
+/// The device list loopback answers to: one entry, this computer, the owner's. Its own file,
+/// never `serve_devices.json`, so the loopback key is never a way in over `--lan`.
+fn local_devices_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_device.json")
+}
+
+/// A small page, readable by this user alone, that sends a browser to the HUD with the key
+/// in the address's fragment. `start.sh` opens this file rather than the address, because an
+/// address handed to `xdg-open` sits in the process list for anyone on the machine to read,
+/// and a browser launched with it keeps it there for its whole life. A fragment is never sent
+/// to any server, and the page strips it the moment it has read it.
+pub fn local_open_path() -> PathBuf {
+    crate::project_root()
+        .join("backend")
+        .join("serve_local_open.html")
+}
+
+/// The fragment key the HUD looks for. Shared with `frontend/js/lan-auth.js`.
+pub const LOCAL_KEY_FRAGMENT: &str = "aether1-key";
+
+/// The key loopback asks for, and the gate that checks it.
+///
+/// Loopback used to have no credential at all, on the reasoning that reaching 127.0.0.1
+/// already meant being on this machine. True, and not enough: a request with no `Origin`
+/// passes `refuse_foreign_pages`, so any program on the machine could write `/api/settings`
+/// as the owner, `code_run_unconfined` included -- and so could a browser that had been
+/// talked into opening this server's own page, which is same-origin. So loopback now goes
+/// through the same gate as `--lan`, with the same token check and the same socket tickets,
+/// and with exactly one device on its list: this computer, the owner's.
+///
+/// The token is kept, not minted per run, so a tab that has it keeps working across a
+/// restart. Delete `serve_local_token` to make a new one; every tab then has to be opened
+/// through `start.sh` or the open page again.
+///
+/// The `ServeAuth` this returns has no phrase and no pairing code -- both of its files are
+/// names that are never written -- and `/api/pair` is not mounted on loopback, so the only
+/// thing it will ever accept is the token in `serve_local_token`.
+pub fn load_local() -> Result<ServeAuth, String> {
+    load_local_at(
+        &local_token_path(),
+        &local_devices_path(),
+        &local_open_path(),
+    )
+}
+
+fn load_local_at(
+    token_file: &Path,
+    devices_file: &Path,
+    open_file: &Path,
+) -> Result<ServeAuth, String> {
+    let kept = std::fs::read_to_string(token_file)
+        .ok()
+        .map(|found| found.trim().to_string())
+        .filter(|found| {
+            found.len() == TOKEN_BYTES * 2 && found.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let listed = load_devices(devices_file);
+    let token = match kept {
+        // Kept, and still the one the device file answers to.
+        Some(token) if listed.len() == 1 && listed[0].token_hash == hash_token(&token) => token,
+        // Missing, mangled, or out of step with the device file: start again. A tab holding
+        // the old one is told to open the HUD through start.sh again.
+        _ => {
+            let token = mint_token()?;
+            if let Some(parent) = token_file.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+            crate::paths::write_private(token_file, &token).map_err(|e| {
+                format!(
+                    "could not save this computer's key to {}: {e}",
+                    token_file.display()
+                )
+            })?;
+            let token_hash = hash_token(&token);
+            let device = Device {
+                id: device_id(&token_hash),
+                label: LOCAL_DEVICE_LABEL.to_string(),
+                token_hash,
+                paired_at: now_seconds(),
+                belongs: DeviceOwner::Owner,
+            };
+            save_devices(devices_file, &[device])?;
+            token
+        }
+    };
+    crate::paths::write_private(open_file, local_open_page(&token)).map_err(|e| {
+        format!(
+            "could not write the page that opens the HUD to {}: {e}",
+            open_file.display()
+        )
+    })?;
+    let dir = devices_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let no_phrase = dir.join("serve_local_has_no_phrase");
+    Ok(ServeAuth {
+        // Empty, and never read from disk: `no_phrase` is a name nothing writes, so its stamp
+        // stays `None` and the reload never runs. An empty hash matches no presented hash,
+        // which is always 64 hex characters.
+        phrase_hash: Mutex::new(String::new()),
+        hash_stamp: Mutex::new(stamp(&no_phrase)),
+        hash_file: no_phrase,
+        code_file: dir.join("serve_local_has_no_code.json"),
+        devices: Mutex::new(load_devices(devices_file)),
+        stamp: Mutex::new(stamp(devices_file)),
+        devices_file: devices_file.to_path_buf(),
+    })
+}
+
+/// The open page: nothing but a redirect to the HUD with the key in the fragment. No script,
+/// so a file that only this user can read is all the key ever sits in.
+fn local_open_page(token: &str) -> String {
+    let address = format!(
+        "http://localhost:{}/#{LOCAL_KEY_FRAGMENT}={token}",
+        crate::server::SERVE_PORT
+    );
+    format!(
+        "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"referrer\" content=\"no-referrer\">\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={address}\">\n\
+         <title>Opening AETHER1</title>\n\
+         <p>Opening AETHER1&hellip; If nothing happens, <a href=\"{address}\">open it here</a>.</p>\n"
+    )
 }
 
 /// Generates a brand new phrase and overwrites the stored token, invalidating whatever
@@ -852,6 +1081,7 @@ pub fn paired_devices() -> Vec<DeviceSummary> {
             id: device.id,
             label: device.label,
             paired_at: device.paired_at,
+            owner: device.belongs,
         })
         .collect()
 }
@@ -1085,6 +1315,32 @@ struct Ticket {
     /// kind of place a live credential should not be sitting in plain text.
     hash: String,
     expires: Instant,
+    /// Which device asked for it, so the socket it opens is that device's and not the
+    /// owner's. See `TicketHolder`.
+    holder: Option<TicketHolder>,
+}
+
+/// The device a socket ticket was issued to.
+///
+/// A socket handshake carries a ticket and no device token, so before members existed the
+/// ticket could be anonymous: every caller was the owner. Now the token is what says whose a
+/// request is, and a socket opened with a ticket that remembered nothing would be answered
+/// as the owner's -- the household's chats through the one door that skipped the question.
+/// So the ticket remembers the device it was minted for, and the socket is resolved from
+/// that exactly as a request carrying the token would have been.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketHolder {
+    pub owner: DeviceOwner,
+    pub label: String,
+}
+
+/// What presenting a ticket came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Redeemed {
+    /// Unknown, expired, or already spent.
+    Refused,
+    /// Good, and spent now. Carries the device it was minted for, when there was one.
+    Accepted(Option<TicketHolder>),
 }
 
 /// The tickets a `/ws/*` handshake can be opened with: single-use, one minute old at most,
@@ -1115,15 +1371,26 @@ impl TicketStore {
         }
     }
 
-    /// Mints a ticket and returns it. Only the hash is kept, so this is the one and only
-    /// moment the ticket itself exists on this side.
+    /// Mints a ticket for no device in particular. What the tests of the store itself use.
+    #[cfg(test)]
     pub fn mint(&self) -> Result<String, String> {
         self.mint_at(Instant::now())
     }
 
-    /// `mint` with the clock passed in, so expiry can be tested without a test that sleeps
-    /// for a minute -- the same split the attempt limiter uses for the same reason.
+    #[cfg(test)]
     fn mint_at(&self, now: Instant) -> Result<String, String> {
+        self.mint_held_at(now, None)
+    }
+
+    /// Mints a ticket for one device and returns it. Only the hash is kept, so this is the
+    /// one and only moment the ticket itself exists on this side.
+    pub fn mint_for(&self, holder: Option<TicketHolder>) -> Result<String, String> {
+        self.mint_held_at(Instant::now(), holder)
+    }
+
+    /// `mint_for` with the clock passed in, so expiry can be tested without a test that
+    /// sleeps for a minute -- the same split the attempt limiter uses for the same reason.
+    fn mint_held_at(&self, now: Instant, holder: Option<TicketHolder>) -> Result<String, String> {
         let ticket = mint_secret("a socket ticket")?;
         let mut live = self.lock();
         Self::sweep(&mut live, now);
@@ -1135,6 +1402,7 @@ impl TicketStore {
         live.push(Ticket {
             hash: hash_token(&ticket),
             expires: now + TICKET_TTL,
+            holder,
         });
         Ok(ticket)
     }
@@ -1142,11 +1410,22 @@ impl TicketStore {
     /// Verifies a ticket and consumes it. True at most once per ticket, and only inside the
     /// TTL -- a replayed handshake gets `false` from the same call that let the first one
     /// through.
+    #[cfg(test)]
     pub fn spend(&self, presented: &str) -> bool {
         self.spend_at(presented, Instant::now())
     }
 
+    #[cfg(test)]
     fn spend_at(&self, presented: &str, now: Instant) -> bool {
+        matches!(self.redeem_at(presented, now), Redeemed::Accepted(_))
+    }
+
+    /// `spend`, saying which device the ticket was minted for.
+    pub fn redeem(&self, presented: &str) -> Redeemed {
+        self.redeem_at(presented, Instant::now())
+    }
+
+    fn redeem_at(&self, presented: &str, now: Instant) -> Redeemed {
         let presented = hash_token(presented);
         let mut live = self.lock();
         // Swept before the comparison, not after: an expired ticket must not match even for
@@ -1161,11 +1440,8 @@ impl TicketStore {
             found = if matches { Some(index) } else { found };
         }
         match found {
-            Some(index) => {
-                live.remove(index);
-                true
-            }
-            None => false,
+            Some(index) => Redeemed::Accepted(live.remove(index).holder),
+            None => Redeemed::Refused,
         }
     }
 
@@ -1225,7 +1501,110 @@ mod tests {
     fn pair(auth: &ServeAuth, phrase: &str, label: &str) -> String {
         let token = derive_token_from_phrase(phrase).unwrap();
         assert!(auth.phrase_matches(&token), "the phrase should be accepted");
-        auth.add_device(label).unwrap()
+        auth.add_device(label, DeviceOwner::Owner).unwrap()
+    }
+
+    #[test]
+    fn a_device_list_written_before_members_existed_reads_as_the_owners() {
+        // The compatibility claim `DeviceOwner`'s docs make, as a test rather than a
+        // sentence. Every device in such a file got its token by proving the pairing
+        // phrase, and the phrase is the owner's own secret -- so reading these as the
+        // owner's is the true answer as well as the one that keeps a working install
+        // working. Reading them as shared would have quietly taken approval away from a
+        // laptop the operator had already paired and been approving from.
+        let (hash_file, devices_file) = temp_paths("devices_without_an_owner_field");
+        let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        let token = auth
+            .add_device("an old laptop", DeviceOwner::Owner)
+            .unwrap();
+
+        // Rewrite the file the way an older build would have left it: no `belongs` at all.
+        let stored = std::fs::read_to_string(&devices_file).unwrap();
+        let mut rows: Vec<serde_json::Value> = serde_json::from_str(&stored).unwrap();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("belongs");
+        }
+        assert!(!serde_json::to_string(&rows).unwrap().contains("belongs"));
+        std::fs::write(&devices_file, serde_json::to_string(&rows).unwrap()).unwrap();
+
+        let (reloaded, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        let device = reloaded
+            .identify(&token)
+            .expect("the device should still be paired across the upgrade");
+        assert_eq!(device.owner, DeviceOwner::Owner);
+        assert_eq!(device.label, "an old laptop");
+    }
+
+    #[test]
+    fn identifying_a_device_says_whose_it_is_and_an_unknown_token_says_nothing() {
+        let (hash_file, devices_file) = temp_paths("identify_says_whose");
+        let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        let mine = auth.add_device("my phone", DeviceOwner::Owner).unwrap();
+        let theirs = auth
+            .add_device("Millie's tablet", DeviceOwner::Member("m1".to_string()))
+            .unwrap();
+        let screen = auth
+            .add_device("kitchen screen", DeviceOwner::Shared)
+            .unwrap();
+
+        assert_eq!(auth.identify(&mine).unwrap().owner, DeviceOwner::Owner);
+        assert_eq!(
+            auth.identify(&theirs).unwrap().owner,
+            DeviceOwner::Member("m1".to_string())
+        );
+        assert_eq!(auth.identify(&screen).unwrap().owner, DeviceOwner::Shared);
+        assert!(auth.identify("not a token anybody minted").is_none());
+    }
+
+    #[test]
+    fn whose_a_device_is_can_be_changed_and_only_from_outside_it() {
+        // A device can ask to be trusted *less* when it pairs; raising one is this call,
+        // which the owner makes about the device rather than the device making about
+        // itself. Nothing a device presents reaches here.
+        let (hash_file, devices_file) = temp_paths("set_device_owner");
+        let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        let token = auth
+            .add_device("kitchen screen", DeviceOwner::Shared)
+            .unwrap();
+        let id = auth.identify(&token).map(|_| {
+            auth.list_devices()
+                .into_iter()
+                .find(|device| device.label == "kitchen screen")
+                .unwrap()
+                .id
+        });
+        let id = id.unwrap();
+
+        assert!(auth
+            .set_device_owner(&id, DeviceOwner::Member("m1".to_string()))
+            .unwrap());
+        assert_eq!(
+            auth.identify(&token).unwrap().owner,
+            DeviceOwner::Member("m1".to_string())
+        );
+
+        // And a device that is not there is said not to be, rather than silently nothing.
+        assert!(!auth
+            .set_device_owner("nosuchid", DeviceOwner::Shared)
+            .unwrap());
+    }
+
+    #[test]
+    fn a_devices_owner_survives_being_written_and_read_back() {
+        // The record is a file that another process reads, so the enum has to round-trip
+        // through JSON rather than only through memory.
+        let (hash_file, devices_file) = temp_paths("device_owner_round_trip");
+        let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        let token = auth
+            .add_device("Millie's tablet", DeviceOwner::Member("m1".to_string()))
+            .unwrap();
+        drop(auth);
+
+        let (reloaded, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
+        assert_eq!(
+            reloaded.identify(&token).unwrap().owner,
+            DeviceOwner::Member("m1".to_string())
+        );
     }
 
     /// The fingerprints of two machines, as `serve_tls::fingerprint` formats them.
@@ -1547,7 +1926,7 @@ mod tests {
         assert_eq!(adopt_at(&hash_file, &devices_file, &mine).unwrap(), 0);
         let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
         assert!(
-            auth.accepts(&token),
+            auth.identify(&token).is_some(),
             "the paired device should still be let in"
         );
 
@@ -1570,7 +1949,10 @@ mod tests {
         assert!(adopt_at(&hash_file, &devices_file, "not twelve real words at all").is_err());
         assert_eq!(std::fs::read_to_string(&hash_file).unwrap(), before);
         let (auth, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
-        assert!(auth.accepts(&token), "a refused phrase must cut nobody off");
+        assert!(
+            auth.identify(&token).is_some(),
+            "a refused phrase must cut nobody off"
+        );
 
         let _ = std::fs::remove_file(&hash_file);
         let _ = std::fs::remove_file(&devices_file);
@@ -1595,7 +1977,7 @@ mod tests {
         );
 
         let token = pair(&auth, &phrase, "a laptop");
-        assert!(auth.accepts(&token));
+        assert!(auth.identify(&token).is_some());
     }
 
     #[test]
@@ -1613,7 +1995,7 @@ mod tests {
 
         // A device paired before the restart must still be paired after it -- reloading is
         // not a reason to make someone dig the phrase out again.
-        assert!(auth.accepts(&device_token));
+        assert!(auth.identify(&device_token).is_some());
         assert_eq!(auth.list_devices().len(), 1);
     }
 
@@ -1630,7 +2012,7 @@ mod tests {
         let wrong_mnemonic = Mnemonic::generate(WORD_COUNT).unwrap();
         let wrong_token = derive_token(&wrong_mnemonic);
         assert!(!auth.phrase_matches(&wrong_token));
-        assert!(!auth.accepts(&wrong_token));
+        assert!(!auth.identify(&wrong_token).is_some());
     }
 
     #[test]
@@ -1648,7 +2030,7 @@ mod tests {
         // machine would be impossible.
         assert!(auth.phrase_matches(&phrase_token));
         assert!(
-            !auth.accepts(&phrase_token),
+            !auth.identify(&phrase_token).is_some(),
             "the phrase-derived token must not work as a device token"
         );
     }
@@ -1666,8 +2048,8 @@ mod tests {
         let phone = pair(&auth, &phrase, "the phone");
 
         assert_ne!(laptop, phone, "two devices must not share a token");
-        assert!(auth.accepts(&laptop));
-        assert!(auth.accepts(&phone));
+        assert!(auth.identify(&laptop).is_some());
+        assert!(auth.identify(&phone).is_some());
         assert_eq!(auth.list_devices().len(), 2);
     }
 
@@ -1693,18 +2075,18 @@ mod tests {
         );
 
         assert!(
-            !auth.accepts(&phone),
+            !auth.identify(&phone).is_some(),
             "the revoked device must be locked out"
         );
         assert!(
-            auth.accepts(&laptop),
+            auth.identify(&laptop).is_some(),
             "this is the whole point: the other machines keep working"
         );
 
         // And it survives a restart, rather than coming back when the list is reloaded.
         let (reloaded, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
-        assert!(!reloaded.accepts(&phone));
-        assert!(reloaded.accepts(&laptop));
+        assert!(!reloaded.identify(&phone).is_some());
+        assert!(reloaded.identify(&laptop).is_some());
     }
 
     #[test]
@@ -1726,8 +2108,8 @@ mod tests {
         let phone = pair(&auth, &phrase, "the phone");
 
         assert_eq!(auth.revoke_all_devices().unwrap(), 2);
-        assert!(!auth.accepts(&laptop));
-        assert!(!auth.accepts(&phone));
+        assert!(!auth.identify(&laptop).is_some());
+        assert!(!auth.identify(&phone).is_some());
         assert!(auth.list_devices().is_empty());
     }
 
@@ -1742,7 +2124,7 @@ mod tests {
         };
         let laptop = pair(&server, &phrase, "the laptop");
         let phone = pair(&server, &phrase, "the phone");
-        assert!(server.accepts(&phone));
+        assert!(server.identify(&phone).is_some());
 
         // `aether1 revoke` is a separate process, so it reads the same files fresh, revokes,
         // and exits. The server is still running and still holds its own copy of the list.
@@ -1759,11 +2141,11 @@ mod tests {
         );
 
         assert!(
-            !server.accepts(&phone),
+            !server.identify(&phone).is_some(),
             "a revoked device must be shut out on its next request, not at the next restart"
         );
         assert!(
-            server.accepts(&laptop),
+            server.identify(&laptop).is_some(),
             "and the machines that were not revoked must not be disturbed by the reload"
         );
     }
@@ -1780,7 +2162,7 @@ mod tests {
         let (auth, setup) = load_or_create_at(&hash_file, &devices_file).unwrap();
         assert!(matches!(setup, Setup::Existing));
         assert!(
-            auth.accepts(&old_token),
+            auth.identify(&old_token).is_some(),
             "upgrading must not silently lock out the machines already paired"
         );
 
@@ -1788,7 +2170,7 @@ mod tests {
         // again rather than being a permanent exception.
         let legacy = auth.list_devices().pop().expect("should be listed");
         auth.revoke_device(&legacy.id).unwrap();
-        assert!(!auth.accepts(&old_token));
+        assert!(!auth.identify(&old_token).is_some());
     }
 
     #[test]
@@ -1815,7 +2197,7 @@ mod tests {
 
         let (reloaded, _) = load_or_create_at(&hash_file, &devices_file).unwrap();
         assert!(
-            !reloaded.accepts(&old_device),
+            !reloaded.identify(&old_device).is_some(),
             "a device paired under the old phrase must not outlive it"
         );
         assert!(reloaded.phrase_matches(&derive_token_from_phrase(&new_phrase).unwrap()));
@@ -2005,6 +2387,22 @@ mod tests {
     /// which opened everything until it was revoked. Replaying it now opens nothing, because
     /// the first socket spent the ticket.
     #[test]
+    fn a_ticket_remembers_the_device_it_was_minted_for() {
+        // A socket is opened with a ticket and no token, so the ticket is the only thing that
+        // can say whose the socket is. Without this a member's socket is the owner's.
+        let store = TicketStore::new();
+        let theirs = TicketHolder {
+            owner: DeviceOwner::Member("m1".to_string()),
+            label: "Millie's tablet".to_string(),
+        };
+        let ticket = store
+            .mint_for(Some(theirs.clone()))
+            .expect("a ticket to mint");
+        assert_eq!(store.redeem(&ticket), Redeemed::Accepted(Some(theirs)));
+        assert_eq!(store.redeem(&ticket), Redeemed::Refused, "and only once");
+    }
+
+    #[test]
     fn a_ticket_opens_one_socket_and_a_replay_opens_none() {
         let store = TicketStore::new();
         let ticket = store.mint().expect("a ticket to mint");
@@ -2118,5 +2516,102 @@ mod tests {
             1,
             "only the fresh ticket should be left"
         );
+    }
+
+    /// The three files loopback's key lives in, fresh, in a directory of this test's own.
+    fn local_paths(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = temp_path(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory for the test's own files");
+        (
+            dir.join("serve_local_token"),
+            dir.join("serve_local_device.json"),
+            dir.join("serve_local_open.html"),
+        )
+    }
+
+    #[test]
+    fn this_computers_key_is_the_owners_and_is_the_only_thing_loopback_accepts() {
+        let (token_file, devices_file, open_file) = local_paths("local_key");
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        assert_eq!(token.len(), TOKEN_BYTES * 2);
+
+        let found = auth
+            .identify(&token)
+            .expect("the key in the file is accepted");
+        assert_eq!(found.owner, DeviceOwner::Owner);
+        assert_eq!(found.label, LOCAL_DEVICE_LABEL);
+
+        assert!(auth.identify("not the key").is_none());
+        assert!(auth.identify("").is_none());
+        // No phrase and no code stand behind it: nothing pairs with loopback.
+        assert!(!auth.phrase_matches(&token));
+        assert!(!auth.phrase_matches(""));
+        assert!(!auth.code_matches("ABCD1234"));
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn the_key_survives_a_restart_so_an_open_tab_keeps_working() {
+        let (token_file, devices_file, open_file) = local_paths("local_key_kept");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let first = std::fs::read_to_string(&token_file).unwrap();
+        let again = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&token_file).unwrap(), first);
+        assert!(again.identify(&first).is_some());
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_key_file_out_of_step_with_the_device_file_is_replaced_not_trusted() {
+        let (token_file, devices_file, open_file) = local_paths("local_key_mismatch");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        // Somebody writes a key of their choosing over the file. It is well formed, but the
+        // device file does not answer to it, so it must not become the key.
+        let planted = "ab".repeat(TOKEN_BYTES);
+        std::fs::write(&token_file, &planted).unwrap();
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let now = std::fs::read_to_string(&token_file).unwrap();
+        assert_ne!(now, planted);
+        assert!(auth.identify(&planted).is_none());
+        assert!(auth.identify(&now).is_some());
+
+        // A mangled file is started again from scratch too.
+        std::fs::write(&token_file, "not hex at all").unwrap();
+        let auth = load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let fresh = std::fs::read_to_string(&token_file).unwrap();
+        assert_eq!(fresh.len(), TOKEN_BYTES * 2);
+        assert!(auth.identify(&fresh).is_some());
+        assert!(
+            auth.identify(&now).is_none(),
+            "the replaced key stops working"
+        );
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[test]
+    fn the_open_page_carries_the_key_in_the_fragment_and_runs_no_script() {
+        let (token_file, devices_file, open_file) = local_paths("local_open_page");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let page = std::fs::read_to_string(&open_file).unwrap();
+        assert!(page.contains(&format!("/#{LOCAL_KEY_FRAGMENT}={token}")));
+        assert!(page.contains("no-referrer"));
+        assert!(!page.to_ascii_lowercase().contains("<script"));
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_and_the_open_page_are_readable_by_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (token_file, devices_file, open_file) = local_paths("local_key_mode");
+        load_local_at(&token_file, &devices_file, &open_file).unwrap();
+        for file in [&token_file, &devices_file, &open_file] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} should be 0600", file.display());
+        }
+        let _ = std::fs::remove_dir_all(token_file.parent().unwrap());
     }
 }

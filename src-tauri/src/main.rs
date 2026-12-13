@@ -19,9 +19,12 @@
 #![recursion_limit = "256"]
 
 mod agents;
+mod ask;
 mod audio_devices;
 mod background_services;
+mod browser;
 mod cli;
+mod clipboard;
 mod code_chat;
 mod code_checkpoint;
 mod code_effective;
@@ -37,6 +40,7 @@ mod code_tasks;
 mod code_tools;
 mod code_workspace;
 mod commands;
+mod connectors;
 mod desktop_theme;
 mod discovery;
 mod doctor;
@@ -55,7 +59,9 @@ mod launchers;
 mod llm;
 mod local_only;
 mod local_server;
+mod members;
 mod model_scanner;
+mod moderation;
 mod net;
 mod paths;
 mod peers;
@@ -69,6 +75,7 @@ mod serve_auth;
 mod serve_tls;
 mod server;
 mod setup;
+mod spaces;
 mod speech_words;
 mod terminal;
 mod tools;
@@ -167,6 +174,30 @@ fn project_root() -> PathBuf {
     paths::share_dir().unwrap_or(baked_in)
 }
 
+/// The settings database: the one file nearly every control in AETHER CODE is a row in.
+///
+/// Factored out of `open_llm_engine` because the sandbox has to know it too. At the
+/// Developer level the workspace root is bind-mounted writable, and a build run out of the
+/// checkout keeps this file *inside* the checkout (see `project_root` above) -- so a
+/// workspace pointed at the checkout, which is the first thing anyone working on AETHER1
+/// does, would put the four levels, the approved policy, the permission switches, the API
+/// keys and the pairing token inside that writable mount. `code_sandbox::bwrap_args` masks
+/// it; this is the one place that says where it is, so the mask and the database cannot
+/// drift apart.
+pub fn settings_db_path() -> PathBuf {
+    // The evaluation override comes first for the same reason it does in `open_llm_engine`:
+    // when it is set, that file *is* the settings database, and it is the one to protect.
+    if let Some(path) = std::env::var_os("AETHER1_CODE_EVAL_DB") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute(),
+            "AETHER1_CODE_EVAL_DB must be an absolute path"
+        );
+        return path;
+    }
+    project_root().join("backend").join("aether1_memory.db")
+}
+
 #[derive(Deserialize)]
 struct GhCommit {
     sha: String,
@@ -189,7 +220,7 @@ fn github_token() -> Option<String> {
 /// path's comparison, used only where a `.git` directory is present (see releases::Mode).
 /// Always call this off the main thread.
 fn fetch_latest_main_sha() -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{UPDATE_REPO}/commits/main");
+    let url = format!("https://api.github.com/repos/{UPDATE_REPO}/commits/{UPDATE_BRANCH}");
     let mut request = net::get(&url, "the update check was not made")?
         .config()
         .timeout_global(Some(Duration::from_secs(8)))
@@ -219,6 +250,64 @@ fn fetch_latest_main_sha() -> Result<String, String> {
         .read_json::<GhCommit>()
         .map(|c| c.sha)
         .map_err(|e| e.to_string())
+}
+
+/// The branch a checkout has to be on for the developer update path to mean anything: the
+/// one [`fetch_latest_main_sha`] compares this build against.
+const UPDATE_BRANCH: &str = "main";
+
+/// Why this checkout cannot be brought to [`UPDATE_BRANCH`], when it cannot -- `None` when
+/// it can, or when the reason is one of the ones already named elsewhere.
+///
+/// The check and the update disagreed about which branch they were discussing.
+/// [`compute_checkout_status`] compares this build against the tip of `main`;
+/// [`perform_update_core`] fast-forwards whatever branch the checkout is *on* to that
+/// branch's own upstream. On `main` those are the same thing. On any other branch they
+/// never meet: the pull is a no-op, the rebuild produces the same binary, the relaunch
+/// reports the same version, and the next check compares against `main` again and offers
+/// the very same update. Every step succeeds, so nothing is ever reported as having gone
+/// wrong -- the operator just clicks Update, waits out a full release build, and watches
+/// the same offer come back, with no way to tell from inside the app that it never could
+/// have worked.
+///
+/// Asked here once and answered the same way to both callers, so the offer and the attempt
+/// cannot drift apart again.
+///
+/// Only a branch that positively tracks something other than `main` is reported. No
+/// upstream, a detached HEAD, a missing git, a directory that is not a checkout: those are
+/// each said where they are already said (see `perform_update_core`), and guessing at them
+/// from here would put a second, vaguer sentence in front of the better one.
+fn off_update_branch(root: &std::path::Path) -> Option<String> {
+    let upstream = run_git(
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()?;
+    if !upstream.status.success() {
+        return None;
+    }
+    let upstream = String::from_utf8_lossy(&upstream.stdout).trim().to_string();
+    // `origin/main` -> `main`. Split once from the left rather than taking the last
+    // segment, so a branch genuinely called `feature/main` is not mistaken for `main`.
+    let tracked = upstream.split_once('/').map(|(_, branch)| branch);
+    if upstream.is_empty() || tracked == Some(UPDATE_BRANCH) {
+        return None;
+    }
+
+    let branch = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+    if branch.is_empty() || branch == "HEAD" {
+        return None;
+    }
+
+    Some(format!(
+        "this checkout is on branch `{branch}`, which tracks `{upstream}` rather than \
+         `{UPDATE_BRANCH}` -- the update compares this build against the tip of \
+         `{UPDATE_BRANCH}` and can only fast-forward `{branch}`, so there is nothing here \
+         for it to pull: `git checkout {UPDATE_BRANCH}` in {} updates this copy, and \
+         staying on `{branch}` means building it yourself",
+        root.display()
+    ))
 }
 
 /// Result of comparing this build against whatever it should be compared against -- the tip
@@ -354,6 +443,17 @@ fn compute_checkout_status() -> UpdateStatus {
     if BUILT_COMMIT == "unknown" {
         return UpdateStatus {
             error: Some("not built from a git checkout -- nothing to compare against".to_string()),
+            ..base_status()
+        };
+    }
+
+    // An offer the updater cannot honour is worse than no offer: see `off_update_branch`
+    // for the loop it produced. Reported as a comparison that did not conclude, which is
+    // what it is -- `checked` stays false, so nothing is claimed in either direction and
+    // no update is offered, and the reason is in `error` where the operator can read it.
+    if let Some(why) = off_update_branch(&project_root()) {
+        return UpdateStatus {
+            error: Some(why),
             ..base_status()
         };
     }
@@ -508,6 +608,190 @@ fn profile_report_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
 #[tauri::command(async)]
 fn revoke_device_rust(id: String) -> Result<serde_json::Value, String> {
     profile::revoke(&id)
+}
+
+/* The household, from the desktop window.
+ *
+ * `members.rs` arrived with HTTP routes and no commands, so the native window -- the one
+ * surface the owner is certainly sitting at -- was the only place in the program that could
+ * not see who lives here. The window is loopback and resolves to the owner by the same rule
+ * `CallerOf` applies, so these need no caller: there is no path by which a member's phone
+ * reaches a Tauri command. That is why the owner check lives in `server.rs` and not in
+ * `members.rs` -- it is a property of the door, not of the household. */
+
+/// Who the window is, which on the desktop is always the owner. Sent anyway, so the pages
+/// have one shape to read whether they were loaded by the window or over the network.
+#[tauri::command(async)]
+fn whoami_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    members::whoami(&members::Caller::Member(engine.db().owner()))
+}
+
+#[tauri::command(async)]
+fn members_list_rust(engine: tauri::State<LlmEngine>) -> Result<serde_json::Value, String> {
+    // With each member's age group, the same rows `/api/members` answers with.
+    commands::household(&engine)
+}
+
+#[tauri::command(async)]
+fn member_add_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    engine
+        .db()
+        .add_member(&name)
+        .map(|member| serde_json::json!(member))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn member_rename_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    engine
+        .db()
+        .rename_member(&id, &name)
+        .map_err(|e| e.to_string())
+}
+
+/// Changes what a member may do, from the window.
+///
+/// The window is always the owner (see `whoami_rust`), so there is no gate here -- the
+/// check lives on the door in `server.rs`. The authority arrives as the word the database
+/// stores and is read through `Authority::from_key`, which reads anything it does not know
+/// as the value that can do least: a page sending a typo raises nobody.
+#[tauri::command(async)]
+fn member_authority_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    authority: String,
+) -> Result<(), String> {
+    let authority = members::Authority::from_key(&authority);
+    // A child or a teen is never raised to admin; the route refuses the same way.
+    commands::may_take_authority(&engine, &id, authority)?;
+    match engine
+        .db()
+        .set_member_authority(&id, authority)
+        .map_err(|e| e.to_string())?
+    {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner's own row".to_string()),
+    }
+}
+
+/// Marks a member as an adult, a teen or a child (`members::AgeGroup`). The word arrives as
+/// the database stores it and is read by `AgeGroup::from_key`, which reads a word it does
+/// not know as a child -- the group that is checked most.
+#[tauri::command(async)]
+fn member_age_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    group: String,
+) -> Result<(), String> {
+    commands::set_age_group(&engine, &id, members::AgeGroup::from_key(&group))
+}
+
+#[tauri::command(async)]
+fn house_rules_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    commands::house_rules(&engine)
+}
+
+#[tauri::command(async)]
+fn house_rules_save_rust(
+    engine: tauri::State<LlmEngine>,
+    rules: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    commands::save_house_rules(&engine, rules)
+}
+
+#[tauri::command(async)]
+fn household_flags_rust(engine: tauri::State<LlmEngine>) -> Result<serde_json::Value, String> {
+    commands::household_flags(&engine)
+}
+
+#[tauri::command(async)]
+fn household_flag_dismiss_rust(engine: tauri::State<LlmEngine>, id: i64) -> Result<(), String> {
+    commands::dismiss_flag(&engine, id)
+}
+
+/// A child's conversations and notes, for the owner at the window. `Speaking::for_child`
+/// refuses anybody who is not a child.
+#[tauri::command(async)]
+fn child_sessions_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+) -> Result<Vec<llm::SessionSummary>, String> {
+    commands::child_sessions(&engine, &id)
+}
+
+#[tauri::command(async)]
+fn child_messages_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    session: Option<String>,
+) -> Result<Vec<llm::Message>, String> {
+    commands::child_messages(&engine, &id, session)
+}
+
+#[tauri::command(async)]
+fn child_notes_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    commands::child_notes(&engine, &id).map(|notes| serde_json::json!(notes))
+}
+
+#[tauri::command(async)]
+fn child_note_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    commands::child_note(&engine, &id, &name).map(|note| serde_json::json!(note))
+}
+
+#[tauri::command(async)]
+fn member_remove_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
+    match engine.db().remove_member(&id).map_err(|e| e.to_string())? {
+        true => Ok(()),
+        false => Err("no such member, or that is the owner".to_string()),
+    }
+}
+
+/// Records whose a paired device is. `member` names one, `shared` marks it nobody's, and
+/// neither makes it the owner's own -- the same three cases the route takes, in the same
+/// order of precedence, because a pane sends one request shape to both.
+#[tauri::command(async)]
+fn device_owner_rust(
+    engine: tauri::State<LlmEngine>,
+    device: String,
+    member: Option<String>,
+    shared: Option<bool>,
+) -> Result<(), String> {
+    let owner = if shared.unwrap_or(false) {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        match member.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if engine
+                    .db()
+                    .member(&id)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    return Err("no such member".to_string());
+                }
+                serve_auth::DeviceOwner::Member(id)
+            }
+            None => serve_auth::DeviceOwner::Owner,
+        }
+    };
+    match serve_auth::open_devices()?.set_device_owner(&device, owner)? {
+        true => Ok(()),
+        false => Err("no such device".to_string()),
+    }
 }
 
 /// The Remote & LAN pane, read in one go: whether anything is serving, whether it is
@@ -1186,6 +1470,14 @@ fn perform_update_core<R: tauri::Runtime>(
     }
     let upstream = String::from_utf8_lossy(&upstream.stdout).trim().to_string();
 
+    // Asked before the fetch and before the rebuild, because on a branch that does not
+    // track `main` both of them work perfectly and achieve nothing (see
+    // `off_update_branch`). The cost of finding that out at the end was a full release
+    // build and a relaunch into the identical version.
+    if let Some(why) = off_update_branch(&root) {
+        return Err((UpdateStage::Pull, why));
+    }
+
     let before = git(&["rev-parse", "--short", "HEAD"])?;
     let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
@@ -1612,6 +1904,28 @@ fn code_local_models_rust() -> Vec<commands::LocalModelChoice> {
     commands::code_local_models()
 }
 
+/// Every job and what it runs on, for the pane that lists them.
+#[tauri::command(async)]
+fn task_seats_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::seats::Seat> {
+    commands::task_seats(&engine)
+}
+
+/// What a seat may be set to, from the endpoint these jobs run against.
+#[tauri::command(async)]
+fn task_seat_choices_rust(engine: tauri::State<LlmEngine>) -> commands::SeatChoices {
+    commands::task_seat_choices(&engine)
+}
+
+/// Earmarks a model for a job, or clears it when `model` is None.
+#[tauri::command(async)]
+fn set_task_model_rust(
+    engine: tauri::State<LlmEngine>,
+    kind: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    commands::set_task_model(&engine, &kind, model.as_deref())
+}
+
 #[tauri::command(async)]
 fn code_set_model_preference_rust(
     engine: tauri::State<LlmEngine>,
@@ -1626,8 +1940,31 @@ fn code_run_approved_rust(
     engine: tauri::State<LlmEngine>,
     command: String,
     remember_similar: bool,
+    before: Option<Vec<String>>,
 ) -> Result<String, String> {
-    commands::code_run_approved(&engine, &command, remember_similar)
+    commands::code_run_approved(
+        &engine,
+        &command,
+        remember_similar,
+        before.as_deref().unwrap_or_default(),
+    )
+}
+
+/// Makes ~/Projects/<name> and makes it the AETHER CODE project folder.
+#[tauri::command(async)]
+fn code_new_project_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<String, String> {
+    commands::code_new_project(&engine, &name)
+}
+
+/// Where an approved command runs, and the line To terminal types to run it there too.
+/// `before` is the suggestion's lines above it, so a cd among them carries.
+#[tauri::command(async)]
+fn code_run_folder_rust(
+    engine: tauri::State<LlmEngine>,
+    command: String,
+    before: Option<Vec<String>>,
+) -> serde_json::Value {
+    commands::code_run_folder(&engine, &command, before.as_deref().unwrap_or_default())
 }
 
 #[tauri::command(async)]
@@ -1653,6 +1990,39 @@ fn code_tasks_rust(engine: tauri::State<LlmEngine>) -> Vec<code_tasks::Listed> {
 }
 
 #[tauri::command(async)]
+fn code_journal_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<llm::ActionRecord>, String> {
+    commands::code_journal(&engine, task.as_deref(), limit)
+}
+
+#[tauri::command(async)]
+fn code_checkpoint_preview_rust(
+    engine: tauri::State<LlmEngine>,
+    reference: String,
+) -> Result<code_checkpoint::Preview, String> {
+    commands::code_checkpoint_preview(&engine, Some(&reference))
+}
+
+#[tauri::command(async)]
+fn code_checkpoint_list_rust(
+    engine: tauri::State<LlmEngine>,
+) -> Result<Vec<code_checkpoint::Checkpoint>, String> {
+    commands::code_checkpoint_list(&engine)
+}
+
+#[tauri::command(async)]
+fn code_checkpoint_restore_rust(
+    engine: tauri::State<LlmEngine>,
+    reference: String,
+    fingerprint: String,
+) -> Result<String, String> {
+    commands::code_checkpoint_restore(&engine, &reference, &fingerprint)
+}
+
+#[tauri::command(async)]
 fn code_task_create_rust(
     engine: tauri::State<LlmEngine>,
     title: Option<String>,
@@ -1675,6 +2045,23 @@ fn code_task_rename_rust(
     title: String,
 ) -> Result<code_tasks::Task, String> {
     commands::code_task_rename(&engine, &id, &title)
+}
+
+#[tauri::command(async)]
+fn code_task_kind_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    kind: Option<String>,
+) -> Result<code_tasks::Task, String> {
+    commands::code_task_set_kind(&engine, &id, kind.as_deref())
+}
+
+#[tauri::command(async)]
+fn code_task_model_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+) -> Result<code_tasks::TaskModel, String> {
+    commands::code_task_model(&engine, task.as_deref())
 }
 
 #[tauri::command(async)]
@@ -2026,7 +2413,9 @@ fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
 ) -> Result<serde_json::Value, String> {
-    commands::approve_action(&engine, id)
+    // The window runs on the machine itself, so whoever is at it is the owner -- the same
+    // reasoning as the loopback path in `server::CallerOf`.
+    commands::approve_action(&engine, id, &engine.db().owner().name)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2062,6 +2451,16 @@ fn resume_after_action_rust(
             );
         },
     )
+}
+
+/// The operator's answer to a question the companion asked; see `commands::answer_question`.
+#[tauri::command(async)]
+fn answer_question_rust(
+    engine: tauri::State<LlmEngine>,
+    id: i64,
+    answer: String,
+) -> Result<serde_json::Value, String> {
+    commands::answer_question(&engine, id, &answer, "operator")
 }
 
 #[tauri::command(async)]
@@ -2191,6 +2590,46 @@ fn get_messages_rust(
     commands::get_messages(&engine, limit, session_id)
 }
 
+/// Whether the conversation was left mid-turn; see `commands::interrupted_turn`.
+#[tauri::command(async)]
+fn interrupted_turn_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    commands::interrupted_turn(&engine, session_id)
+}
+
+/// Carries an interrupted turn on, streaming the answer. The twin of
+/// `resume_after_action_rust`, for the same reason it is `async`: it runs a whole model turn.
+#[tauri::command(async)]
+fn resume_interrupted_turn_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    managed_ollama: tauri::State<background_services::ManagedOllama>,
+    session_id: Option<String>,
+    stream_id: String,
+) -> Result<serde_json::Value, String> {
+    background_services::note_use(&engine, &managed_ollama);
+    let thought_app = app.clone();
+    let thought_stream = stream_id.clone();
+    commands::resume_interrupted_turn(
+        &engine,
+        session_id,
+        &mut |delta| {
+            let _ = app.emit(
+                "chat-delta",
+                serde_json::json!({ "stream_id": stream_id, "delta": delta }),
+            );
+        },
+        &mut |delta| {
+            let _ = thought_app.emit(
+                "chat-reasoning",
+                serde_json::json!({ "stream_id": thought_stream, "delta": delta }),
+            );
+        },
+    )
+}
+
 /// Rust-native equivalent of DELETE /api/messages (backend/main.py).
 #[tauri::command(async)]
 fn clear_messages_rust(
@@ -2240,6 +2679,69 @@ fn open_vault_folder_rust(engine: tauri::State<LlmEngine>) -> Result<(), String>
     commands::open_vault_folder(&engine)
 }
 
+/// Rust-native equivalent of GET /api/connectors.
+#[tauri::command(async)]
+fn connectors_rust(engine: tauri::State<LlmEngine>) -> Vec<connectors::Server> {
+    commands::connectors(&engine)
+}
+
+/// Rust-native equivalent of POST /api/connectors.
+#[tauri::command(async)]
+fn save_connectors_rust(
+    engine: tauri::State<LlmEngine>,
+    servers: Vec<connectors::Server>,
+) -> Result<Vec<connectors::Server>, String> {
+    commands::save_connectors(&engine, servers)
+}
+
+/// Rust-native equivalent of POST /api/connectors/check.
+#[tauri::command(async)]
+fn check_connector_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<connectors::Server, String> {
+    commands::probe_connector(&engine, &name)
+}
+
+/// Rust-native equivalent of GET /api/browser/status.
+#[tauri::command(async)]
+fn browser_status_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
+    commands::browser_status(&engine)
+}
+
+/// Rust-native equivalent of POST /api/browser/take-over.
+#[tauri::command(async)]
+fn browser_take_over_rust(engine: tauri::State<LlmEngine>, taken: bool) -> browser::Status {
+    commands::browser_take_over(&engine, taken)
+}
+
+/// Rust-native equivalent of POST /api/browser/stop.
+#[tauri::command(async)]
+fn browser_stop_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
+    commands::browser_stop(&engine)
+}
+
+/// Rust-native equivalent of POST /api/browser/sites.
+#[tauri::command(async)]
+fn browser_allow_site_rust(
+    engine: tauri::State<LlmEngine>,
+    site: String,
+    allowed: bool,
+) -> Result<browser::Status, String> {
+    commands::browser_allow_site(&engine, &site, allowed)
+}
+
+/// Rust-native equivalent of POST /api/connectors/allow.
+#[tauri::command(async)]
+fn allow_connector_tool_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    tool: String,
+    allowed: bool,
+) -> Result<connectors::Server, String> {
+    commands::allow_connector_tool(&engine, &name, &tool, allowed)
+}
+
 /// Rust-native equivalent of GET /api/vault/notes.
 #[tauri::command(async)]
 fn vault_notes_rust(engine: tauri::State<LlmEngine>) -> Vec<vault::reader::NoteSummary> {
@@ -2255,10 +2757,61 @@ fn vault_note_rust(
     commands::vault_note(&engine, &name)
 }
 
+/// Rust-native equivalent of POST /api/vault/note.
+#[tauri::command(async)]
+fn vault_save_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    content: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_save_note(&engine, &name, &content)
+}
+
+/// Rust-native equivalent of POST /api/vault/note/undo.
+#[tauri::command(async)]
+fn vault_restore_note_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+) -> Result<vault::Saved, String> {
+    commands::vault_restore_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/accept.
+#[tauri::command(async)]
+fn vault_seal_accept_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_accept(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/restore.
+#[tauri::command(async)]
+fn vault_seal_restore_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_restore(&engine, &name)
+}
+
 /// Rust-native equivalent of GET /api/vault/graph.
 #[tauri::command(async)]
 fn vault_graph_rust(engine: tauri::State<LlmEngine>) -> vault::reader::Graph {
     commands::vault_graph(&engine)
+}
+
+/// Rust-native equivalent of GET /api/vault/related?note=...&depth=...
+#[tauri::command(async)]
+fn vault_related_rust(
+    engine: tauri::State<LlmEngine>,
+    note: String,
+    depth: u32,
+) -> Result<vault::related::Related, String> {
+    commands::vault_related(&engine, &note, depth)
+}
+
+/// Rust-native equivalent of GET /api/vault/related?note=...&to=...
+#[tauri::command(async)]
+fn vault_between_rust(
+    engine: tauri::State<LlmEngine>,
+    note: String,
+    to: String,
+) -> Result<Vec<String>, String> {
+    commands::vault_between(&engine, &note, &to)
 }
 
 /// Rust-native equivalent of GET /api/vault/search?q=...
@@ -2768,6 +3321,148 @@ fn build_answer_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWi
     .min_inner_size(320.0, 240.0)
     .resizable(true)
     .build()
+}
+
+/// The Ask window: small, undecorated, over whatever you were doing.
+///
+/// Every property here is the opposite of the HUD's on purpose, because this is the window
+/// the HUD is too big to be. Undecorated and 520x300 so it reads as a box over your work
+/// rather than an application you have switched to; always on top because the thing you
+/// are asking about is behind it and you may want to look at it while you type; off the
+/// taskbar because it is gone again in ten seconds and a quick-ask that accumulates in the
+/// window list is clutter. Centred rather than placed at the pointer: a box that appears
+/// where the mouse happens to be is a box you have to find.
+///
+/// Not resizable, and that is a judgement rather than an oversight -- what goes in it is a
+/// paragraph and a verb. The HUD is where a long conversation belongs, and Open in the HUD
+/// is a button in here.
+fn build_ask_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    tauri::WebviewWindowBuilder::new(
+        app,
+        ask::WINDOW_LABEL,
+        tauri::WebviewUrl::App("ask.html".into()),
+    )
+    .title("AURORA1 -- Ask")
+    .inner_size(520.0, 300.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .center()
+    .build()
+}
+
+/// Summon the Ask window: read the clipboard, show the box, hand it both.
+///
+/// The clipboard is read *here*, on the chord, rather than by the page -- the page has no
+/// business with it, and reading it at the moment of summoning is what makes "copy, then
+/// ask" one gesture instead of two. It is read every time rather than once at startup,
+/// because the whole point is what you copied a second ago.
+///
+/// Already open and visible means dismiss, matching `hotkey::toggle_window`: the chord that
+/// summons a thing is the chord that puts it away.
+fn summon_ask_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let showing = window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false);
+        if showing {
+            let _ = window.hide();
+            return;
+        }
+    } else if let Err(e) = build_ask_window(app) {
+        eprintln!("[AETHER1] The Ask window could not be opened: {e}");
+        return;
+    }
+
+    let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.set_focus();
+
+    /* Nothing is pushed to the page from here, and the clipboard is deliberately not read
+    on this thread.
+
+    The page fetches its own payload -- when it loads, and again every time it is focused
+    (see frontend/js/ask.js). That is what makes a second summoning pick up what was
+    copied a moment ago, and `set_focus` above is what triggers it. Emitting it from here
+    instead was the first attempt and it failed quietly: the first summoning looked right
+    because the page had just loaded and asked for itself, and every summoning after that
+    showed the previous clipboard and a stale persona in the strip.
+
+    It also keeps the clipboard read off the main thread. Reading it means running
+    `wl-paste`, `xclip` or PowerShell, and this function runs on the thread the windows
+    are drawn on; `ask_window_payload_rust` is `#[tauri::command(async)]` precisely so
+    that wait happens somewhere the window is not. */
+}
+
+/// What the Ask window draws itself from, asked for by the page once it has loaded.
+///
+/// The same payload the chord emits. Two routes to one answer because the first summoning
+/// builds the window and the event would arrive before anything was listening; neither
+/// route is allowed to be the only one, or the window is empty either on its first opening
+/// or on every one after it.
+#[tauri::command(async)]
+fn ask_window_payload_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
+    serde_json::json!({
+        "clipboard": clipboard::read_text(),
+        "verbs": ask::catalogue(engine.db()),
+        "agent": engine.db().get_setting_string("agent_name", "Aurora"),
+    })
+}
+
+/// Hand a question from the Ask window to the HUD, switching persona if the verb asks for
+/// one, and hide the box.
+///
+/// The switch goes through `flow::wear`'s own two settings rather than a third copy of
+/// them, so the avatar and the voice follow exactly as they do for a flow hand-off -- and
+/// the HUD narrates it, so the operator is never moved to a different persona in silence.
+///
+/// Nothing is generated here. The question goes out as an event and the HUD runs it as if
+/// it had been typed, which is what keeps memory, the tool loop, the approval cards and
+/// the journal in the one place that already does them.
+#[tauri::command]
+fn ask_submit_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    verb: String,
+    body: String,
+) -> Result<(), String> {
+    use tauri::Emitter;
+
+    let instruction = ask::instruction_for(&verb)
+        .ok_or_else(|| format!("{verb:?} is not one of the Ask window's verbs"))?;
+    let question = ask::question(instruction, &body)
+        .ok_or_else(|| "there is nothing in the box to ask about".to_string())?;
+
+    let persona =
+        ask::persona_for(engine.db(), &verb).ok_or_else(|| format!("{verb:?} has no persona"))?;
+    let switched = llm::flow::wear_persona_only(engine.db(), &persona)?;
+
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    app.emit(
+        ask::SUBMITTED_EVENT,
+        serde_json::json!({ "question": question, "persona": persona.key(), "switched": switched }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Put the Ask window away without asking anything. Esc, and the window's own close dot.
+#[tauri::command]
+fn ask_dismiss_rust(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
+/// Raise the HUD from the Ask window, for a question that turned out to be a conversation.
+#[tauri::command]
+fn ask_open_hud_rust(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(ask::WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    hotkey::show_window(&app);
 }
 
 /// Opens or closes the Answer window, and reports which it now is.
@@ -3393,7 +4088,12 @@ fn build_llm_engine() -> LlmEngine {
 }
 
 fn open_llm_engine() -> LlmEngine {
-    let db_path = project_root().join("backend").join("aether1_memory.db");
+    // Evaluation runs use a separate database. A bad override must fail rather than
+    // silently falling back to the operator's real conversations and settings.
+    let eval_db = std::env::var_os("AETHER1_CODE_EVAL_DB");
+    // One place decides where this is, because the sandbox masks the same path. See
+    // `settings_db_path`.
+    let db_path = settings_db_path();
     // The native path creates backend/ as a side effect of setting up the audio cache in
     // setup(), but a headless run (--serve, or a CLI subcommand) reaches this first. Without
     // this, sqlite can't create the file in a directory that doesn't exist yet, and every
@@ -3425,6 +4125,12 @@ fn open_llm_engine() -> LlmEngine {
             LlmEngine::new(db)
         }
         Err(e) => {
+            if eval_db.is_some() {
+                panic!(
+                    "evaluation database {} could not be opened: {e}",
+                    db_path.display()
+                );
+            }
             // NOT ":memory:" -- MemoryDb opens a fresh connection per call (matching
             // memory_db.py's own pattern, which is fine for a real file), so a literal
             // SQLite ":memory:" database would be destroyed and recreated empty on
@@ -3475,13 +4181,15 @@ fn main() {
         ));
     }
     let open_face_at_launch = matches!(invocation, cli::Invocation::Face);
+    let open_ask_at_launch = matches!(invocation, cli::Invocation::Ask);
     match invocation {
-        // `show`/`toggle`/`face` continue into the app path: the single-instance plugin
+        // `show`/`toggle`/`face`/`ask` continue into the app path: the single-instance plugin
         // below hands their argv to the already-running instance, and if there isn't one,
         // this launch becomes it.
         cli::Invocation::App
         | cli::Invocation::Window { .. }
         | cli::Invocation::Face
+        | cli::Invocation::Ask
         | cli::Invocation::TypeAnswer => {}
         // Headless HTTP mode.
         cli::Invocation::Serve { lan } => {
@@ -3528,6 +4236,11 @@ fn main() {
                 // summoned: this command exists to type into the window the operator is
                 // already in, and raising ours would take the focus it is aiming at.
                 cli::Invocation::TypeAnswer => hotkey::request_handoff(app),
+                // `aether1 ask`, the same arrangement for the same reason: on Wayland the
+                // chord in ask.rs is registered and never fires, so the compositor's
+                // keybinding calls this. Also deliberately does not raise the HUD -- the
+                // Ask window is the whole point of not having to.
+                cli::Invocation::Ask => summon_ask_window(app),
                 _ => hotkey::show_window(app),
             },
         ))
@@ -3595,6 +4308,9 @@ fn main() {
             pending_actions_rust,
             approve_action_rust,
             resume_after_action_rust,
+            answer_question_rust,
+            interrupted_turn_rust,
+            resume_interrupted_turn_rust,
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,
@@ -3612,9 +4328,23 @@ fn main() {
             terminal_close_rust,
             reset_benchmarks_rust,
             open_vault_folder_rust,
+            connectors_rust,
+            save_connectors_rust,
+            check_connector_rust,
+            allow_connector_tool_rust,
+            browser_status_rust,
+            browser_take_over_rust,
+            browser_stop_rust,
+            browser_allow_site_rust,
             vault_notes_rust,
             vault_note_rust,
+            vault_save_note_rust,
+            vault_restore_note_rust,
+            vault_seal_accept_rust,
+            vault_seal_restore_rust,
             vault_graph_rust,
+            vault_related_rust,
+            vault_between_rust,
             vault_search_rust,
             graft_detect_projects_rust,
             graft_build_graph_rust,
@@ -3640,14 +4370,25 @@ fn main() {
             code_agents_ask_rust,
             code_local_models_rust,
             code_set_model_preference_rust,
+            task_seats_rust,
+            task_seat_choices_rust,
+            set_task_model_rust,
             code_run_approved_rust,
+            code_run_folder_rust,
+            code_new_project_rust,
             code_engine_run_rust,
             code_chat_history_rust,
             code_chat_clear_rust,
             code_tasks_rust,
+            code_journal_rust,
+            code_checkpoint_preview_rust,
+            code_checkpoint_list_rust,
+            code_checkpoint_restore_rust,
             code_task_create_rust,
             code_task_focus_rust,
             code_task_rename_rust,
+            code_task_kind_rust,
+            code_task_model_rust,
             code_task_done_rust,
             code_task_pin_rust,
             code_task_delete_rust,
@@ -3667,6 +4408,22 @@ fn main() {
             apply_update_rust,
             profile_report_rust,
             revoke_device_rust,
+            whoami_rust,
+            members_list_rust,
+            member_add_rust,
+            member_rename_rust,
+            member_authority_rust,
+            member_age_rust,
+            house_rules_rust,
+            house_rules_save_rust,
+            household_flags_rust,
+            household_flag_dismiss_rust,
+            child_sessions_rust,
+            child_messages_rust,
+            child_notes_rust,
+            child_note_rust,
+            member_remove_rust,
+            device_owner_rust,
             lan_status_rust,
             lan_start_rust,
             lan_stop_rust,
@@ -3691,6 +4448,10 @@ fn main() {
             toggle_face_window_rust,
             toggle_answer_window_rust,
             answer_window_open_rust,
+            ask_window_payload_rust,
+            ask_submit_rust,
+            ask_dismiss_rust,
+            ask_open_hud_rust,
             handoff_reach_rust,
             answer_prefs_rust,
             answer_handoff_rust,
@@ -3777,6 +4538,18 @@ fn main() {
                         .get_setting_string("hotkey_toggle", hotkey::DEFAULT_TOGGLE),
                 ),
                 Err(e) => eprintln!("[AETHER1] Global hotkey not registered: {e}"),
+            }
+
+            /* The Ask window's chord arrives as an event because hotkey.rs is generic over
+            the runtime -- it has to be, so `aether1 doctor` links without windows -- and
+            building a window needs the concrete handle. One listener, here, where the
+            handle is concrete. */
+            {
+                use tauri::Listener;
+                let handle = app.handle().clone();
+                app.handle().listen(hotkey::ASK_REQUESTED_EVENT, move |_| {
+                    summon_ask_window(&handle);
+                });
             }
 
             // Startup & Performance: reconcile the login-autostart entry with the saved
@@ -4123,6 +4896,14 @@ fn main() {
                 }
             }
 
+            // `aether1 ask` started this process. Not persisted either, and for the same
+            // reason as the face: the window is a gesture, not a state. This is the path a
+            // Wayland compositor binding takes on the first press of the day, when the
+            // chord cannot reach the app because the app is not running yet.
+            if open_ask_at_launch {
+                summon_ask_window(app.handle());
+            }
+
             // The Answer window comes back the way the sprite does rather than the way the
             // face does: it is a window you put beside the HUD and read all day, so an
             // install that left it open means to find it open. Written by
@@ -4346,6 +5127,8 @@ fn main() {
             // ExitRequested rather than Exit: it arrives while the app's managed state is
             // still readable, which is where the handles live.
             if let tauri::RunEvent::ExitRequested { .. } = event {
+                // Aurora's browser is a child of this process, like Ollama, and goes with it.
+                browser::COMPANION.stop();
                 background_services::stop_managed_ollama(
                     &app_handle.state::<background_services::ManagedOllama>(),
                 );
@@ -4390,6 +5173,13 @@ mod ipc_thread_tests {
         "answer_window_open_rust",
         "open_avatar_lab_rust",
         "open_panel_window_rust",
+        // The Ask window's three, here for the same reason: each of them shows, hides or
+        // focuses a window, which is main-thread work on every platform this runs on.
+        // `ask_window_payload_rust` is deliberately *not* in this list -- it reads the
+        // clipboard by running another program, so it is async and must stay that way.
+        "ask_submit_rust",
+        "ask_dismiss_rust",
+        "ask_open_hud_rust",
         "set_window_always_on_top_rust",
         "show_main_window_rust",
         "start_window_drag_rust",
@@ -4441,5 +5231,127 @@ mod ipc_thread_tests {
                 "{name} is allowed on the main thread but no longer exists",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod update_branch_tests {
+    use super::off_update_branch;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A throwaway checkout with a remote-tracking `origin/main` and `origin/feature`, and
+    /// no network: `update-ref` writes the remote-tracking refs directly, which is all
+    /// `@{u}` needs to resolve.
+    fn checkout(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "aether1_branch_{}_{name}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a temp directory");
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "test"]);
+        // A remote has to exist for `--set-upstream-to` to accept `origin/...` as a
+        // branch, and for `@{u}` to resolve at all. It points at this same directory and
+        // is never fetched from: the remote-tracking refs below are written by hand, so
+        // nothing here touches a network.
+        git(&root, &["remote", "add", "origin", "."]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "root"]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(
+            &root,
+            &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+        );
+        root
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The branch the update check compares against is not a problem to report.
+    #[test]
+    fn a_checkout_tracking_main_has_nothing_to_report() {
+        let root = checkout("on_main");
+        git(&root, &["checkout", "-q", "-B", "main"]);
+        git(&root, &["branch", "--set-upstream-to=origin/main", "main"]);
+        assert_eq!(off_update_branch(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The loop, pinned: on a feature branch the pull is a no-op, the rebuild is identical
+    /// and the same update is offered again, so the attempt is refused with the reason
+    /// instead -- naming the branch, what it tracks, and the one command that fixes it.
+    #[test]
+    fn a_checkout_on_another_branch_is_told_why_it_cannot_update() {
+        let root = checkout("on_feature");
+        git(&root, &["checkout", "-q", "-B", "feature"]);
+        git(
+            &root,
+            &["branch", "--set-upstream-to=origin/feature", "feature"],
+        );
+        let why = off_update_branch(&root).expect("a branch that does not track main");
+        assert!(why.contains("feature"), "the branch must be named: {why}");
+        assert!(
+            why.contains("origin/feature"),
+            "what it tracks must be named: {why}"
+        );
+        assert!(
+            why.contains("git checkout main"),
+            "the fix must be spelled out: {why}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A branch genuinely called `release/main` tracks `main` in neither sense, and the
+    /// last path segment is the easy way to get that wrong.
+    #[test]
+    fn a_branch_whose_name_merely_ends_in_main_is_not_main() {
+        let root = checkout("ends_in_main");
+        git(
+            &root,
+            &["update-ref", "refs/remotes/origin/release/main", "HEAD"],
+        );
+        git(&root, &["checkout", "-q", "-B", "release/main"]);
+        git(
+            &root,
+            &[
+                "branch",
+                "--set-upstream-to=origin/release/main",
+                "release/main",
+            ],
+        );
+        assert!(
+            off_update_branch(&root).is_some(),
+            "`release/main` is not `main`"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// No upstream is a different complaint, already made in `perform_update_core` with a
+    /// different fix. Answering it from here too would put the vaguer of the two sentences
+    /// in front of the operator.
+    #[test]
+    fn a_branch_with_no_upstream_is_left_to_the_caller_that_already_explains_it() {
+        let root = checkout("no_upstream");
+        git(&root, &["checkout", "-q", "-B", "solo"]);
+        assert_eq!(off_update_branch(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

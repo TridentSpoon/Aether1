@@ -7,16 +7,34 @@
 // rather than holding one open across the app's lifetime -- SQLite handles that fine at
 // this traffic level, and it sidesteps any Send/Sync ceremony around a shared handle.
 
+use crate::members::{self, AgeGroup, Authority, Member};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::path::{Path, PathBuf};
+
+// The one type this store borrows from elsewhere in `llm`, rather than mirroring in a
+// struct of its own. A second struct with the same seven fields would be two definitions of
+// one row, and the way that goes wrong is silent: a field added to the reading and not to
+// the row is a figure that is parsed, carried, and then quietly dropped on the way to disk.
+use super::ledger::{Reading, Stored};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Message {
     pub sender: String,
     pub text: String,
     pub timestamp: String,
+}
+
+/// A question that was asked, had tools run for it, and was never answered. See
+/// `MemoryDb::interrupted_turn`.
+#[derive(Debug, Clone)]
+pub struct InterruptedTurn {
+    pub asked: String,
+    pub asked_at: String,
+    /// What the log holds for it, oldest first: finished, failed, or started and never
+    /// finished -- that last one is a tool the crash caught in the middle.
+    pub steps: Vec<ActionRecord>,
 }
 
 /// One conversation, as the history list sees it. The list is derived from the messages
@@ -26,6 +44,19 @@ pub struct Message {
 ///
 /// `title` is the operator's own name for the conversation when they set one, and the
 /// opening line of it when they haven't. Nothing here is written by the model.
+/// One thing the house-rule check found, for the owner (`moderation`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HouseholdFlag {
+    pub id: i64,
+    pub member_id: String,
+    pub at: String,
+    /// `broke_rule` for a message that broke a house rule, `unchecked` for messages held
+    /// because no local model could check them.
+    pub kind: String,
+    pub rule: String,
+    pub line: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -258,6 +289,28 @@ impl MemoryDb {
                 last_tps REAL NOT NULL DEFAULT 0,
                 last_used DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (provider, model)
+            );
+            -- Who lives here. One row per person who talks to this AETHER1, with the
+            -- owner's row created by `migrate` on the first open so that there is never a
+            -- database without one. `authority` is read through
+            -- `crate::members::Authority::from_key`, which reads anything it does not
+            -- recognise as the value that can do least.
+            CREATE TABLE IF NOT EXISTS members (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                authority TEXT NOT NULL,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS provider_ledger (
+                provider TEXT PRIMARY KEY,
+                requests_left INTEGER,
+                requests_limit INTEGER,
+                requests_reset_seconds INTEGER,
+                tokens_left INTEGER,
+                tokens_limit INTEGER,
+                tokens_reset_seconds INTEGER,
+                refused_for_seconds INTEGER,
+                seen_at INTEGER NOT NULL
             );",
         )?;
         db.migrate()?;
@@ -289,6 +342,62 @@ impl MemoryDb {
         if !columns.iter().any(|c| c == "session_id") {
             conn.execute("ALTER TABLE action_log ADD COLUMN session_id TEXT", [])?;
         }
+        // The question this call was made for: the id of the conversation's newest user
+        // message when the call was logged. It is what lets an interrupted turn be told from
+        // the one before it exactly -- two timestamps in the same second cannot, and a
+        // stale result handed to a different question is worse than none. Rows written
+        // before the column have none, and are simply not recoverable.
+        if !columns.iter().any(|c| c == "turn") {
+            conn.execute("ALTER TABLE action_log ADD COLUMN turn INTEGER", [])?;
+        }
+
+        // How old each member is, for child and teen accounts (`members::AgeGroup`).
+        // Everybody is an adult until the owner says otherwise, which is what the default
+        // on the column says for every row written before it existed.
+        let member_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(members)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !member_columns.iter().any(|c| c == "age_group") {
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN age_group TEXT NOT NULL DEFAULT 'adult'",
+                [],
+            )?;
+        }
+
+        // What the house-rule check found, for the owner to read in Household. A flag
+        // carries who, when, which rule and one line -- never the conversation -- because
+        // that is the whole of what Trident asked a teen's flag to be.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS household_flags (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                member_id TEXT NOT NULL,
+                at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                kind TEXT NOT NULL,
+                rule TEXT NOT NULL DEFAULT '',
+                line TEXT NOT NULL DEFAULT '',
+                dismissed INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )?;
+
+        // The owner's row. Every database must have one -- it is what everything written
+        // before members existed belongs to, and what the loopback path resolves to -- so
+        // it is created here rather than by whichever screen first asks for a member list.
+        //
+        // `INSERT OR IGNORE` and not an existence check: two processes open this database
+        // (the window and `--serve` are separate processes, which is the whole reason
+        // serve_auth re-reads its file), and a check-then-insert between them would be a
+        // race that ends in one of them erroring on a primary key it had just been told
+        // was free.
+        conn.execute(
+            "INSERT OR IGNORE INTO members (id, name, authority) VALUES (?1, ?2, ?3)",
+            params![
+                crate::members::OWNER_ID,
+                crate::members::OWNER_DEFAULT_NAME,
+                crate::members::Authority::Owner.key()
+            ],
+        )?;
         Ok(())
     }
 
@@ -317,6 +426,62 @@ impl MemoryDb {
             params![session_id, sender, text],
         )?;
         Ok(())
+    }
+
+    /// The newest `limit` messages, and how many of the conversation came before them --
+    /// both read inside one transaction.
+    ///
+    /// **The count is the only way to say *where* in a conversation a message sits.**
+    /// `get_messages` reads the newest rows and `Message` carries no id, so a caller
+    /// holding a window of rows cannot otherwise tell whether its oldest row is the
+    /// conversation's third or its three-hundredth -- and the recap (`llm::recap`) has to
+    /// know exactly that, because it records how far it has read as a count. The obvious
+    /// alternative, keying on `Message::timestamp`, does not work and the reason is worth
+    /// writing down: the column has one-second resolution, so a question and its answer
+    /// routinely share a value. A boundary expressed as a timestamp therefore cuts in the
+    /// middle of a pair, and a message on the wrong side of it is neither sent nor
+    /// summarised -- which is the exact silent loss the recap exists to stop.
+    ///
+    /// **One transaction, because the pair is only meaningful if nothing was inserted
+    /// between the two reads.** Review caught this as two calls, and the failure it avoids
+    /// is specific: each read opened its own connection, so another request storing a
+    /// message in the same conversation in between made the count describe a conversation
+    /// one row longer than the window did. The offset then came out one too high, and the
+    /// recap -- whose coverage mark is an offset plus a length -- recorded having folded a
+    /// message it never saw. That message is in `daily/` and in no recap. Two requests at
+    /// once on one conversation is not exotic here: the companion, the LAN page and
+    /// `--serve` all reach the same engine.
+    ///
+    /// Returns `(messages oldest first, how many came before the first of them)`.
+    pub fn history_window(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<(Vec<Message>, usize)> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT sender, text, timestamp FROM messages \
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<Message> = stmt
+            .query_map(params![session_id, limit], |row| {
+                Ok(Message {
+                    sender: row.get(0)?,
+                    text: row.get(1)?,
+                    timestamp: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        rows.reverse(); // oldest first, as `get_messages` returns them
+        let before = total.saturating_sub(rows.len());
+        Ok((rows, before))
     }
 
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
@@ -352,7 +517,29 @@ impl MemoryDb {
     /// source of truth and sessions only supplies a title, because a title is the one
     /// thing that can't be recovered from the transcript. A session row without messages
     /// is not a conversation yet and deliberately doesn't appear.
+    /// The owner's conversations. What the tests written before spaces existed read; the
+    /// program itself always asks `list_sessions_in` for the space it is in.
+    #[cfg(test)]
     pub fn list_sessions(&self, limit: u32) -> rusqlite::Result<Vec<SessionSummary>> {
+        self.list_sessions_in(None, limit)
+    }
+
+    /// The history list of one space (see `crate::spaces`): the owner's when `prefix` is
+    /// `None`, otherwise only the conversations whose stored key starts with `prefix`.
+    ///
+    /// The prefix is an argument and not a filter applied afterwards, because this is the
+    /// one query in the conversation store that reads across keys -- every other one is
+    /// handed a single key that was derived from the caller, and so cannot reach anybody
+    /// else's conversation. The ids come back as stored; `commands::list_sessions` turns them
+    /// back into the ids the client knows.
+    ///
+    /// The owner's list leaves out every key that starts with the sigil rather than every key
+    /// that has a member's prefix, so a member added tomorrow is already out of it.
+    pub fn list_sessions_in(
+        &self,
+        prefix: Option<&str>,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<SessionSummary>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT m.session_id, \
@@ -365,10 +552,12 @@ impl MemoryDb {
                       ORDER BY f.id LIMIT 1 ) \
              FROM messages m \
              LEFT JOIN sessions s ON s.id = m.session_id \
+             WHERE CASE WHEN ?2 IS NULL THEN substr(m.session_id, 1, 1) <> '@' \
+                        ELSE substr(m.session_id, 1, length(?2)) = ?2 END \
              GROUP BY m.session_id \
              ORDER BY MAX(m.id) DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let rows = stmt.query_map(params![limit, prefix], |row| {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let first: Option<String> = row.get(5)?;
@@ -418,6 +607,239 @@ impl MemoryDb {
         )?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         Ok(())
+    }
+
+    /// Everyone who lives here, the owner first and the rest by name.
+    ///
+    /// The owner is pinned to the top rather than sorted there: a list of a household is
+    /// read by a person looking for themselves, and the one row that cannot be removed
+    /// belongs where it does not move when somebody is added.
+    pub fn members(&self) -> rusqlite::Result<Vec<Member>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, authority FROM members \
+             ORDER BY (id = ?1) DESC, name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![members::OWNER_ID], |row| {
+            Ok(Member {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                authority: Authority::from_key(&row.get::<_, String>(2)?),
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// One member by id, or nothing if no such member lives here. A device whose owner has
+    /// been removed resolves through this and gets `None`, which is what makes removing a
+    /// member take their devices' authority with them without touching the device list.
+    pub fn member(&self, id: &str) -> rusqlite::Result<Option<Member>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, authority FROM members WHERE id = ?1 LIMIT 1")?;
+        let mut rows = stmt.query_map(params![id], |row| {
+            Ok(Member {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                authority: Authority::from_key(&row.get::<_, String>(2)?),
+            })
+        })?;
+        rows.next().transpose()
+    }
+
+    /// The owner, who always exists -- `migrate` makes the row on the first open and
+    /// `remove_member` refuses to take it away. The fallback is for the one case left: a
+    /// database file edited by hand. Answering with a synthesised owner rather than an
+    /// error keeps a tampered database usable in read-only ways instead of making the
+    /// program refuse to start.
+    pub fn owner(&self) -> Member {
+        match self.member(members::OWNER_ID) {
+            Ok(Some(member)) => member,
+            _ => Member::owner(members::OWNER_DEFAULT_NAME),
+        }
+    }
+
+    /// Adds a member and returns them. Their authority is not an argument: a new member is
+    /// always `Member`, and raising it is a separate, deliberate act by the owner
+    /// (`set_member_authority`). Adding somebody and granting them the machine should not
+    /// be reachable in one call, even by a caller that means well.
+    pub fn add_member(&self, name: &str) -> rusqlite::Result<Member> {
+        let name = members::tidy_name(name);
+        let conn = self.connect()?;
+        // A fresh id rather than the name: a member can be renamed, and everything their
+        // conversations and memories are filed under must not move when they are.
+        let id = members::new_id();
+        conn.execute(
+            "INSERT INTO members (id, name, authority) VALUES (?1, ?2, ?3)",
+            params![id, name, Authority::Member.key()],
+        )?;
+        Ok(Member {
+            id,
+            name,
+            authority: Authority::Member,
+        })
+    }
+
+    /// Renames a member. Does not touch their id, so nothing they own moves.
+    pub fn rename_member(&self, id: &str, name: &str) -> rusqlite::Result<()> {
+        self.connect()?.execute(
+            "UPDATE members SET name = ?2 WHERE id = ?1",
+            params![id, members::tidy_name(name)],
+        )?;
+        Ok(())
+    }
+
+    /// Changes what a member may do.
+    ///
+    /// The owner's own row is left alone: there is always exactly one owner, and a call
+    /// that could demote it is a call that could leave a house with nobody who can approve
+    /// anything -- including the approval needed to put it back.
+    pub fn set_member_authority(&self, id: &str, authority: Authority) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let changed = self.connect()?.execute(
+            "UPDATE members SET authority = ?2 WHERE id = ?1",
+            params![id, authority.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// How old a member is. The owner is always an adult, whatever a hand-edited row says,
+    /// and somebody who is not a member any more is nobody's child.
+    pub fn age_group(&self, id: &str) -> AgeGroup {
+        if id == members::OWNER_ID {
+            return AgeGroup::Adult;
+        }
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT age_group FROM members WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .map(|key| AgeGroup::from_key(&key))
+            .unwrap_or(AgeGroup::Adult)
+    }
+
+    /// Every member's age group, by id, for the Household list.
+    pub fn age_groups(&self) -> rusqlite::Result<std::collections::HashMap<String, AgeGroup>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT id, age_group FROM members")?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let key: String = row.get(1)?;
+            Ok((id, key))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, key) = row?;
+            let group = if id == members::OWNER_ID {
+                AgeGroup::Adult
+            } else {
+                AgeGroup::from_key(&key)
+            };
+            out.insert(id, group);
+        }
+        Ok(out)
+    }
+
+    /// Sets how old a member is. Refuses the owner's own row, who is the adult in charge
+    /// of the rest, and answers whether a row changed.
+    pub fn set_age_group(&self, id: &str, group: AgeGroup) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let changed = self.connect()?.execute(
+            "UPDATE members SET age_group = ?2 WHERE id = ?1",
+            params![id, group.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records what the house-rule check found and returns the flag's id.
+    pub fn add_flag(
+        &self,
+        member_id: &str,
+        kind: &str,
+        rule: &str,
+        line: &str,
+    ) -> rusqlite::Result<i64> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO household_flags (member_id, kind, rule, line) VALUES (?1, ?2, ?3, ?4)",
+            params![member_id, kind, rule, line],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Whether a member already has a flag of this kind the owner has not dismissed. Used so
+    /// that a check that cannot run says so once rather than once per message.
+    pub fn has_open_flag(&self, member_id: &str, kind: &str) -> bool {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM household_flags WHERE member_id = ?1 AND kind = ?2 \
+                     AND dismissed = 0 LIMIT 1",
+                    params![member_id, kind],
+                    |_| Ok(()),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// The flags the owner has not dismissed, newest first.
+    pub fn open_flags(&self, limit: u32) -> rusqlite::Result<Vec<HouseholdFlag>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, member_id, at, kind, rule, line FROM household_flags \
+             WHERE dismissed = 0 ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(HouseholdFlag {
+                id: row.get(0)?,
+                member_id: row.get(1)?,
+                at: row.get(2)?,
+                kind: row.get(3)?,
+                rule: row.get(4)?,
+                line: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Dismisses a flag. Kept rather than deleted, so a flag the owner cleared by mistake
+    /// is still in the database.
+    pub fn dismiss_flag(&self, id: i64) -> rusqlite::Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE household_flags SET dismissed = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Removes a member, and refuses to remove the owner.
+    ///
+    /// What this deliberately does *not* do is delete what they wrote. A conversation or a
+    /// memory is not a permission, and a call that took somebody's access away by deleting
+    /// their words would be the one mistake in this file that cannot be undone. Their rows
+    /// stay, owned by an id that no longer resolves to a member, which is exactly how an
+    /// owner who removed the wrong person puts it back.
+    pub fn remove_member(&self, id: &str) -> rusqlite::Result<bool> {
+        if id == members::OWNER_ID {
+            return Ok(false);
+        }
+        let removed = self
+            .connect()?
+            .execute("DELETE FROM members WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
     }
 
     pub fn get_all_memories(&self) -> rusqlite::Result<Vec<MemoryEntry>> {
@@ -501,6 +923,37 @@ impl MemoryDb {
     /// strings. `localtime` matters -- a journal note filed under yesterday's date because
     /// the machine is west of UTC is a note the operator cannot find by looking for the day
     /// it happened on.
+    /// The local calendar date a stored timestamp fell on, as `"2026-09-14"`.
+    ///
+    /// **A message's `timestamp` is UTC and a journal note's name is local, so one cannot be
+    /// used to find the other without this.** The column defaults to `CURRENT_TIMESTAMP`,
+    /// which SQLite writes in UTC, while `local_now` above deliberately asks for
+    /// `localtime` -- for the reason its own comment gives, that a note filed under the
+    /// wrong day is a note the operator cannot find.
+    ///
+    /// The gap is not hypothetical and it is not small where it bites. Measured: at UTC+2,
+    /// a message sent at 00:30 local is stored as `2026-12-12 22:30`, so taking the date
+    /// off the stamp gives the 12th while the note it was written to is named the 13th.
+    /// West of UTC it goes the other way -- 19:30 in Los Angeles is stored as the next day.
+    /// Either way the lookup misses, and a pointer that misses is no pointer at all.
+    ///
+    /// Converted by SQLite rather than arithmetic here, so this and `local_now` are the
+    /// same conversion by construction and cannot drift apart over a timezone or a DST
+    /// boundary. `None` when the text is not a timestamp SQLite recognises, which is the
+    /// honest answer: a date guessed from an unparseable stamp would point somewhere wrong.
+    pub fn local_date_of(&self, utc_timestamp: &str) -> Option<String> {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT date(?1, 'localtime')",
+                    params![utc_timestamp],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn local_now(&self) -> (String, String) {
         self.connect()
             .and_then(|conn| {
@@ -687,8 +1140,9 @@ impl MemoryDb {
     ) -> rusqlite::Result<i64> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id, turn) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, \
+                     (SELECT MAX(id) FROM messages WHERE session_id = ?6 AND sender = 'user'))",
             params![
                 tool,
                 args.to_string(),
@@ -817,6 +1271,63 @@ impl MemoryDb {
             .optional()
     }
 
+    /// The turn this conversation was in the middle of when the app stopped, if it was.
+    ///
+    /// A turn stores its question first and its answer last, so a conversation whose newest
+    /// message is the operator's has a question nobody answered. When tools ran for that
+    /// question the log still holds what they did -- written as they finished, which is the
+    /// only reason this can be answered at all. The steps are the log's rows for this
+    /// conversation made for that question; nothing about a turn is kept
+    /// anywhere else, so none of it can be stale against the transcript.
+    ///
+    /// A step belongs to the turn by the `turn` column -- the id of the question it was made
+    /// for -- not by when it happened, so a question asked in the same second as the last
+    /// turn's final tool cannot inherit that tool's result.
+    ///
+    /// `None` when there is nothing to carry on: the last word was an answer, no tool ran,
+    /// or something is still waiting on the operator (that card is the way forward, and a
+    /// second route would let a turn be answered twice).
+    pub fn interrupted_turn(&self, session_key: &str) -> rusqlite::Result<Option<InterruptedTurn>> {
+        let conn = self.connect()?;
+        let last: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT id, sender, text, timestamp FROM messages \
+                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((question, sender, asked, asked_at)) = last else {
+            return Ok(None);
+        };
+        if sender != "user" {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+             session_id \
+             FROM action_log WHERE session_id = ?1 AND turn = ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<ActionRecord> = stmt
+            .query_map(params![session_key, question], action_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.iter().any(|r| r.status == ActionStatus::Proposed) {
+            return Ok(None);
+        }
+        // Every row of the turn that is no longer waiting. A declined or reversed step is
+        // part of what happened -- left out, the model would be told only the earlier
+        // results and would ask for the declined thing again.
+        let steps: Vec<ActionRecord> = rows;
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InterruptedTurn {
+            asked,
+            asked_at,
+            steps,
+        }))
+    }
+
     /// Most recent first -- the order an operator reading back what happened wants.
     pub fn recent_actions(&self, limit: u32) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
@@ -826,6 +1337,22 @@ impl MemoryDb {
              FROM action_log ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], action_from_row)?;
+        rows.collect()
+    }
+
+    /// Actual coding-engine tool events for one task, newest first.
+    pub fn code_actions(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<ActionRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, session_id \
+             FROM action_log WHERE session_id = ?1 AND tool LIKE 'code_engine:%' \
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit.min(500)], action_from_row)?;
         rows.collect()
     }
 
@@ -878,6 +1405,100 @@ impl MemoryDb {
                  last_tps = ?5,
                  last_used = CURRENT_TIMESTAMP",
             params![provider, model, completion_tokens, generation_seconds, tps],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down what a provider last said about its own allowance.
+    ///
+    /// One row per provider, replaced outright. There is no history kept and no averaging
+    /// done, because unlike `model_benchmarks` this is not a measurement that gets better
+    /// with more samples -- it is a balance, and an old balance is not evidence about the
+    /// current one. The row is the last thing the provider said, and nothing else.
+    pub fn record_provider_headroom(&self, provider: &str, stored: Stored) -> rusqlite::Result<()> {
+        let reading = stored.reading;
+        self.connect()?.execute(
+            "INSERT INTO provider_ledger
+                 (provider, requests_left, requests_limit, requests_reset_seconds,
+                  tokens_left, tokens_limit, tokens_reset_seconds,
+                  refused_for_seconds, seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(provider) DO UPDATE SET
+                 requests_left = ?2,
+                 requests_limit = ?3,
+                 requests_reset_seconds = ?4,
+                 tokens_left = ?5,
+                 tokens_limit = ?6,
+                 tokens_reset_seconds = ?7,
+                 refused_for_seconds = ?8,
+                 seen_at = ?9",
+            params![
+                provider,
+                reading.requests_left,
+                reading.requests_limit,
+                reading.requests_reset_in,
+                reading.tokens_left,
+                reading.tokens_limit,
+                reading.tokens_reset_in,
+                reading.refused_for,
+                stored.seen_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What one provider last said, or None if it has never said anything.
+    ///
+    /// A missing row and a failed read are the same answer on purpose: both mean nothing is
+    /// known, and `ledger::standing` turns "nothing known" into the behaviour this program
+    /// had before the ledger existed. A database error here must not be able to refuse a
+    /// provider.
+    pub fn provider_headroom(&self, provider: &str) -> Option<Stored> {
+        let conn = self.connect().ok()?;
+        conn.query_row(
+            "SELECT requests_left, requests_limit, requests_reset_seconds,
+                    tokens_left, tokens_limit, tokens_reset_seconds,
+                    refused_for_seconds, seen_at
+             FROM provider_ledger WHERE provider = ?1",
+            params![provider],
+            |row| {
+                Ok(Stored {
+                    reading: Reading {
+                        requests_left: row.get(0)?,
+                        requests_limit: row.get(1)?,
+                        requests_reset_in: row.get(2)?,
+                        tokens_left: row.get(3)?,
+                        tokens_limit: row.get(4)?,
+                        tokens_reset_in: row.get(5)?,
+                        refused_for: row.get(6)?,
+                    },
+                    seen_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Forgets what a provider said, because it was said by a connection that no longer
+    /// exists.
+    ///
+    /// A row is a statement about one key at one address, but it is filed under the
+    /// provider, which is the only thing the response itself identifies. So when the key or
+    /// the address changes, the row stops describing anything: the operator who pastes a
+    /// fresh key *because* the old one ran out would otherwise be told, by the allowance
+    /// their previous key reported, that the new one has nothing left -- and Auto would go
+    /// on keeping turns local until a window they never used had run its course.
+    ///
+    /// Forgetting rather than re-keying the row by credential, deliberately. Tying a stored
+    /// balance to a key would mean keeping something derived from a secret in a table the
+    /// secrets deliberately do not live in, and the thing being protected is worth less than
+    /// that: one unmetered request, after which the provider says what the new key has.
+    pub fn forget_provider_headroom(&self, provider: &str) -> rusqlite::Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM provider_ledger WHERE provider = ?1",
+            params![provider],
         )?;
         Ok(())
     }
@@ -1020,6 +1641,165 @@ mod tests {
     }
 
     #[test]
+    fn every_database_has_an_owner_the_moment_it_is_opened() {
+        // Nothing else works without this row: it is what the loopback path resolves to and
+        // what everything written before members existed belongs to.
+        let db = temp_db("members_owner_seeded");
+        let owner = db.owner();
+        assert_eq!(owner.id, members::OWNER_ID);
+        assert_eq!(owner.authority, Authority::Owner);
+        assert_eq!(db.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_the_same_database_twice_does_not_make_a_second_owner() {
+        // Two processes open this file -- the window and `--serve` -- and `migrate` runs on
+        // every open, so the seed has to be idempotent.
+        let db = temp_db("members_owner_once");
+        let path = db.db_path.clone();
+        let again = MemoryDb::open(&path).unwrap();
+        assert_eq!(again.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_member_can_approve_nothing_until_the_owner_says_so() {
+        let db = temp_db("members_default_authority");
+        let millie = db.add_member("Millie").unwrap();
+        assert_eq!(millie.authority, Authority::Member);
+        assert!(!millie.authority.may_approve());
+        assert!(!millie.authority.may_write_settings());
+
+        // And raising it is a separate, deliberate act.
+        assert!(db
+            .set_member_authority(&millie.id, Authority::Owner)
+            .unwrap());
+        assert_eq!(
+            db.member(&millie.id).unwrap().unwrap().authority,
+            Authority::Owner
+        );
+    }
+
+    #[test]
+    fn an_admin_survives_a_round_trip_through_the_database() {
+        // The `authority` column holds the word, not a number, so a third rung needs no
+        // migration -- but it does need the word to come back as itself. A row that went in
+        // as `admin` and came back as `member` would silently take a yes away from
+        // somebody who had been given one.
+        let db = temp_db("members_admin_round_trip");
+        let steph = db.add_member("Steph").unwrap();
+        assert!(db
+            .set_member_authority(&steph.id, Authority::Admin)
+            .unwrap());
+
+        let read = db.member(&steph.id).unwrap().unwrap();
+        assert_eq!(read.authority, Authority::Admin);
+        assert!(read.authority.may_approve());
+        assert!(read.authority.may_write_settings());
+        // The one thing the word still has to carry: an admin is not the owner.
+        assert!(!read.authority.may_change_the_household());
+
+        // And through the whole list, which is what the Household pane draws from.
+        let listed = db.members().unwrap();
+        let hers = listed.iter().find(|m| m.id == steph.id).unwrap();
+        assert_eq!(hers.authority, Authority::Admin);
+
+        // Lowering again is the same call with the other word, and takes the yes back.
+        assert!(db
+            .set_member_authority(&steph.id, Authority::Member)
+            .unwrap());
+        assert!(!db
+            .member(&steph.id)
+            .unwrap()
+            .unwrap()
+            .authority
+            .may_approve());
+    }
+
+    #[test]
+    fn the_owners_own_row_cannot_be_demoted_or_removed() {
+        // A house with nobody who can approve anything cannot approve putting one back.
+        let db = temp_db("members_owner_immovable");
+        assert!(!db
+            .set_member_authority(members::OWNER_ID, Authority::Member)
+            .unwrap());
+        assert!(!db.remove_member(members::OWNER_ID).unwrap());
+        assert_eq!(db.owner().authority, Authority::Owner);
+    }
+
+    #[test]
+    fn removing_a_member_does_not_delete_what_they_wrote() {
+        // The one mistake in this file that could not be undone. Their rows stay, owned by
+        // an id that no longer resolves, which is how an owner who removed the wrong person
+        // puts them back.
+        let db = temp_db("members_removal_keeps_rows");
+        let millie = db.add_member("Millie").unwrap();
+        db.add_message("millies-chat", "user", "hello").unwrap();
+        assert!(db.remove_member(&millie.id).unwrap());
+        assert!(db.member(&millie.id).unwrap().is_none());
+        assert_eq!(db.get_messages("millies-chat", 10).unwrap().len(), 1);
+
+        // Put back under the same name; the id is new, which is the honest outcome -- it is
+        // a new member, and what the old one wrote is still there to be reassigned.
+        let again = db.add_member("Millie").unwrap();
+        assert_ne!(again.id, millie.id);
+    }
+
+    #[test]
+    fn a_renamed_member_keeps_their_id() {
+        // Everything they own is filed under the id, so a rename must not move any of it.
+        let db = temp_db("members_rename");
+        let millie = db.add_member("Millie").unwrap();
+        db.rename_member(&millie.id, "Amelia").unwrap();
+        let after = db.member(&millie.id).unwrap().unwrap();
+        assert_eq!(after.id, millie.id);
+        assert_eq!(after.name, "Amelia");
+    }
+
+    #[test]
+    fn a_name_is_tidied_on_the_way_in() {
+        let db = temp_db("members_tidy_name");
+        let member = db.add_member("  Millie \n Jones  ").unwrap();
+        assert_eq!(member.name, "Millie Jones");
+    }
+
+    #[test]
+    fn the_owner_is_listed_first_whoever_else_lives_here() {
+        // The one row that cannot be removed belongs where it does not move when somebody
+        // is added -- a list of a household is read by a person looking for themselves.
+        let db = temp_db("members_owner_first");
+        db.rename_member(members::OWNER_ID, "Trident").unwrap();
+        db.add_member("Amelia").unwrap();
+        db.add_member("Millie").unwrap();
+        let names: Vec<String> = db
+            .members()
+            .unwrap()
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, vec!["Trident", "Amelia", "Millie"]);
+    }
+
+    #[test]
+    fn an_authority_word_this_build_does_not_know_reads_as_the_weakest_one() {
+        // A row written by a later build must not read as more authority than this build
+        // can reason about. Written straight to the table, which is the only way to get
+        // such a row in.
+        let db = temp_db("members_unknown_authority");
+        let millie = db.add_member("Millie").unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE members SET authority = 'archmage' WHERE id = ?1",
+                params![millie.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.member(&millie.id).unwrap().unwrap().authority,
+            Authority::Member
+        );
+    }
+
+    #[test]
     fn the_totals_count_both_sides_of_every_conversation() {
         let db = temp_db("usage_totals");
         db.add_message("default", "user", "hello there").unwrap();
@@ -1118,6 +1898,66 @@ mod tests {
             db.get_messages("c2", 50).unwrap().is_empty(),
             "a conversation asked to be gone leaves no transcript behind"
         );
+    }
+
+    #[test]
+    fn each_space_lists_only_its_own_conversations() {
+        // The one query that reads across stored keys, so the one that has to be shown to
+        // keep a member's history out of the owner's list and the owner's out of theirs.
+        let db = temp_db("sessions_spaces");
+        db.add_message("default", "user", "the owner's").unwrap();
+        db.add_message("@m1f/default", "user", "Millie's").unwrap();
+        db.add_message("@m2a/default", "user", "Ben's").unwrap();
+        db.add_message("@household/default", "user", "the kitchen's")
+            .unwrap();
+
+        let owner = db.list_sessions(50).unwrap();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].title, "the owner's");
+
+        let millie = db.list_sessions_in(Some("@m1f/"), 50).unwrap();
+        assert_eq!(millie.len(), 1);
+        assert_eq!(millie[0].id, "@m1f/default");
+        assert_eq!(millie[0].title, "Millie's");
+
+        let house = db.list_sessions_in(Some("@household/"), 50).unwrap();
+        assert_eq!(house.len(), 1);
+        assert_eq!(house[0].title, "the kitchen's");
+
+        // A prefix is matched as text, not as a pattern: `_` and `%` mean nothing here.
+        assert!(db.list_sessions_in(Some("@m_f/"), 50).unwrap().is_empty());
+        assert!(db.list_sessions_in(Some("@%"), 50).unwrap().is_empty());
+    }
+
+    /// The window is capped and the offset is not -- the difference between the two is what
+    /// a turn has to own up to leaving out, and where in the conversation the rows it does
+    /// hold actually sit.
+    ///
+    /// #359 and #360 each added a count helper of their own for these two readings of the
+    /// same number; this is the one call that serves both, and it serves them from one
+    /// transaction so that they cannot disagree.
+    #[test]
+    fn a_conversation_is_counted_past_what_a_turn_reads_back() {
+        let db = temp_db("history_count");
+        for i in 0..45 {
+            db.add_message("c1", "user", &format!("question {i}"))
+                .unwrap();
+        }
+        db.add_message("c2", "user", "somebody else's").unwrap();
+
+        let (rows, before) = db.history_window("c1", 40).unwrap();
+        assert_eq!(rows.len(), 40, "the read is capped");
+        assert_eq!(before, 5, "and the five it could not reach are counted");
+        assert_eq!(
+            rows[0].text, "question 5",
+            "the offset belongs to this window's oldest row"
+        );
+        assert_eq!(before + rows.len(), 45, "which is the whole conversation");
+
+        let (rows, before) = db.history_window("c2", 40).unwrap();
+        assert_eq!((rows.len(), before), (1, 0), "one conversation only");
+        let (rows, before) = db.history_window("never-spoken", 40).unwrap();
+        assert_eq!((rows.len(), before), (0, 0));
     }
 
     #[test]
@@ -1323,6 +2163,29 @@ mod tests {
         assert_eq!(recent.len(), 3);
         assert_eq!(recent[0].args["n"], serde_json::json!(4));
         assert_eq!(recent[2].args["n"], serde_json::json!(2));
+    }
+
+    #[test]
+    fn code_actions_are_scoped_to_one_task() {
+        let db = temp_db("code_actions");
+        for (tool, session) in [
+            ("code_engine:edit", "aether-code-a"),
+            ("code_engine:bash", "aether-code-b"),
+            ("read_file", "aether-code-a"),
+        ] {
+            db.log_action(
+                tool,
+                &serde_json::json!({"target": "x"}),
+                true,
+                ActionStatus::Executed,
+                None,
+                Some(session),
+            )
+            .unwrap();
+        }
+        let rows = db.code_actions("aether-code-a", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tool, "code_engine:edit");
     }
 
     #[test]

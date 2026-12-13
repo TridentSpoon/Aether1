@@ -12,7 +12,10 @@
 // entire basis of the safety model, so it is part of the tool's declaration rather than
 // something the caller decides per call.
 
+pub mod ask;
+pub mod browser;
 pub(crate) mod builtin;
+pub mod connectors;
 pub mod consent;
 pub mod domain;
 mod eventlog;
@@ -22,6 +25,8 @@ mod notes;
 pub mod protocol;
 pub(crate) mod selfcheck;
 pub mod skills;
+pub mod sources;
+pub mod support;
 pub(crate) mod update;
 mod web_guard;
 
@@ -73,6 +78,36 @@ pub trait Tool: Send + Sync {
     /// start-up file, `set_aether_setting` on where every later prompt is sent -- and for
     /// those the earlier answer was not about this.
     fn asks_every_time(&self, _args: &Value) -> Option<&'static str> {
+        None
+    }
+
+    /// Whether the operator has already approved *this particular call*, somewhere other
+    /// than the always-allow list.
+    ///
+    /// The always-allow list is keyed by tool name, which is the right granularity for
+    /// every built-in tool: `write_file` means one bounded thing, and the path guard
+    /// decides the rest. It is the wrong granularity for a tool that is a door to other
+    /// people's tools. Saying yes once to `use_connector` would say yes to every tool of
+    /// every connector, including the ones connected next month, and that is not a
+    /// question anybody was asked.
+    ///
+    /// So a tool may keep a narrower answer of its own and report it here. The default is
+    /// false, which leaves every existing tool exactly where it was: the list decides.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
+        false
+    }
+
+    /// Anything about the arguments the flat schema cannot say -- how long, how many, what
+    /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
+    /// request is a message back to the model and never a card in front of the operator.
+    fn check(&self, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// What the model is told when this tool's call has been written down for the operator
+    /// instead of run, if the generic "waiting for the operator to approve it" would say the
+    /// wrong thing. A question is not waiting to be approved.
+    fn proposed_reply(&self, _id: i64, _args: &Value) -> Option<String> {
         None
     }
 
@@ -229,6 +264,16 @@ impl Registry {
         self.tools.is_empty()
     }
 
+    /// The tool definitions as bytes, for costing them against a context window.
+    ///
+    /// Serialised rather than guessed at from the count: the definitions are the heaviest
+    /// fixed part of a request -- twenty-two of them come to about 14 KB -- and how heavy
+    /// depends on which persona is registered and what each tool's schema says, neither of
+    /// which a per-tool average survives.
+    pub fn schemas_json(&self) -> String {
+        serde_json::to_string(&self.schemas()).unwrap_or_default()
+    }
+
     pub fn schemas(&self) -> Vec<ToolSchema> {
         self.tools
             .iter()
@@ -305,10 +350,18 @@ pub fn registry() -> &'static Registry {
             Box::new(builtin::ListProcesses),
             Box::new(builtin::TelemetryDetail),
             Box::new(builtin::SearchMemory),
+            Box::new(builtin::RelatedNotes),
             // Procedural memory. Nothing names the installed skills anywhere else, so a
             // model that does not call this does not know they exist -- which is the
             // point: the cost is paid by the turns that use it.
             Box::new(skills::FindSkill),
+            /* The same bargain for memory. The vault's class notation is in the prompt and
+            costs the same whatever the vault holds; this is what walks it, so the turns
+            that need a note pay for finding it and the turns that do not pay nothing. */
+            Box::new(crate::vault::dewey::FindMemory),
+            // The catalogue of other people's tools, found the same way and for the same
+            // reason: nothing about a connector is in the prompt until the model asks.
+            Box::new(connectors::FindConnector),
             // Looks over the vault and says what wants attention. Reads only: it
             // reports what to propose, and `archive_note` is what acts.
             Box::new(crate::vault::curator::ReviewMemory),
@@ -336,6 +389,16 @@ pub fn registry() -> &'static Registry {
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
+            // Somebody else's tool, run inside the sandbox. Mutating whatever it does, and
+            // never pre-approvable as a whole -- see its own `always_allowable`.
+            Box::new(connectors::UseConnector),
+            // Aurora's own browser window. Mutating, and never pre-approvable as a whole:
+            // the operator allows it per site, from the band in the HUD -- see its
+            // `pre_approved`.
+            Box::new(browser::Browser),
+            // A question for the operator. Mutating so that it is always put to them, and
+            // never pre-approvable: its answer is a person's, and cannot be produced by running it.
+            Box::new(ask::AskOperator),
         ] {
             registry
                 .register(tool)
@@ -437,6 +500,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
+    tool.check(args)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they
@@ -468,14 +532,20 @@ pub fn run(
         // to be pre-approved stays proposed even if its name is somehow on that list --
         // from an older database, or a tool that used to allow it and no longer does.
         let every_time = tool.asks_every_time(args);
-        if !tool.always_allowable()
-            || every_time.is_some()
-            || !consent::is_always_allowed(ctx.db, name)
-        {
+        // Two ways a call can already have been approved: the operator put the tool on the
+        // always-allow list, or the tool keeps a narrower record of its own -- which is how
+        // `use_connector` can be allowed for one tool of one connector without being
+        // allowed for all of them. See `Tool::pre_approved`.
+        let narrowly_approved = tool.pre_approved(args, ctx);
+        let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
+        if every_time.is_some() || !(listed || narrowly_approved) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
             let id = consent::propose(ctx.db, name, args, true, reason, ctx.session_id.as_deref())?;
+            if let Some(notice) = tool.proposed_reply(id, args) {
+                return Ok(notice);
+            }
             return Ok(format!(
                 "PROPOSED (id {id}): {} is waiting for the operator to approve it. Do not \
                  assume it happened, and do not propose it again -- tell them what you want \
@@ -483,7 +553,20 @@ pub fn run(
                 tool.preview(args)
             ));
         }
-        return run_now(ctx, tool, name, args, "always-allow");
+        return run_now(
+            ctx,
+            tool,
+            name,
+            args,
+            if listed {
+                "always-allow"
+            } else {
+                // Named differently in the log, because it is a different decision: the
+                // operator allowed this one tool of this one connector, not the tool that
+                // reached it.
+                "connector allow-list"
+            },
+        );
     }
 
     run_now(ctx, tool, name, args, "automatic")
@@ -504,7 +587,13 @@ fn run_now(
             name,
             args,
             tool.mutating(),
-            ActionStatus::Proposed,
+            // `Running`, not `Proposed`: this call needs nobody's say-so, it is already
+            // under way. Logged as `Proposed` a crash in the middle of the tool left a row
+            // that `pending_actions` offers as an approval card -- a question nobody asked,
+            // whose "yes" would run the tool again -- and left no way to tell it from a
+            // real one. `Running` is the status whose own doc says "started and never
+            // finished", which is exactly what this is.
+            ActionStatus::Running,
             None,
             // Which conversation asked, so that what one has read is not counted as
             // another's -- see `web_guard`.
@@ -725,6 +814,17 @@ mod tests {
             vec![
                 "append_note",
                 "archive_note",
+                /* Changes nothing on the machine. Listed because `mutating` is the flag
+                that makes the gate stop at a person, and a question has to: its answer is
+                the operator's own words, so it is proposed every time, cannot be
+                pre-approved, and running it produces nothing. See tools/ask.rs. */
+                "ask_operator",
+                /* Aurora's own browser window, signed in to whatever the operator signed in
+                to there, so a click can send, buy or delete. Asked about every time except
+                on a site the operator put on their list from the band in the HUD, and only
+                in the owner's own conversations -- `Tool::pre_approved` again, never the
+                always-allow list. See tools/browser.rs. */
+                "browser",
                 /* It replaces the running program with a newer build of itself and
                 restarts it, which is the most far-reaching change in this list and the
                 only one whose side effect is that the conversation asking for it ends.
@@ -743,6 +843,13 @@ mod tests {
                 do. See tools/selfcheck.rs. */
                 "self_repair",
                 "set_aether_setting",
+                /* Somebody else's tool, so AETHER1 cannot know what it changes: MCP has
+                no field that says, and a server's own word for "this only reads" would
+                be the one claim deciding whether the operator is asked. Mutating is the
+                honest default, and the narrower answer -- this tool of this connector,
+                ticked in Settings -- is `Tool::pre_approved` rather than a weaker
+                reading of this list. */
+                "use_connector",
                 "write_file",
                 "write_note"
             ],

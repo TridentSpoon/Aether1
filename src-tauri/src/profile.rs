@@ -98,7 +98,7 @@ pub fn report(engine: &LlmEngine) -> Value {
                 .collect::<Vec<_>>(),
         },
         "models": models,
-        "devices": devices(),
+        "devices": devices(db),
     })
 }
 
@@ -148,15 +148,12 @@ fn describe_machine(nickname: &str, kind: &str, host: &str) -> String {
 
 /// The paired devices, plus enough context to explain an empty list. Reading this never
 /// creates a pairing phrase (see `serve_auth::paired_devices`).
-fn devices() -> Value {
-    let devices = serve_auth::paired_devices();
-    json!({
-        "pairing_set_up": serve_auth::pairing_is_set_up(),
-        "devices": devices
-            .into_iter()
-            .map(|d| json!({ "id": d.id, "label": d.label, "paired_at": d.paired_at }))
-            .collect::<Vec<_>>(),
-    })
+///
+/// Built by `members::devices_payload`, which is also what the Network & Remote pane reads.
+/// This pane used to build its own and left `whose` off it, so the same device had an owner
+/// on one pane and none on the other.
+fn devices(db: &crate::llm::MemoryDb) -> Value {
+    crate::members::devices_payload(db)
 }
 
 /// One device's access, taken away. `id` is `all` for every one of them, the same spelling

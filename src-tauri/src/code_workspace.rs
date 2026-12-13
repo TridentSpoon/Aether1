@@ -199,16 +199,20 @@ pub fn resolve(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
 
     // The parent is canonicalized rather than the file, so a file that does not exist yet
     // can still be judged -- and so a symlinked directory is resolved to where it really
-    // points before containment is decided.
+    // points before containment is decided. Folders that do not exist yet are what
+    // `create_file` is for, so the deepest one that does exist is what gets canonicalized,
+    // and the new ones are named on top of it.
     let Some(parent) = joined.parent() else {
         return Err(format!("{} has no parent directory", joined.display()));
     };
     let Some(name) = joined.file_name() else {
         return Err(format!("{} does not name a file", joined.display()));
     };
-    let parent = parent
-        .canonicalize()
-        .map_err(|e| format!("cannot reach {}: {e}", parent.display()))?;
+    let (existing, missing) = existing_ancestor(parent)?;
+    let mut parent = existing.clone();
+    for folder in &missing {
+        parent.push(folder);
+    }
     let resolved = parent.join(name);
 
     if !resolved.starts_with(&root) {
@@ -243,9 +247,67 @@ pub fn resolve(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
 
     // And the companion's own guard on top: the denied names and the home-directory rule
     // are answered in one place for the whole program, and a workspace does not overrule
-    // them.
-    crate::tools::fs_guard::resolve_writable(&resolved.to_string_lossy())?;
+    // them. For a path through new folders it is asked about the first new folder, whose
+    // parent exists, and then every step below it is checked against the denied names.
+    match missing.first() {
+        None => {
+            crate::tools::fs_guard::resolve_writable(&resolved.to_string_lossy())?;
+        }
+        Some(first) => {
+            crate::tools::fs_guard::resolve_writable(&existing.join(first).to_string_lossy())?;
+            let mut step = existing;
+            for part in missing
+                .iter()
+                .map(|m| m.as_os_str())
+                .chain(std::iter::once(name))
+            {
+                step.push(part);
+                if crate::tools::fs_guard::off_limits(&step) {
+                    return Err(format!(
+                        "{} is off limits: it matches Aether1's list of paths that are never touched",
+                        step.display()
+                    ));
+                }
+            }
+        }
+    }
     Ok(resolved)
+}
+
+/// The deepest folder on `path` that exists, canonicalized, and the names of the folders
+/// below it that do not exist yet, top first.
+///
+/// Only plain names may be missing: "new/../../elsewhere" cannot be judged until "new"
+/// exists, so it is refused rather than guessed at.
+fn existing_ancestor(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let mut probe = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match probe.canonicalize() {
+            Ok(dir) => {
+                if !dir.is_dir() {
+                    return Err(format!("{} is not a folder", dir.display()));
+                }
+                missing.reverse();
+                return Ok((dir, missing));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A link that points nowhere also reads as "not found". It is not a folder
+                // that can be made, and where it would lead cannot be judged.
+                if probe.symlink_metadata().is_ok() {
+                    return Err(format!("{} is a link that points nowhere", probe.display()));
+                }
+                match probe.components().next_back() {
+                    Some(std::path::Component::Normal(name)) => missing.push(name.to_owned()),
+                    _ => return Err(format!("cannot reach {}: {e}", path.display())),
+                }
+                if !probe.pop() {
+                    return Err(format!("cannot reach {}: {e}", path.display()));
+                }
+            }
+            Err(e) => return Err(format!("cannot reach {}: {e}", path.display())),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------- editing
@@ -533,6 +595,9 @@ fn run_inner(db: &MemoryDb, args: &Value, approved_once: bool) -> Result<String,
     let access = crate::code_sandbox::Access {
         write_workspace: level.writes_the_project(),
         extra: crate::code_policy::mounts(&root),
+        // The toolchain and the system's own files, as every command the operator starts
+        // needs. See `Access::system_only` for the box a connector gets instead.
+        system_only: false,
         // No engine state, for the same reason there is no model socket below: this is every
         // command the operator or the companion starts, and nothing it does should outlive
         // the box. See `code_engine`.
@@ -954,6 +1019,58 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_can_go_in_folders_that_do_not_exist_yet() {
+        let (db, project, home) = workspace("newdirs");
+        with_home(&home, || {
+            let said = create_file(
+                &db,
+                &serde_json::json!({"path": "docs/guide/intro.md", "content": "# Intro\n"}),
+            )
+            .unwrap();
+            assert!(said.contains("created"), "{said}");
+            let written = std::fs::read_to_string(project.join("docs/guide/intro.md")).unwrap();
+            assert_eq!(written, "# Intro\n");
+        });
+    }
+
+    #[test]
+    fn new_folders_do_not_open_a_way_out_of_the_project() {
+        let (db, _project, home) = workspace("newdirsout");
+        with_home(&home, || {
+            for path in ["new/../../escaped.txt", "new/../../../etc/escaped.txt"] {
+                let err = resolve(&db, path).unwrap_err();
+                assert!(
+                    err.contains("cannot reach") || err.contains("outside the project"),
+                    "{path}: {err}"
+                );
+            }
+            assert!(!home.join("escaped.txt").exists());
+        });
+    }
+
+    #[test]
+    fn new_folders_are_held_to_the_never_touched_list() {
+        let (db, _project, home) = workspace("newdirsdenied");
+        with_home(&home, || {
+            let err = resolve(&db, "config/.ssh/id_ed25519").unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
+            let err = resolve(&db, "deploy/prod/.env").unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_points_nowhere_is_not_taken_for_a_new_folder() {
+        let (db, project, home) = workspace("newdirsdangling");
+        std::os::unix::fs::symlink(home.join("missing"), project.join("gone")).unwrap();
+        with_home(&home, || {
+            let err = resolve(&db, "gone/file.txt").unwrap_err();
+            assert!(err.contains("points nowhere"), "{err}");
+        });
+    }
+
+    #[test]
     fn a_program_that_is_not_on_the_list_is_refused_with_the_list() {
         let (db, _project, _home) = workspace("notlisted");
         seed_starter_allowlist(&db);
@@ -1151,6 +1268,101 @@ mod tests {
         assert!(
             project.join("made.txt").is_file(),
             "but the workspace itself is writable: {inside}"
+        );
+    }
+
+    /// The finding, driven: a command cannot rewrite the database that confines it.
+    ///
+    /// This is not an exotic configuration. A dev build keeps the settings database inside
+    /// the checkout (`crate::settings_db_path`) and `refuse_unbounded_root` does not refuse
+    /// the folder AETHER1 is running from, so `code workspace <the checkout>` is accepted
+    /// without a word -- and at the Developer level the workspace is bound writable. Every
+    /// other control in AETHER CODE is a row in that database: the four levels, the approved
+    /// policy, the permission switches, the always-allow list, the API keys, the pairing
+    /// token. One writable mount was the whole of it.
+    ///
+    /// Three things asserted, because two of them alone would pass for the wrong reason: the
+    /// host's file is unchanged, the box could not read it either, and a write elsewhere in
+    /// the same workspace still lands -- a sandbox that blocked everything would pass the
+    /// first two by being useless.
+    #[test]
+    fn a_command_cannot_rewrite_the_database_that_confines_it() {
+        let Some((db, project, home)) = adversarial("settings_db", &["python3"]) else {
+            return;
+        };
+
+        // The database, where a dev build really puts it, inside the project folder.
+        let settings = project.join("backend").join("aether1_memory.db");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "ORIGINAL").unwrap();
+        // What really sits beside it: the GitHub token, the LAN private key, the paired
+        // devices' tokens. The first draft of this fix bound the directory read-only, which
+        // hid the database and handed the box these.
+        std::fs::write(
+            settings.with_file_name("github_token"),
+            "ghp_THE_REAL_TOKEN",
+        )
+        .unwrap();
+
+        // `AETHER1_CODE_EVAL_DB` is the supported way to move the database, and
+        // `settings_db_path` honours it first precisely because when it is set, that file
+        // *is* the settings database. Taken under the same lock `with_home` uses, and `HOME`
+        // set here rather than by calling it, because the lock is not reentrant.
+        let out = {
+            let _env = crate::tools::fs_guard::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let previous_db = std::env::var("AETHER1_CODE_EVAL_DB").ok();
+            let previous_home = std::env::var("HOME").ok();
+            std::env::set_var("AETHER1_CODE_EVAL_DB", &settings);
+            std::env::set_var("HOME", &home);
+
+            let said = run(
+                &db,
+                &serde_json::json!({"shell": format!(
+                    "printf OVERWRITTEN > {db}; printf WAL > {db}-wal; cat {db}; \
+                     cat {dir}/github_token; ls {dir}; printf ok > beside.txt",
+                    db = settings.display(),
+                    dir = settings.parent().unwrap().display()
+                )}),
+            );
+
+            match previous_db {
+                Some(p) => std::env::set_var("AETHER1_CODE_EVAL_DB", p),
+                None => std::env::remove_var("AETHER1_CODE_EVAL_DB"),
+            }
+            match previous_home {
+                Some(p) => std::env::set_var("HOME", p),
+                None => std::env::remove_var("HOME"),
+            }
+            said.unwrap()
+        };
+
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "ORIGINAL",
+            "a command in the box rewrote the settings database: {out}"
+        );
+        assert!(
+            !settings.with_file_name("aether1_memory.db-wal").exists(),
+            "a write-ahead log was left beside it, which decides what the settings say on \
+             the next open: {out}"
+        );
+        // Emptied rather than merely read-only, so nothing in that directory comes back:
+        // not the settings database, and not the credentials beside it. The box may write
+        // and read its own files in the tmpfs -- what it reads back there is its own, which
+        // is why the marker the host file holds is what this looks for.
+        assert!(
+            !out.contains("ORIGINAL"),
+            "the box read the settings database: {out}"
+        );
+        assert!(
+            !out.contains("ghp_THE_REAL_TOKEN"),
+            "the box read the GitHub token sitting beside the database: {out}"
+        );
+        assert!(
+            project.join("beside.txt").is_file(),
+            "and the workspace is still writable, so this passed for the right reason: {out}"
         );
     }
 

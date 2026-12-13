@@ -265,6 +265,13 @@ pub struct Repo {
     /// GGUF repositories put it in the title and nowhere machine-readable.
     pub params: Option<String>,
     pub gated: bool,
+    /// Where this row came from, for the badge beside its name.
+    ///
+    /// Constant, and on the wire anyway rather than assumed by the panel. The hub now draws
+    /// one list out of three sources, so a row that does not carry its own provenance is a
+    /// row the renderer has to guess about from which request it arrived on -- which is the
+    /// arrangement the tabs already were.
+    pub source: crate::setup::Source,
 }
 
 /// One downloadable file, and the name that pulls it.
@@ -430,6 +437,7 @@ pub fn parse_listing(body: &Value) -> Vec<Repo> {
             likes: repo.likes,
             updated: repo.last_modified,
             id: repo.id,
+            source: crate::setup::Source::HuggingFace,
         })
         .collect()
 }
@@ -1105,6 +1113,44 @@ mod tests {
             parameters_billions("someone/mystery-gguf"),
             None,
             "a name that claims no size is not thereby any size"
+        );
+    }
+
+    /// `inkling-2-mini` is the name this parser was always going to be tested by, because
+    /// the interesting number is not the first digit in it.
+    ///
+    /// Ollama's tags for Thinking Machines' looped mixture-of-experts are `26b-a5b` and
+    /// friends, hung off a name that already contains a `2`. Three things have to go right
+    /// at once and all three already do -- this test is here so they keep doing it, because
+    /// it is as much luck as design: the `2` carries no `B` and so is not a size; the `26B`
+    /// is found before the quantisation suffix; and the `A5B` is read as the active count.
+    ///
+    /// That last one matters more than it looks. The `a5b` in Ollama's tag is the model's
+    /// **loop-effective** active count -- 5.4B, what a token costs once the middle blocks'
+    /// three passes are counted -- rather than the 3.4B of weights it routes through. For
+    /// sizing a cache the larger figure is the conservative one, so the tag hands over the
+    /// right number of the two without AETHER1 having to know anything about looping.
+    #[test]
+    fn a_version_number_in_the_name_is_not_a_parameter_count() {
+        assert_eq!(
+            parameters_billions("inkling-2-mini:26b-a5b"),
+            Some((26.0, 5.0)),
+            "the 2 in the name is not two billion anything"
+        );
+        assert_eq!(
+            parameters_billions("inkling-2-mini:26b-a5b-iq4_NL"),
+            Some((26.0, 5.0)),
+            "a quantisation suffix comes after the figure that matters"
+        );
+        assert_eq!(
+            parameters_billions("inkling-2-mini:26b-a5b-nvfp4"),
+            Some((26.0, 5.0))
+        );
+        assert_eq!(
+            parameters_billions("inkling-2-mini:latest"),
+            None,
+            "a tag that names no size is not thereby any size -- true of every :latest, \
+             and the reason a fit needs /api/show as well as the name"
         );
     }
 

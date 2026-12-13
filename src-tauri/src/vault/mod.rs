@@ -12,9 +12,21 @@
 // graph. Obsidian, Logseq and the rest already draw that graph better than we ever would,
 // so the mind map comes free -- our job is to write notes such an app is good at reading.
 //
-// The index is the retrieval mechanism. INDEX.md says what is here and which notes matter
-// for which kind of question; the model reads it every turn and reaches for the rest with
-// read_file. There is no ceiling, because only the relevant part is ever loaded.
+// The index is *a* retrieval mechanism. INDEX.md says which notes matter for which kind of
+// question; the model reads it every turn and reaches for the rest with read_file.
+//
+// **This file used to claim there was no ceiling, "because only the relevant part is ever
+// loaded". That was wrong, and the ceiling is twenty lines below:** INDEX.md is in
+// ALWAYS_LOADED, so it is in every prompt, capped at MAX_PRIMED_BYTES and cut when it
+// exceeds it. An index curated as a list of notes crosses that cap at around 155 notes --
+// measured on a real 240-note bank, which ran to 25,374 bytes against a 16,384-byte limit.
+// Past the cap the tail of the index silently stops existing, which is the one failure a
+// memory system must not have.
+//
+// So the index is no longer asked to scale. `dewey.rs` carries a fixed ten-class notation
+// that costs the same whatever the vault holds, and `find_memory` narrows through it; the
+// index keeps the curated judgement that a generated listing could never have -- which
+// notes matter for which question -- and stops trying to be a catalogue.
 
 use std::path::{Path, PathBuf};
 
@@ -22,7 +34,10 @@ use crate::llm::MemoryDb;
 
 pub mod consulted;
 pub mod curator;
+pub mod dewey;
 pub mod reader;
+pub mod related;
+pub mod seal;
 pub mod search;
 
 /// Cuts `text` to at most `limit` *characters*, adding an ellipsis when it does.
@@ -59,7 +74,7 @@ const IMPORT_FLAG_SETTING: &str = "vault_imported_memories";
 
 /// Notes loaded into every prompt, in this order. Kept deliberately short: this is the
 /// part that costs context on every single turn, and everything else is one read away.
-const ALWAYS_LOADED: &[&str] = &["INDEX.md", "profile.md", "machine.md"];
+const ALWAYS_LOADED: &[&str] = &["INDEX.md", "profile.md", "machine.md", "goals.md"];
 
 /// How many notes may pile up in `daily/` before priming mentions it.
 ///
@@ -72,8 +87,16 @@ const DAILY_BEFORE_CONSOLIDATING: usize = 14;
 /// should have been split, and truncating is better than crowding out the conversation.
 const MAX_PRIMED_BYTES: usize = 16 * 1024;
 
-/// The configured vault location.
+/// The configured vault location -- for whoever this turn is speaking for.
+///
+/// The owner's vault is where it always was. A member's, or the household's on a shared
+/// screen, is their own folder beside the database (`crate::spaces`), so every caller of
+/// this function -- priming, the note tools, search, the Memories pane -- reads and writes
+/// the right person's notes without being told whose they are.
 pub fn vault_path(db: &MemoryDb) -> PathBuf {
+    if let Some(theirs) = crate::spaces::current().vault_root(db) {
+        return theirs;
+    }
     let configured = db.get_setting_string(VAULT_PATH_SETTING, "");
     if configured.trim().is_empty() {
         // No home found (neither HOME nor USERPROFILE) is rare but real; putting the vault
@@ -90,33 +113,43 @@ pub fn vault_path(db: &MemoryDb) -> PathBuf {
 
 fn starter_index(agent_name: &str) -> String {
     format!(
-        "# Index\n\n\
+        "---\nclass: 000\ndescription: How this memory is organised, and which note answers which question\n---\n# Index\n\n\
          This is {agent_name}'s memory. It is a folder of plain markdown notes: read them, \
          edit them, delete them, keep them in git. Nothing here is a database.\n\n\
          ## How to use this\n\n\
-         {agent_name} reads this file, [[profile]] and [[machine]] at the start of every \
+         {agent_name} reads this file, [[profile]], [[machine]] and [[goals]] at the start of every \
          conversation, and reads anything else listed below when the question calls for it. \
-         Keep this file short -- it is loaded every single turn. Everything else is one read \
-         away.\n\n\
+         Keep this file short -- it is loaded every single turn, and past 16 KB it is cut \
+         off.\n\n\
+         **This is not a catalogue, and should not become one.** A list of every note is \
+         what makes an index outgrow the prompt; the table at the bottom is the part worth \
+         having, because it is judgement about which note answers which kind of question. \
+         To find a note that is not named here, {agent_name} walks the ten memory classes \
+         with find_memory, or searches by keyword with search_memory. Every note carries its \
+         class in a `class:` line in its frontmatter.\n\n\
          ## What is here\n\n\
          - [[profile]] — who the operator is, how they like to work.\n\
          - [[machine]] — what this computer is and what runs on it.\n\
+         - [[goals]] — what the operator is working toward.\n\
          - [[memories]] — things the operator asked to be remembered, newest last.\n\
          - `projects/` — one note per project, linked from here as they are created.\n\
          - `daily/` — what happened on a given day.\n\
-         - `archive/` — notes that stopped being true, kept rather than deleted.\n\n\
+         - `archive/` — notes that stopped being true, kept rather than deleted.\n\
+         - `recap/` — one note per conversation, summarising the part of it that no longer \
+         fits the model's context window. Written by the companion, edit them freely.\n\n\
          ## Which notes for which question\n\n\
          | When the question is about | Read |\n\
          | --- | --- |\n\
          | the operator, their preferences, how they work | [[profile]] |\n\
          | this computer, its hardware, what is installed | [[machine]] |\n\
+         | what the operator is trying to get done | [[goals]] |\n\
          | something the operator told you to remember | [[memories]] |\n\
          | a named project | `projects/<name>.md` |\n\
          | something that happened recently | the newest notes in `daily/` |\n"
     )
 }
 
-const STARTER_PROFILE: &str = "# Profile\n\n\
+const STARTER_PROFILE: &str = "---\nclass: 100\ndescription: Who the operator is and how they like things done\n---\n# Profile\n\n\
      Who the operator is, and how they like things done. This note is loaded every turn, so \
      keep it to what is durably true rather than to a running log.\n\n\
      ## Preferences\n\n\
@@ -124,7 +157,8 @@ const STARTER_PROFILE: &str = "# Profile\n\n\
      ## Projects\n\n\
      _Nothing recorded yet._\n";
 
-const STARTER_MACHINE: &str = "# Machine\n\n\
+const STARTER_MACHINE: &str =
+    "---\nclass: 200\ndescription: What this computer is and how it behaves\n---\n# Machine\n\n\
      What this computer is, what is installed on it, and anything worth remembering about \
      how it behaves. Live telemetry is in the prompt already -- this is for what telemetry \
      cannot tell you.\n\n\
@@ -133,12 +167,45 @@ const STARTER_MACHINE: &str = "# Machine\n\n\
      ## Quirks\n\n\
      _Nothing recorded yet._\n";
 
+/// The fourth always-loaded note, and the only one that is about where the operator is
+/// *going* rather than where they are.
+///
+/// Until this existed the companion was told who it was talking to -- a name in the
+/// telemetry block, preferences in [[profile]] -- and never told what for. Every answer was
+/// therefore aimed at the question and nothing else, which is the right default for a
+/// stranger and the wrong one for something that has been running on your machine for a
+/// year. A question about which model to pull reads differently when the vault says the
+/// next thing is getting a 4 GB laptop useful.
+///
+/// Named `goals.md` rather than borrowing a word from somebody else's product: its three
+/// neighbours are `profile`, `machine` and `index`, and a plain noun is what fits a folder
+/// the operator opens in their own editor.
+///
+/// The placeholders matter. `prime` tells the model to aim at these goals only once the
+/// note says something, and "_Nothing recorded yet._" under every heading is how it knows
+/// the note is still empty -- see `has_operator_content`.
+const STARTER_GOALS: &str =
+    "---\nclass: 400\ndescription: What the operator is working toward\n---\n# Goals\n\n\
+     What the operator is working toward, so an answer can aim at it rather than at the \
+     question alone. Loaded every turn: keep it to what is still true, and move what is \
+     finished out.\n\n\
+     ## Now\n\n\
+     _Nothing recorded yet._\n\n\
+     ## Next\n\n\
+     _Nothing recorded yet._\n\n\
+     ## Direction\n\n\
+     _Nothing recorded yet._\n\n\
+     ## In the way\n\n\
+     _Nothing recorded yet._\n";
+
 /// Creates the vault if it isn't there, and returns its path. Never overwrites a note that
 /// already exists: an operator's own INDEX.md is theirs, and adopting an existing folder
 /// has to be safe or nobody will point this at one.
 pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
     let root = vault_path(db);
-    for dir in ["", "projects", "daily", "archive"] {
+    // `recap/` is here, empty, rather than made on first use, so the index below never
+    // names a folder that is not there. See `llm::recap`.
+    for dir in ["", "projects", "daily", "archive", crate::llm::recap_dir()] {
         let path = if dir.is_empty() {
             root.clone()
         } else {
@@ -153,15 +220,24 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         ("INDEX.md", starter_index(&agent_name)),
         ("profile.md", STARTER_PROFILE.to_string()),
         ("machine.md", STARTER_MACHINE.to_string()),
+        ("goals.md", STARTER_GOALS.to_string()),
     ] {
         let path = root.join(name);
         if !path.exists() {
             std::fs::write(&path, contents)
                 .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            seal::record(db, name, "starter");
         }
     }
 
-    import_old_memories(db, &root)?;
+    // The old key-value rows are the owner's -- they were written before anybody else
+    // could talk to this machine -- so only the owner's vault is given a copy of them. A
+    // member's first note must not arrive with the owner's history already in it.
+    if crate::spaces::current() == crate::spaces::Space::Owner {
+        import_old_memories(db, &root)?;
+    }
+    // Once, over whatever is already here. See `seal` for what the ledger is for.
+    seal::baseline(db);
     Ok(root)
 }
 
@@ -195,6 +271,26 @@ fn import_old_memories(db: &MemoryDb, root: &Path) -> Result<(), String> {
 /// Resolves a note path *relative to the vault*, refusing anything that would land outside
 /// it. Notes are markdown by definition here -- a tool that could write any file anywhere
 /// under a "note" name would just be write_file with a friendlier description.
+/// **The rule, and it is the same rule everywhere the vault touches a path.** A name is
+/// refused when its *spelling* leaves the vault: absolute, containing `..`, or not a `.md`
+/// file. A name that stays inside the vault by spelling is then followed wherever it goes,
+/// symlinks included.
+///
+/// That second half is a deliberate departure from `code_openat`, which follows a link only
+/// when its target stays inside the project (PR #195). The two folders are not the same kind
+/// of place. A project is where the model runs commands, and a `build.rs` can plant a link
+/// between the check and the open, which is why that path is walked with `O_NOFOLLOW` from a
+/// directory handle. **Nothing in AETHER1 can put a symlink in the vault**: `ln` is not in
+/// the starter allowlist, the note tools write files and never links, and the vault is not
+/// among the folders mounted into the sandbox. So a link in the vault is the operator's own,
+/// made with their own file manager, and following it is doing what they asked -- the same
+/// decision as `vault_path` itself, which is a folder they chose.
+///
+/// The residual risk, stated rather than argued away: anything that *could* plant a link in
+/// the vault could also write the note directly, so containment was not what was protecting
+/// the machine. What it was doing was making `research/rag.md` unopenable in the pane while
+/// the list, the graph, search, the related index and the system prompt all followed the
+/// link and showed the note.
 pub fn resolve_note(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
     let root = vault_path(db);
     let relative = relative.trim();
@@ -212,8 +308,45 @@ pub fn resolve_note(db: &MemoryDb, relative: &str) -> Result<PathBuf, String> {
     }
     // Checked before any filesystem call, because the point is to refuse the shape of the
     // path, not to discover where it happens to land.
-    if relative.split('/').any(|part| part == ".." || part == ".") {
+    //
+    // Both separators, on both platforms, deliberately. A name is read by `Path::join`,
+    // which treats `\` as a separator on Windows and as an ordinary character on Linux, so
+    // splitting on `/` alone let `..\outside.md` through as one innocent-looking component
+    // here and out of the vault there. The operator carries this vault between his desktop
+    // and his laptops; a note name has to mean the same thing on each, which means the
+    // stricter reading wins everywhere rather than the running platform deciding. A
+    // backslash in a note name costs nothing to give up: nothing in the app makes one, and
+    // a vault that holds one does not open on Windows at all.
+    if relative
+        .split(['/', '\\'])
+        .any(|part| part == ".." || part == ".")
+    {
         return Err(format!("{relative} must not step outside the vault"));
+    }
+    // `is_absolute` is not enough on its own: on Windows a leading `\` has a root but no
+    // drive prefix, and `C:note.md` has a prefix but no root, so neither is "absolute" --
+    // yet `join` honours both and drops the vault. Ask about the pieces instead of the
+    // verdict.
+    if relative.starts_with('\\')
+        || Path::new(relative).components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("{relative} must be relative to the vault"));
+    }
+    // A Windows drive-relative name (`C:note.md`) is a `Prefix` there and a plain filename
+    // on Linux, where the check above sees nothing. Refuse the shape by hand so the two
+    // agree.
+    if relative.len() >= 2
+        && relative.as_bytes()[1] == b':'
+        && relative.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Err(format!("{relative} must be relative to the vault"));
     }
 
     Ok(root.join(relative))
@@ -282,7 +415,12 @@ pub fn archive_destination(
 /// the link still works after the move -- and because silently deleting a line from a file
 /// the operator writes in themselves is not a thing a memory system should do. Best-effort:
 /// failing to annotate the index is not a reason to fail the archive.
-fn mark_archived_in_index(root: &Path, relative: &str) {
+fn mark_archived_in_index(db: &MemoryDb, relative: &str) {
+    // Not built on when it was changed outside the app: annotating a forged index would seal it.
+    if seal::guard(db, "INDEX.md").is_err() {
+        return;
+    }
+    let root = vault_path(db);
     let index = root.join("INDEX.md");
     let Ok(contents) = std::fs::read_to_string(&index) else {
         return;
@@ -307,6 +445,7 @@ fn mark_archived_in_index(root: &Path, relative: &str) {
         .collect();
     if changed {
         let _ = std::fs::write(&index, format!("{}\n", updated.join("\n")));
+        seal::record(db, "INDEX.md", "app");
     }
 }
 
@@ -319,7 +458,8 @@ pub fn archive(db: &MemoryDb, relative: &str) -> Result<String, String> {
     }
     std::fs::rename(&from, &to)
         .map_err(|e| format!("could not move {} to {}: {e}", from.display(), to.display()))?;
-    mark_archived_in_index(&vault_path(db), relative.trim());
+    seal::moved(db, relative.trim(), &destination);
+    mark_archived_in_index(db, relative.trim());
     Ok(destination)
 }
 
@@ -341,11 +481,164 @@ pub fn unarchive(db: &MemoryDb, archived: &str, original: &str) -> Result<(), St
             to.display()
         )
     })?;
+    seal::moved(db, archived.trim(), original.trim());
     Ok(())
 }
 
 /// The vault's contribution to the system prompt: the index, the always-loaded notes, and
 /// an instruction about how to reach the rest.
+/// The largest note the editor will save. Generous for prose -- a very long note is a note
+/// that should have been split, and the three always-loaded ones are truncated into the
+/// prompt at `MAX_PRIMED_BYTES` long before this -- and small enough that a stuck client
+/// cannot fill the disk one save at a time.
+const MAX_SAVED_BYTES: usize = 256 * 1024;
+
+/// Where the text an operator edit replaced is kept, so the edit has a way back.
+///
+/// Outside the vault, in the application's own data directory, and that is the whole
+/// reason this is not a `.history/` folder in the vault: the vault is the operator's
+/// folder, opened in Obsidian and kept in git, and the promise made at the top of this
+/// file is that it holds notes and nothing else. A previous revision is our bookkeeping,
+/// not their memory.
+///
+/// One revision per note, replaced on each save, exactly matching what `Outcome::reversible`
+/// gives a tool call: one step back, not a history. Anything deeper is what git is for, and
+/// the folder is already a folder of plain files.
+///
+/// **Keyed by the vault it came from.** `vault_path` is a setting, so an operator can point
+/// AETHER1 at a different folder, and both folders have a `profile.md`. Keyed by note name
+/// alone, Undo on the new vault's `profile.md` would quietly overwrite it with the old
+/// vault's text, on a note that had never been edited here at all. The key is a hash of the
+/// canonical root rather than the root spelled out, because a path is not a filename and
+/// the two vaults may differ only in a part no filesystem would keep.
+fn undo_path(db: &MemoryDb, relative: &str) -> Option<PathBuf> {
+    let root = vault_path(db);
+    let canonical = root
+        .canonicalize()
+        .unwrap_or(root)
+        .to_string_lossy()
+        .to_string();
+    let dir = crate::paths::app_data_dir()?
+        .join("vault-undo")
+        .join(&sha256_hex(&canonical)[..16]);
+    // `relative` has been through `resolve_note` by the time this is called, so it cannot
+    // be absolute and cannot contain `..`; mirroring it keeps `projects/foo.md` distinct
+    // from a note called `projects-foo.md` without inventing an encoding.
+    Some(dir.join(format!("{relative}.prev")))
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether a save on this note can still be taken back.
+pub fn has_undo(db: &MemoryDb, relative: &str) -> bool {
+    undo_path(db, relative.trim()).is_some_and(|path| path.exists())
+}
+
+/// What a save did, for the pane that asked for it.
+#[derive(serde::Serialize)]
+pub struct Saved {
+    pub name: String,
+    pub bytes: usize,
+    /// Whether the previous text was stashed, so the pane knows whether to offer Undo.
+    /// False is not an error: an operator with no writable data directory can still edit
+    /// their notes, they just cannot take one back from in here.
+    pub undoable: bool,
+}
+
+/// The operator's own edit to one of their own notes.
+///
+/// **Why this exists when the reader was deliberately read-only.** The note at the top of
+/// the Memories pane was right about the thing it was guarding: writes go through the
+/// tools, behind the consent path, with a way back, and a second door that skipped all
+/// three would be a hole. But consent exists so that nothing the *companion* decides to
+/// record happens without the operator -- and an operator typing into their own vault and
+/// pressing Save is not a bypass of that approval, it is the approval. What the boundary
+/// actually requires is kept here and not waived: the name goes through `resolve_note`, so
+/// a save cannot land outside the vault or on a file that is not a note; the size is
+/// capped; and the previous text is stashed, so the edit has the same one step back that
+/// `write_note` gives the model.
+///
+/// It had to exist for a plainer reason too. `goals.md` is loaded into every prompt and
+/// there was no way for the operator to put anything in it except to mention it in
+/// conversation and hope the companion offered to write it down. A memory you can only
+/// fill in by asking someone else to is not yours.
+pub fn save_note(db: &MemoryDb, relative: &str, content: &str) -> Result<Saved, String> {
+    if content.len() > MAX_SAVED_BYTES {
+        return Err(format!(
+            "that note is {} bytes and the limit is {MAX_SAVED_BYTES}",
+            content.len()
+        ));
+    }
+    let relative = relative.trim();
+    let path = resolve_note(db, relative)?;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+
+    // Read before write, and only stash what was really there. A new note has nothing to
+    // go back to, and writing an empty stash for it would turn Undo into a button that
+    // silently blanks the note the operator just created.
+    let previous = std::fs::read_to_string(&path).ok();
+    let undoable = match (&previous, undo_path(db, relative)) {
+        (Some(previous), Some(stash)) => {
+            let parent_made = stash
+                .parent()
+                .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                .unwrap_or(false);
+            parent_made && std::fs::write(&stash, previous).is_ok()
+        }
+        // Best effort, and deliberately not an error: failing to write our bookkeeping is
+        // not a reason to refuse the operator their own edit. The pane is told, and shows
+        // no Undo.
+        _ => false,
+    };
+
+    std::fs::write(&path, content)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    // The operator typing into their own note and pressing Save is the approval, and it is
+    // also what replaces whatever was sealed, changed outside the app or not.
+    seal::record(db, relative, &seal::author());
+
+    Ok(Saved {
+        name: relative.to_string(),
+        bytes: content.len(),
+        undoable,
+    })
+}
+
+/// Puts back what the last save replaced, and spends the stash doing it.
+///
+/// Spent rather than kept, so Undo is one step and cannot become a button that walks
+/// backwards through a note's history every time it is pressed -- which, with one stash
+/// file, would actually walk between the same two revisions for ever.
+pub fn restore_note(db: &MemoryDb, relative: &str) -> Result<Saved, String> {
+    let relative = relative.trim();
+    let path = resolve_note(db, relative)?;
+    let stash =
+        undo_path(db, relative).ok_or("there is nowhere to keep an undo on this machine")?;
+    let previous = std::fs::read_to_string(&stash)
+        .map_err(|_| format!("there is nothing to undo on {relative}"))?;
+
+    std::fs::write(&path, &previous)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    let _ = std::fs::remove_file(&stash);
+    seal::record(db, relative, &seal::author());
+
+    Ok(Saved {
+        name: relative.to_string(),
+        bytes: previous.len(),
+        undoable: false,
+    })
+}
+
 pub fn prime(db: &MemoryDb) -> String {
     let root = vault_path(db);
     if !root.exists() {
@@ -355,16 +648,22 @@ pub fn prime(db: &MemoryDb) -> String {
     let mut block = format!(
         "\n[MEMORY VAULT: {}]\n\
          These notes are your memory of this operator. Read others with read_file when the \
-         question calls for them, following the index below. The index does not list every \
-         note -- use search_memory when the index has no obvious answer, and prefer what it \
-         returns over guessing. Write with append_note and write_note; both need the \
+         question calls for them, following the index below. **The index does not list every \
+         note, and is not meant to** -- it names what matters for which kind of question. \
+         There are two ways to the rest: find_memory walks the classes below when you want \
+         everything known about a subject, and search_memory looks by keyword when you know \
+         the words to look for. Use one of them rather than concluding you do not know \
+         something about this operator. Write with append_note and write_note; both need the \
          operator's approval, so say what you intend to record and why.\n",
         root.display()
     );
 
+    seal::baseline(db);
     for name in ALWAYS_LOADED {
-        let path = root.join(name);
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        /* The sealed text where the file has been changed from outside the app, and a
+        sentence saying so -- see `seal`. A note that is as the app left it comes through
+        exactly as before, with nothing added to the prompt. */
+        let Some((contents, notice)) = seal::for_prompt(db, name) else {
             continue;
         };
         let contents = if contents.len() > MAX_PRIMED_BYTES {
@@ -385,11 +684,77 @@ pub fn prime(db: &MemoryDb) -> String {
             contents
         };
         block.push_str(&format!("\n--- {name} ---\n{contents}"));
+        if let Some(notice) = notice {
+            block.push_str(&format!("\n{notice}"));
+        }
         consulted::record(name, consulted::How::Primed);
     }
 
+    /* The class table, and the only part of this block whose size does not depend on what
+    the operator has written. It is a compile-time constant on purpose -- see the note at the
+    top of `dewey.rs` about the prompt's stable prefix, which a table generated from the
+    vault's contents would invalidate on every note written. */
+    block.push_str(&dewey::class_table());
+
+    block.push_str(&goals_note(db));
     block.push_str(&consolidation_note(&root));
     block
+}
+
+/// Whether a note says anything, as opposed to being the starter with its sections still
+/// empty.
+///
+/// The rule is the shape every starter in this file shares: a `#` title, a paragraph under
+/// it explaining what the note is for, then `##` sections the operator fills in. The
+/// explanation is ours, so only what sits under a `##` counts, and the placeholder we put
+/// there does not.
+///
+/// Deliberately generous in the other direction: a single typed word under one section
+/// counts. The cost of a false positive is one sentence of instruction about a nearly
+/// empty note; the cost of a false negative is the whole feature doing nothing because the
+/// operator wrote less than this function expected.
+fn has_operator_content(text: &str) -> bool {
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            // A `##` or deeper opens a section the operator writes in; a bare `#` is the
+            // note's title, and what follows it is the starter's own explanation.
+            in_section = line.starts_with("##");
+            continue;
+        }
+        if !in_section || line.is_empty() || line == "_Nothing recorded yet._" {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// The one sentence that makes the goals note do something.
+///
+/// `system_prompt` learned this the expensive way with the operator's name: it sat in the
+/// telemetry block as a fact for months and the companion went on addressing nobody,
+/// because **a fact in a prompt is not an instruction to use it**. The note itself is
+/// already in the prompt above; this says what to do with it.
+///
+/// Only when the note says something. Instructing a model to aim at goals that read
+/// "_Nothing recorded yet._" four times over invites it to invent some, and a companion
+/// that decides what the operator is working toward is worse than one that does not ask.
+fn goals_note(db: &MemoryDb) -> String {
+    // The sealed text where the file was changed from outside -- the sentence below must be
+    // about the goals the prompt actually carries, not about a line somebody appended.
+    let Some((text, _)) = seal::for_prompt(db, "goals.md") else {
+        return String::new();
+    };
+    if !has_operator_content(&text) {
+        return String::new();
+    }
+    "\nThe Goals note above is what this operator is working toward. When a question touches \
+     it, aim the answer at the goal and not only at the sentence asked -- and when something \
+     you are about to suggest cuts against one of those goals, say so rather than leaving \
+     them to notice.\n"
+        .to_string()
 }
 
 /// The one line of housekeeping the prompt is allowed to carry, and only once there is
@@ -431,6 +796,7 @@ fn consolidation_note(root: &Path) -> String {
 pub fn remember(db: &MemoryDb, fact: &str) -> Result<String, String> {
     let root = ensure(db)?;
     let path = root.join("memories.md");
+    seal::guard(db, "memories.md")?;
 
     let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| {
         String::from(
@@ -445,11 +811,13 @@ pub fn remember(db: &MemoryDb, fact: &str) -> Result<String, String> {
 
     std::fs::write(&path, contents)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, "memories.md", "aurora");
 
     // A note the index doesn't mention is a note nothing will ever go looking for. Older
     // vaults were created before memories.md was listed, so link it in rather than
     // leaving them quietly broken.
     link_from_index(
+        db,
         &root,
         "memories",
         "things the operator asked to be remembered",
@@ -460,6 +828,109 @@ pub fn remember(db: &MemoryDb, fact: &str) -> Result<String, String> {
 
 /// Setting controlling whether conversations are written to `daily/`.
 const JOURNAL_SETTING: &str = "vault_journal";
+
+/// Which notes hold turns that happened on these dates, so a turn the window dropped can
+/// still be read rather than merely still existing.
+///
+/// **The archive this points at is the journal above, and that is the whole design.** The
+/// operator asked that a conversation passing its limit be moved to an archive rather than
+/// culled, and the honest answer -- found by driving the app and then reading
+/// `ROLL_NOTE_AT_BYTES`, which says "Nothing is ever cut ... It is verbatim now" -- is that
+/// the archive already exists and is already verbatim and on by default. What was missing
+/// was never the copy. It was that **nothing said where it is**: `history_within_budget`
+/// drops the older exchanges, the notice added with it says how many went, and neither the
+/// operator nor the model was told that the text is sitting in `daily/` one `read_file`
+/// away.
+///
+/// So this points, and nothing here writes. Building a second transcript under
+/// `conversations/` was the earlier plan and would have been a mistake: two verbatim copies
+/// of the same conversation are two copies that can disagree, and the operator would have
+/// had to delete a thing twice to delete it once.
+///
+/// `None` when journalling is off, when the vault is not there, or when no note for those
+/// dates exists -- all three being cases where pointing at a file would be pointing at
+/// nothing, which is worse than saying only that the turns did not fit.
+pub fn dropped_turns_note(db: &MemoryDb, timestamps: &[String]) -> Option<String> {
+    if !journal_enabled(db) {
+        return None;
+    }
+    let daily = vault_path(db).join("daily");
+
+    /* The date each turn happened on, deduplicated and in order. A conversation long
+    enough to overflow a window can easily have started yesterday, and one that ran over
+    midnight has its beginning in a different note from its middle -- so this names every
+    note the dropped turns are spread across rather than assuming one. */
+    /* Converted from the stored UTC stamp to the local date, because the note is named
+    after the local one -- `MemoryDb::local_date_of` carries the measurement. Taking the
+    first ten characters of the stamp was the first version of this and was wrong by a day
+    for anybody not sitting on UTC, in a window either side of local midnight as wide as
+    their offset. */
+    let mut dates: Vec<String> = Vec::new();
+    for stamp in timestamps {
+        // A stamp SQLite cannot read is skipped rather than guessed at.
+        let Some(date) = db.local_date_of(stamp) else {
+            continue;
+        };
+        if !dates.contains(&date) {
+            dates.push(date);
+        }
+    }
+    if dates.is_empty() {
+        return None;
+    }
+
+    /* The day's notes, read off the folder once.
+
+    A day rolls into `-2`, `-3` and so on once it is big enough, and a long conversation is
+    exactly what makes a day roll, so the parts have to be found rather than the base name
+    assumed. Found by listing rather than by testing `-2`, then `-3`, until one is missing:
+    review pointed out that stopping at the first gap loses every part after it, so an
+    operator who had archived `-2` while `-3` still held dropped turns would be told about
+    neither. A gap is an ordinary state of this folder -- `archive_note` makes one -- and
+    one `read_dir` cannot have that bug at all, besides costing one syscall rather than up
+    to 999 per date. */
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&daily) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".md") else {
+                continue;
+            };
+            /* `<date>.md`, or `<date>-<part>.md` with a numeric part. Nothing looser: a
+            note the operator wrote by hand and called `2026-12-12-shopping.md` is their
+            note about that day, not a part of the day's transcript, and promising the
+            model it holds the dropped turns would be a promise about somebody else's
+            file. */
+            let belongs = dates.iter().any(|date| {
+                stem == date.as_str()
+                    || stem
+                        .strip_prefix(date.as_str())
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|part| {
+                            !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+                        })
+            });
+            if belongs {
+                names.push(name);
+            }
+        }
+    }
+
+    if names.is_empty() {
+        return None;
+    }
+    /* Sorted so the oldest part is named first, which is both the order they were written
+    and the order somebody reading them wants. `read_dir` gives no order at all, so without
+    this the same two notes could be named in either order from one turn to the next. */
+    names.sort();
+    Some(
+        names
+            .iter()
+            .map(|name| format!("daily/{name}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
 
 /// When the day's note is full enough to start another one.
 ///
@@ -511,10 +982,20 @@ pub fn journal_exchange(
     std::fs::create_dir_all(&daily)
         .map_err(|e| format!("could not create {}: {e}", daily.display()))?;
     let path = note_for_day(&daily, &date);
+    let seal_name = relative_name(db, &path);
+    seal::guard(db, &seal_name)?;
 
     let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        /* Filed under 600 as it is created, because an unfiled note is one `find_memory`
+        cannot narrow to -- and the dailies are the notes most worth reaching that way:
+        they are the only ones that hold what was actually said. Written into the note
+        rather than inferred from the folder so that the operator's own copy carries its
+        own classification, the same bargain the rest of the notation makes. A note created
+        before this existed stays unfiled and is still reachable, by search and by
+        `find_memory(class: "unfiled")`. */
         format!(
-            "# {date}\n\nWhat was said on this day, word for word, oldest first. Written \
+            "---\nclass: 600\ndescription: What was said on {date}, word for word\n---\n\
+             # {date}\n\nWhat was said on this day, word for word, oldest first. Written \
              automatically; edit or delete any of it freely, and fold what matters into a \
              note of its own.\n"
         )
@@ -528,8 +1009,9 @@ pub fn journal_exchange(
 
     std::fs::write(&path, contents)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, &seal_name, "journal");
 
-    Ok(relative_name(db, &path))
+    Ok(seal_name)
 }
 
 /// Which note today's exchange is appended to.
@@ -561,7 +1043,10 @@ fn note_for_day(daily: &Path, date: &str) -> PathBuf {
 
 /// Adds a link to INDEX.md if it isn't already there. Best-effort: failing to update the
 /// index is not a reason to lose what was being remembered.
-fn link_from_index(root: &Path, note: &str, description: &str) {
+fn link_from_index(db: &MemoryDb, root: &Path, note: &str, description: &str) {
+    if seal::guard(db, "INDEX.md").is_err() {
+        return;
+    }
     let index = root.join("INDEX.md");
     let Ok(contents) = std::fs::read_to_string(&index) else {
         return;
@@ -575,7 +1060,9 @@ fn link_from_index(root: &Path, note: &str, description: &str) {
         updated.push('\n');
     }
     updated.push_str(&format!("- {link} — {description}.\n"));
-    let _ = std::fs::write(&index, updated);
+    if std::fs::write(&index, updated).is_ok() {
+        seal::record(db, "INDEX.md", "app");
+    }
 }
 
 /// A readable listing of the vault: where it is and what is in it. Answers "what do you
@@ -634,14 +1121,28 @@ fn collect_notes(root: &Path, dir: &Path, into: &mut Vec<String>, depth: usize) 
     }
 }
 
-/// The note's name if `path` is inside the vault, and nothing if it is anywhere else.
+/// The note's name if `path` is a note of this vault, and nothing if it is anywhere else.
 ///
-/// Both sides are canonicalised before they are compared, because the vault path is a
-/// setting the operator typed and the path being checked has been through `fs_guard`: one
-/// may have a symlink or a `..` in it that the other does not, and a string comparison
-/// would answer "not in the vault" for a file plainly in the vault.
+/// Two questions in order, because there are two ways to arrive at the same note. **How it
+/// was spelled**: a path written as `<vault>/<name>` with no `..` in it is a note of the
+/// vault whatever its entries turn out to be links to -- the rule `resolve_note` states.
+/// **Where it ends up**: a path given as the link's target, or spelled with a `..` in the
+/// middle, is canonicalised and compared, because the vault path is a setting the operator
+/// typed and the path being checked has been through `fs_guard`, so one may carry a link or
+/// a `..` that the other does not.
 pub fn note_in_vault(db: &MemoryDb, path: &Path) -> Option<String> {
-    let root = vault_path(db).canonicalize().ok()?;
+    let root = vault_path(db);
+    if let Ok(relative) = path.strip_prefix(&root) {
+        // A `..` anywhere means the spelling is not self-evidently inside the vault, so the
+        // question falls through to where the path actually lands.
+        if !relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Some(relative.to_string_lossy().to_string());
+        }
+    }
+    let root = root.canonicalize().ok()?;
     let path = path.canonicalize().ok()?;
     let name = path.strip_prefix(&root).ok()?;
     Some(name.to_string_lossy().to_string())
@@ -699,6 +1200,317 @@ mod tests {
         (db, dir.join("vault"))
     }
 
+    /// Clears whatever a save in these tests stashed, so a run does not leave files in the
+    /// data directory of whoever is running it.
+    fn clear_stash(db: &MemoryDb, relative: &str) {
+        if let Some(path) = undo_path(db, relative) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The fourth always-loaded note exists and is in every prompt.
+    ///
+    /// The whole feature is "the companion is told what the operator is working toward",
+    /// and that is this one assertion: the note is written on first run and `prime` pastes
+    /// it in like the other three.
+    #[test]
+    fn the_goals_note_is_created_and_primed() {
+        let (db, root) = fixture("goals_primed");
+        ensure(&db).unwrap();
+        assert!(root.join("goals.md").exists(), "ensure writes goals.md");
+        assert!(is_core_note("goals.md"), "it is one of the always-loaded");
+        assert!(prime(&db).contains("--- goals.md ---"));
+        assert!(primed_notes(&db).iter().any(|n| n == "goals.md"));
+    }
+
+    /// `recap/` is made with the rest of the folders, and the index names it. The two go
+    /// together: an index that names a folder which is not there sends the operator looking
+    /// for something they cannot find, and a folder nothing names is a mystery in their own
+    /// vault. Priming it is forbidden separately -- `scripts/check_recap_not_primed.sh`.
+    #[test]
+    fn the_recap_folder_is_made_and_named_but_never_primed() {
+        let (db, root) = fixture("recap_folder");
+        ensure(&db).unwrap();
+        let dir = crate::llm::recap_dir();
+        assert!(root.join(dir).is_dir(), "ensure makes {dir}/");
+        let index = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
+        assert!(index.contains(&format!("`{dir}/`")), "the index names it");
+        assert!(
+            !ALWAYS_LOADED.iter().any(|name| name.contains(dir)),
+            "and it is not loaded into every prompt"
+        );
+    }
+
+    /// An empty goals note instructs the model about nothing.
+    ///
+    /// The point of the check: told to aim at goals that read "_Nothing recorded yet._"
+    /// four times, a model will helpfully decide what they are. A companion that invents
+    /// what the operator is working toward is worse than one that was never told.
+    #[test]
+    fn a_starter_goals_note_adds_no_instruction() {
+        let (db, _root) = fixture("goals_empty");
+        ensure(&db).unwrap();
+        let block = prime(&db);
+        assert!(
+            block.contains("--- goals.md ---"),
+            "the note is still shown"
+        );
+        assert!(
+            !block.contains("aim the answer at the goal"),
+            "but nothing tells the model to aim at it: {block}"
+        );
+    }
+
+    /// One line typed under one heading is enough to turn the instruction on.
+    ///
+    /// `system_prompt` paid for this lesson with the operator's name, which sat in the
+    /// prompt as a fact for months while the companion went on addressing nobody. A fact
+    /// in a prompt is not an instruction to use it.
+    #[test]
+    fn a_filled_in_goals_note_tells_the_model_to_aim_at_it() {
+        let (db, root) = fixture("goals_filled");
+        ensure(&db).unwrap();
+        std::fs::write(
+            root.join("goals.md"),
+            "# Goals\n\n## Now\n\nGet the 4 GB laptop useful.\n",
+        )
+        .unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "goals.md").unwrap();
+        assert!(prime(&db).contains("aim the answer at the goal"));
+    }
+
+    #[test]
+    fn headings_and_placeholders_are_not_content() {
+        assert!(!has_operator_content(STARTER_GOALS));
+        assert!(!has_operator_content(STARTER_PROFILE));
+        assert!(!has_operator_content(
+            "# Goals\n\n## Now\n\n_Nothing recorded yet._\n"
+        ));
+        // The paragraph under the title is the starter's own explanation, so it is ours.
+        assert!(!has_operator_content(
+            "# Goals\n\nWhat the operator is working toward.\n\n## Now\n\n_Nothing recorded yet._\n"
+        ));
+        assert!(has_operator_content(
+            "# Goals\n\n## Now\n\nShip the thing.\n"
+        ));
+        // One filled section among empty ones is still something to aim at.
+        assert!(has_operator_content(
+            "# Goals\n\n## Now\n\n_Nothing recorded yet._\n\n## Next\n\n64 GB of RAM.\n"
+        ));
+    }
+
+    /// A save is still a write into the vault and nowhere else.
+    ///
+    /// The editor is a second writer, and the reason that was refused before was that a
+    /// second door could skip the checks the tools go through. These are the checks: the
+    /// name is resolved against the vault, so a save cannot climb out of it or land on a
+    /// file that is not a note.
+    #[test]
+    fn a_save_cannot_leave_the_vault() {
+        let (db, _root) = fixture("save_escape");
+        ensure(&db).unwrap();
+        assert!(save_note(&db, "../escaped.md", "x").is_err());
+        assert!(save_note(&db, "/etc/passwd.md", "x").is_err());
+        assert!(save_note(&db, "notes.txt", "x").is_err());
+        assert!(save_note(&db, "", "x").is_err());
+    }
+
+    #[test]
+    fn a_save_is_capped() {
+        let (db, _root) = fixture("save_cap");
+        ensure(&db).unwrap();
+        let huge = "x".repeat(MAX_SAVED_BYTES + 1);
+        assert!(save_note(&db, "profile.md", &huge).is_err());
+        clear_stash(&db, "profile.md");
+    }
+
+    /// The one step back, which is what the editor promises in place of the consent path.
+    #[test]
+    fn an_operator_save_can_be_taken_back() {
+        let (db, root) = fixture("save_undo");
+        ensure(&db).unwrap();
+        let before = std::fs::read_to_string(root.join("goals.md")).unwrap();
+
+        let saved = save_note(&db, "goals.md", "# Goals\n\n## Now\n\nShip it.\n").unwrap();
+        assert_eq!(saved.name, "goals.md");
+        assert!(saved.undoable, "there was a note here to go back to");
+        assert!(std::fs::read_to_string(root.join("goals.md"))
+            .unwrap()
+            .contains("Ship it."));
+
+        restore_note(&db, "goals.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("goals.md")).unwrap(),
+            before
+        );
+
+        // Spent, so Undo is one step and not a switch between two revisions.
+        assert!(restore_note(&db, "goals.md").is_err());
+        clear_stash(&db, "goals.md");
+    }
+
+    /// The editor writes through the operator's own link, and the note it edits is the one
+    /// the rest of the app has been showing them all along.
+    ///
+    /// The inverse of this test shipped in #319, on the reasoning that a writer must refuse
+    /// a destination outside the root. `resolve_note` now says why that was the wrong half
+    /// of the problem to solve, and the shape checks that were doing the real work are
+    /// still here -- `a_save_cannot_leave_the_vault` covers them.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_follows_a_link_the_operator_placed() {
+        let (db, root) = fixture("save_symlink");
+        ensure(&db).unwrap();
+        let shared = root.parent().unwrap().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("rag.md"), "# RAG\n").unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("research")).unwrap();
+
+        save_note(&db, "research/rag.md", "# RAG\n\n## Now\n\nEdited here.\n").unwrap();
+        assert!(
+            std::fs::read_to_string(shared.join("rag.md"))
+                .unwrap()
+                .contains("Edited here."),
+            "the edit reached the file the link points at"
+        );
+
+        // And it is undoable like any other note, because it is any other note.
+        restore_note(&db, "research/rag.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shared.join("rag.md")).unwrap(),
+            "# RAG\n"
+        );
+        clear_stash(&db, "research/rag.md");
+    }
+
+    /// A link is the operator's; a `..` in the name is the caller's. Only the second is an
+    /// attempt at something, and only the second is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_climbs_out_is_still_refused_even_through_a_link() {
+        let (db, root) = fixture("save_symlink_climb");
+        ensure(&db).unwrap();
+        let shared = root.parent().unwrap().join("shared2");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.parent().unwrap().join("sibling.md"), "untouched").unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("research")).unwrap();
+
+        assert!(save_note(&db, "research/../../sibling.md", "owned").is_err());
+        assert!(save_note(&db, "/etc/passwd.md", "owned").is_err());
+        assert_eq!(
+            std::fs::read_to_string(shared.parent().unwrap().join("sibling.md")).unwrap(),
+            "untouched"
+        );
+    }
+
+    /// `read_file` reporting "this came from your memory" has to agree with the rule, or a
+    /// linked note is consulted and the HUD never says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_still_counts_as_a_note_of_the_vault() {
+        let (db, root) = fixture("in_vault_link");
+        ensure(&db).unwrap();
+        let elsewhere = root.parent().unwrap().join("elsewhere.md");
+        std::fs::write(&elsewhere, "x").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("link.md")).unwrap();
+
+        assert_eq!(
+            note_in_vault(&db, &root.join("link.md")),
+            Some("link.md".to_string()),
+            "spelled inside the vault, so it is a note of the vault"
+        );
+        // Named by where it really is, it is not: that path is somebody else's file.
+        assert_eq!(note_in_vault(&db, &elsewhere), None);
+    }
+
+    /// Pointing AETHER1 at a different vault must not carry the first one's undo across.
+    ///
+    /// Both folders have a `profile.md`. Keyed by note name alone, Undo on the second
+    /// vault's note would overwrite it with the first vault's text, on a note nobody had
+    /// edited there.
+    #[test]
+    fn an_undo_belongs_to_the_vault_it_was_made_in() {
+        let (db, first) = fixture("undo_vault_a");
+        ensure(&db).unwrap();
+        clear_stash(&db, "profile.md");
+        save_note(
+            &db,
+            "profile.md",
+            "# Profile\n\n## Preferences\n\nFirst vault.\n",
+        )
+        .unwrap();
+        assert!(has_undo(&db, "profile.md"));
+
+        // Same database, a second folder: the setting is the only thing that moved.
+        let second = first.parent().unwrap().join("vault-b");
+        std::fs::create_dir_all(&second).unwrap();
+        db.set_setting(
+            VAULT_PATH_SETTING,
+            &serde_json::Value::String(second.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        ensure(&db).unwrap();
+        let untouched = std::fs::read_to_string(second.join("profile.md")).unwrap();
+
+        assert!(
+            !has_undo(&db, "profile.md"),
+            "the other vault's revision is not this vault's undo"
+        );
+        assert!(restore_note(&db, "profile.md").is_err());
+        assert_eq!(
+            std::fs::read_to_string(second.join("profile.md")).unwrap(),
+            untouched
+        );
+
+        clear_stash(&db, "profile.md");
+        db.set_setting(
+            VAULT_PATH_SETTING,
+            &serde_json::Value::String(first.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        clear_stash(&db, "profile.md");
+    }
+
+    /// The offer of an undo is a fact on disk, not something a page remembers.
+    ///
+    /// Closing the window after a save and coming back must still offer to take it back:
+    /// the stash is right there, and a button that knew only what this session had done
+    /// would stop offering something that is still perfectly possible.
+    #[test]
+    fn whether_a_save_can_be_undone_is_read_from_disk() {
+        let (db, _root) = fixture("undo_known");
+        ensure(&db).unwrap();
+        clear_stash(&db, "profile.md");
+        assert!(!has_undo(&db, "profile.md"));
+        assert!(!reader::read(&db, "profile.md").unwrap().undoable);
+
+        save_note(&db, "profile.md", "# Profile\n\n## Preferences\n\nTerse.\n").unwrap();
+        assert!(has_undo(&db, "profile.md"));
+        assert!(
+            reader::read(&db, "profile.md").unwrap().undoable,
+            "the reader reports it, so a fresh page knows too"
+        );
+
+        restore_note(&db, "profile.md").unwrap();
+        assert!(!has_undo(&db, "profile.md"), "spent");
+        clear_stash(&db, "profile.md");
+    }
+
+    /// A note that did not exist has nothing to go back to, and saying it did would make
+    /// Undo a button that blanks what was just created.
+    #[test]
+    fn a_brand_new_note_is_not_undoable() {
+        let (db, root) = fixture("save_new");
+        ensure(&db).unwrap();
+        clear_stash(&db, "projects/fresh.md");
+
+        let saved = save_note(&db, "projects/fresh.md", "# Fresh\n").unwrap();
+        assert!(!saved.undoable);
+        assert!(root.join("projects/fresh.md").exists());
+        assert!(restore_note(&db, "projects/fresh.md").is_err());
+    }
+
     /// The default vault location follows whichever branding is already in `$HOME`.
     ///
     /// **This is the note-losing one.** `vault_path` reaches `VAULT_DIR_NAMES` only when the
@@ -743,6 +1555,140 @@ mod tests {
         assert_eq!(vault_path(&db), chosen);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The journal is the archive, so a day note has to be reachable by the class walk.
+    /// Unfiled, `find_memory` could not narrow to the one kind of note that holds what was
+    /// actually said.
+    #[test]
+    fn a_day_note_is_filed_under_conversations() {
+        let (db, root) = fixture("journal-class");
+        ensure(&db).unwrap();
+
+        let name = journal_exchange(&db, "HALCY", "a question", "an answer").unwrap();
+        let written = std::fs::read_to_string(root.join(&name)).unwrap();
+        let filed = dewey::classify(&written, &name);
+        assert_eq!(filed.class, "600", "{written}");
+    }
+
+    /// The gap this closes: the turns that no longer fit are on disk, and nothing said so.
+    #[test]
+    fn the_dropped_turns_are_pointed_at_the_note_that_holds_them() {
+        let (db, _root) = fixture("dropped-pointer");
+        ensure(&db).unwrap();
+        let (today, _) = db.local_now();
+        journal_exchange(&db, "HALCY", "the first question", "the first answer").unwrap();
+
+        let stamps = vec![format!("{today} 09:14:02")];
+        let notes = dropped_turns_note(&db, &stamps).expect("a note for today exists");
+        assert_eq!(notes, format!("daily/{today}.md"));
+    }
+
+    /// A journal note's name is the **local** date and a message's timestamp is UTC, so the
+    /// two only agree where the operator sits on UTC. This is the case that bites: at UTC+2
+    /// a message sent at 00:30 local is stored as the previous day at 22:30, and the first
+    /// version of this looked for the previous day's note.
+    ///
+    /// Asserted against SQLite's own conversion rather than against a hardcoded date,
+    /// because that is the thing that has to agree with `journal_exchange` -- and the test
+    /// would otherwise only ever run in a UTC container and pass for the wrong reason.
+    #[test]
+    fn the_note_is_found_by_local_date_not_by_the_stored_utc_date() {
+        let (db, root) = fixture("dropped-timezone");
+        ensure(&db).unwrap();
+
+        // A stamp whose local date differs from its UTC date wherever the machine is not
+        // on UTC; on UTC they are the same and this still holds, just trivially.
+        let stamp = "2026-12-12 22:30:00";
+        let local = db.local_date_of(stamp).expect("SQLite reads the stamp");
+        std::fs::create_dir_all(root.join("daily")).unwrap();
+        std::fs::write(root.join(format!("daily/{local}.md")), "# a day\n").unwrap();
+
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).expect("the note is found");
+        assert_eq!(notes, format!("daily/{local}.md"));
+    }
+
+    /// A gap in the day's parts is ordinary -- archiving one makes it -- and stopping at
+    /// the first missing part used to lose every part after it, so a `-3` still holding
+    /// dropped turns went unmentioned.
+    #[test]
+    fn a_missing_part_does_not_hide_the_parts_after_it() {
+        let (db, root) = fixture("dropped-gap");
+        ensure(&db).unwrap();
+        let stamp = "2026-12-12 10:00:00";
+        let local = db.local_date_of(stamp).unwrap();
+        let daily = root.join("daily");
+        std::fs::create_dir_all(&daily).unwrap();
+        std::fs::write(daily.join(format!("{local}.md")), "# day\n").unwrap();
+        // `-2` deliberately absent, as if it had been archived.
+        std::fs::write(daily.join(format!("{local}-3.md")), "# day part 3\n").unwrap();
+
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).unwrap();
+        assert!(notes.contains(&format!("daily/{local}.md")), "{notes}");
+        assert!(notes.contains(&format!("daily/{local}-3.md")), "{notes}");
+    }
+
+    /// The operator's own note about a day is not part of the day's transcript, and
+    /// promising the model it holds the dropped turns is a promise about somebody's file.
+    #[test]
+    fn a_note_merely_named_after_the_day_is_not_part_of_the_transcript() {
+        let (db, root) = fixture("dropped-handwritten");
+        ensure(&db).unwrap();
+        let stamp = "2026-12-12 10:00:00";
+        let local = db.local_date_of(stamp).unwrap();
+        let daily = root.join("daily");
+        std::fs::create_dir_all(&daily).unwrap();
+        std::fs::write(daily.join(format!("{local}-shopping.md")), "# eggs\n").unwrap();
+
+        assert!(dropped_turns_note(&db, &[stamp.to_string()]).is_none());
+
+        std::fs::write(daily.join(format!("{local}-2.md")), "# day part 2\n").unwrap();
+        let notes = dropped_turns_note(&db, &[stamp.to_string()]).unwrap();
+        assert_eq!(notes, format!("daily/{local}-2.md"));
+    }
+
+    /// A conversation long enough to overflow a window is exactly the one that can have
+    /// started yesterday, so every day it spans has to be named rather than just one.
+    #[test]
+    fn turns_from_several_days_name_every_note_they_are_in() {
+        let (db, root) = fixture("dropped-days");
+        ensure(&db).unwrap();
+        let (today, _) = db.local_now();
+        journal_exchange(&db, "HALCY", "q", "a").unwrap();
+        // A note for a day this fixture did not live through, written directly.
+        std::fs::write(root.join("daily/2026-01-02.md"), "# 2026-01-02\n").unwrap();
+
+        let stamps = vec![
+            "2026-01-02 23:58:00".to_string(),
+            format!("{today} 00:02:00"),
+            format!("{today} 00:03:00"),
+        ];
+        let notes = dropped_turns_note(&db, &stamps).unwrap();
+        assert!(notes.contains("daily/2026-01-02.md"), "{notes}");
+        assert!(notes.contains(&format!("daily/{today}.md")), "{notes}");
+    }
+
+    /// Pointing at a file that is not there is worse than saying only that the turns did
+    /// not fit, so each of the three ways there is nothing to point at gives `None`.
+    #[test]
+    fn nothing_is_pointed_at_when_there_is_nothing_there() {
+        let (db, _root) = fixture("dropped-none");
+        ensure(&db).unwrap();
+        let (today, _) = db.local_now();
+
+        // No day note written yet.
+        assert!(dropped_turns_note(&db, &[format!("{today} 09:00:00")]).is_none());
+
+        journal_exchange(&db, "HALCY", "q", "a").unwrap();
+        // A date with no note of its own.
+        assert!(dropped_turns_note(&db, &["2019-05-05 09:00:00".to_string()]).is_none());
+        // Something that is not a timestamp at all is skipped, not guessed at.
+        assert!(dropped_turns_note(&db, &["nonsense".to_string()]).is_none());
+
+        // Journalling off: there is no readable copy to promise.
+        db.set_setting(JOURNAL_SETTING, &serde_json::json!(false))
+            .unwrap();
+        assert!(dropped_turns_note(&db, &[format!("{today} 09:00:00")]).is_none());
     }
 
     /// The point of the feature: an ordinary exchange ends up as markdown in a folder the
@@ -947,6 +1893,8 @@ mod tests {
         let (db, root) = fixture("prime");
         ensure(&db).unwrap();
         std::fs::write(root.join("profile.md"), "# Profile\n\nPrefers helix.\n").unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(block.contains("MEMORY VAULT"));
@@ -978,13 +1926,16 @@ mod tests {
         ensure(&db).unwrap();
         assert_eq!(
             primed_notes(&db),
-            vec!["INDEX.md", "profile.md", "machine.md"]
+            vec!["INDEX.md", "profile.md", "machine.md", "goals.md"]
         );
 
         // A note the operator deleted is a note that did not load, so it must not be
         // claimed as part of the answer.
         std::fs::remove_file(root.join("machine.md")).unwrap();
-        assert_eq!(primed_notes(&db), vec!["INDEX.md", "profile.md"]);
+        assert_eq!(
+            primed_notes(&db),
+            vec!["INDEX.md", "profile.md", "goals.md"]
+        );
     }
 
     #[test]
@@ -992,6 +1943,8 @@ mod tests {
         let (db, root) = fixture("oversize");
         ensure(&db).unwrap();
         std::fs::write(root.join("profile.md"), "x".repeat(MAX_PRIMED_BYTES * 2)).unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(
@@ -1015,6 +1968,8 @@ mod tests {
         );
         assert!(!note.is_char_boundary(MAX_PRIMED_BYTES));
         std::fs::write(root.join("profile.md"), note).unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "profile.md").unwrap();
 
         let block = prime(&db);
         assert!(block.contains("note truncated"));
@@ -1064,6 +2019,8 @@ mod tests {
         ensure(&db).unwrap();
         // An older vault, created before memories.md was part of the starter index.
         std::fs::write(root.join("INDEX.md"), "# Index\n\n- [[profile]]\n").unwrap();
+        // Written by hand, which is an edit from outside the app; the operator keeps it.
+        seal::accept(&db, "INDEX.md").unwrap();
 
         remember(&db, "the laptop is called tycho").unwrap();
         let index = std::fs::read_to_string(root.join("INDEX.md")).unwrap();
@@ -1092,6 +2049,27 @@ mod tests {
 
         let good = resolve_note(&db, "projects/aether1.md").unwrap();
         assert!(good.starts_with(&root));
+    }
+
+    /// A note name means the same thing on every machine the vault is carried to.
+    ///
+    /// Found by review on #323. The shape check split the name on `/` alone, so
+    /// `..\outside.md` was one ordinary-looking component on Linux and a step out of the
+    /// vault on Windows, where `Path::join` reads `\` as a separator -- and #323 had just
+    /// removed the canonical containment check that used to catch it on the way past. The
+    /// same name must be refused on both, because the operator's vault moves between his
+    /// desktop and his laptops and a note cannot resolve differently on each.
+    #[test]
+    fn a_backslash_is_a_separator_too() {
+        let (db, _root) = fixture("backslash");
+        for bad in [
+            "..\\outside.md",
+            "notes\\..\\..\\outside.md",
+            "\\\\server\\share\\outside.md",
+            "C:outside.md",
+        ] {
+            assert!(resolve_note(&db, bad).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]
@@ -1201,7 +2179,7 @@ mod tests {
         let (db, root) = fixture("archive");
         ensure(&db).unwrap();
         std::fs::write(root.join("projects/sourdough.md"), "# Sourdough\n").unwrap();
-        link_from_index(&root, "sourdough", "the starter");
+        link_from_index(&db, &root, "sourdough", "the starter");
 
         let destination = archive(&db, "projects/sourdough.md").unwrap();
         assert_eq!(destination, "archive/projects/sourdough.md");

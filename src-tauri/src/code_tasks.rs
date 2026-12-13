@@ -29,15 +29,9 @@
 // on the conversation it opened on yesterday. Nothing is rewritten, and a database that goes
 // back to an older build still shows that conversation where it always was.
 //
-// **What a task does not hold yet: the engine's own session.** `code_engine` runs a pinned
-// engine inside the sandbox, and that engine keeps conversations of its own -- so the obvious
-// next field is the engine session each task continues. It is not here because there is no
-// honest way to fill it yet. The engine mints its own session ids and refuses one it did not
-// mint ("Session not found"), `--continue` continues whichever session ran last in the state
-// directory rather than this task's, and the state directory cannot be made per task because
-// the provider package it holds is 63 MB of it. The one place the id does appear is on every
-// event of `--format json`, which is also what a tool-activity rail would be built from; that
-// is where this field belongs, and it waits for that work rather than being guessed at here.
+// OpenCode mints its own session id. It is captured from its structured events and kept here,
+// alongside the task. Never derive it from a task id or use `--continue`: that would resume
+// whichever task happened to run last.
 //
 // **Why there is no "running" state.** A task is running while a question is in flight, which
 // is a fact about this instant and not about the task. Stored, it survives a crash as a lie:
@@ -93,6 +87,22 @@ pub struct Task {
     pub state: State,
     #[serde(default)]
     pub pinned: bool,
+    /// OpenCode's own minted session, captured from a completed structured run.
+    #[serde(default)]
+    pub engine_session: Option<String>,
+    /// The checkpoint made before this task's latest engine run.
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    /// What kind of work this is -- one of `seats::Kind::work`, by key -- or none.
+    ///
+    /// Step B of the seat design: the kind is what picks the model, through the seat table,
+    /// so that a task marked `review` runs on whatever is earmarked for reviewing. None is the
+    /// default and means exactly what every task meant before this field existed: the coding
+    /// model the panel already uses. Stored as the key rather than as `seats::Kind`, because a
+    /// settings row is a text blob an operator can edit and one bad value should cost that
+    /// task its kind, not the whole list its parse -- see `all`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Task {
@@ -103,6 +113,9 @@ impl Task {
             title: String::new(),
             state: State::Open,
             pinned: false,
+            engine_session: None,
+            checkpoint: None,
+            kind: None,
         }
     }
 
@@ -148,6 +161,30 @@ pub fn all(db: &MemoryDb) -> Vec<Task> {
         if !valid_id(&task.id) || kept.iter().any(|seen| seen.id == task.id) {
             continue;
         }
+        let mut task = task;
+        if task.engine_session.as_deref().is_some_and(|id| {
+            !valid_engine_session(id)
+                || kept
+                    .iter()
+                    .any(|seen| seen.engine_session.as_deref() == Some(id))
+        }) {
+            task.engine_session = None;
+        }
+        if task
+            .checkpoint
+            .as_deref()
+            .is_some_and(|refname| !valid_checkpoint(refname))
+        {
+            task.checkpoint = None;
+        }
+        // A kind that is not one of the five is dropped rather than carried, the same way an
+        // id that is not a job is dropped from the seat table's own row: it would pick no
+        // model, and showing it would claim a kind that nothing honours.
+        task.kind = task
+            .kind
+            .as_deref()
+            .and_then(work_kind)
+            .map(|kind| kind.key().to_string());
         has_main |= task.id == MAIN;
         kept.push(task);
         if kept.len() >= MAX_TASKS {
@@ -220,6 +257,9 @@ pub fn create(db: &MemoryDb, title: &str) -> Result<Task, String> {
         title,
         state: State::Open,
         pinned: false,
+        engine_session: None,
+        checkpoint: None,
+        kind: None,
     };
     tasks.insert(0, task.clone());
     store(db, &tasks)?;
@@ -277,6 +317,158 @@ pub fn set_state(db: &MemoryDb, id: &str, state: State) -> Result<Task, String> 
 /// Pins a task to the top of the list, or unpins it.
 pub fn set_pinned(db: &MemoryDb, id: &str, pinned: bool) -> Result<Task, String> {
     edit(db, id, |task| task.pinned = pinned)
+}
+
+/// Remember only an ID emitted by the engine for the task that initiated the run.
+pub fn set_engine_session(db: &MemoryDb, id: &str, session: &str) -> Result<Task, String> {
+    if !valid_engine_session(session) {
+        return Err("the engine returned an invalid session id; the task was not linked".into());
+    }
+    let tasks = all(db);
+    if tasks
+        .iter()
+        .any(|task| task.id != id && task.engine_session.as_deref() == Some(session))
+    {
+        return Err(
+            "the engine session already belongs to another task; the task was not linked".into(),
+        );
+    }
+    edit(db, id, |task| {
+        task.engine_session = Some(session.to_string())
+    })
+}
+
+pub fn set_checkpoint(db: &MemoryDb, id: &str, reference: Option<&str>) -> Result<Task, String> {
+    if let Some(reference) = reference {
+        if !valid_checkpoint(reference) {
+            return Err("the checkpoint reference is invalid".into());
+        }
+    }
+    edit(db, id, |task| {
+        task.checkpoint = reference.map(str::to_string)
+    })
+}
+
+/// The kind a key names, if a task may be that kind. One place decides, so a stored row, an
+/// HTTP request and a Tauri call all mean the same thing by "review".
+pub fn work_kind(key: &str) -> Option<crate::llm::seats::Kind> {
+    crate::llm::seats::Kind::from_key(key).filter(|kind| kind.is_work())
+}
+
+/// Says what kind of work a task is, or clears it when `kind` is None or empty.
+///
+/// A kind that is not one of the five is refused with the five named, rather than stored and
+/// quietly ignored: the operator chose it because they wanted it to pick a model.
+pub fn set_kind(db: &MemoryDb, id: &str, kind: Option<&str>) -> Result<Task, String> {
+    let kind = match kind.map(str::trim).filter(|kind| !kind.is_empty()) {
+        None => None,
+        Some(key) => Some(
+            work_kind(key)
+                .ok_or_else(|| {
+                    let offered: Vec<&str> = crate::llm::seats::Kind::work()
+                        .iter()
+                        .map(|kind| kind.key())
+                        .collect();
+                    format!("a task can be {} -- not \"{key}\"", offered.join(", "))
+                })?
+                .key()
+                .to_string(),
+        ),
+    };
+    edit(db, id, |task| task.kind = kind.clone())
+}
+
+/// The model a task runs on, and why, in a shape the panel can show before anything is
+/// asked and the turn paths can use when it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskModel {
+    /// The model the next turn in this task goes to.
+    pub model: String,
+    /// The task's kind, by key, when it has one.
+    pub kind: Option<String>,
+    /// True when `model` is the one earmarked for that kind, rather than the coding model.
+    pub from_seat: bool,
+    /// One sentence when the kind wanted something it did not get, so a pick that could not
+    /// be honoured is said rather than silently replaced.
+    pub note: Option<String>,
+}
+
+/// Which model a task's next turn goes to.
+///
+/// Pure, so every branch is tested with no model server. `earmarked` is what the seat table
+/// holds for the task's kind, `installed` the models on the server the turn will be put to,
+/// and `fallback` the coding model the panel has always used.
+///
+/// **A pick is used only when the server has it.** The seat table does not validate a pick
+/// against what is installed -- an unreachable preference falls back to the behaviour that
+/// shipped -- so this is where that fallback happens, and it says so. Sending a name the
+/// server does not have would fail the turn with the server's own error, about a model the
+/// operator may have forgotten they earmarked; running the coding model instead and saying
+/// why keeps the work moving and leaves the reason on screen.
+pub fn choose_model(
+    task: &Task,
+    earmarked: &str,
+    installed: &[String],
+    fallback: &str,
+) -> TaskModel {
+    let Some(kind) = task.kind.as_deref().and_then(work_kind) else {
+        return TaskModel {
+            model: fallback.to_string(),
+            kind: None,
+            from_seat: false,
+            note: None,
+        };
+    };
+    let label = kind.label().to_lowercase();
+    let earmarked = earmarked.trim();
+    let (model, from_seat, note) = if earmarked.is_empty() {
+        (
+            fallback.to_string(),
+            false,
+            Some(format!(
+                "Nothing is earmarked for {label} yet, so this uses the coding model. Choose one \
+                 under The Brain, in Which model does which job."
+            )),
+        )
+    } else if installed.iter().any(|name| name == earmarked) {
+        (earmarked.to_string(), true, None)
+    } else {
+        (
+            fallback.to_string(),
+            false,
+            Some(format!(
+                "{earmarked} is earmarked for {label}, but the model server does not have it, \
+                 so this uses {fallback} instead."
+            )),
+        )
+    };
+    TaskModel {
+        model,
+        kind: Some(kind.key().to_string()),
+        from_seat,
+        note,
+    }
+}
+
+fn valid_checkpoint(reference: &str) -> bool {
+    let Some(stamp) = reference.strip_prefix("refs/aether1/checkpoints/") else {
+        return false;
+    };
+    if stamp.len() == 12 {
+        return stamp.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    stamp.len() == 31
+        && stamp.as_bytes()[20] == b'-'
+        && stamp[..20].bytes().all(|byte| byte.is_ascii_digit())
+        && stamp[21..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn valid_engine_session(session: &str) -> bool {
+    session.starts_with("ses_")
+        && session.len() <= 128
+        && session
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn edit(db: &MemoryDb, id: &str, change: impl Fn(&mut Task)) -> Result<Task, String> {
@@ -340,6 +532,11 @@ pub struct Listed {
     pub last: String,
     /// True for the one the panel should open on.
     pub current: bool,
+    pub checkpoint: Option<String>,
+    /// The task's kind by key, and what to call it, so the list can show it without a second
+    /// table of labels in the frontend that could drift from `seats::Kind::label`.
+    pub kind: Option<String>,
+    pub kind_label: Option<String>,
 }
 
 /// The whole list, ready to draw: pinned first, then open, then finished, each group newest
@@ -368,6 +565,13 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
                 named,
                 state: task.state,
                 pinned: task.pinned,
+                checkpoint: task.checkpoint.clone(),
+                kind: task.kind.clone(),
+                kind_label: task
+                    .kind
+                    .as_deref()
+                    .and_then(work_kind)
+                    .map(|kind| kind.label().to_string()),
                 messages: messages.len() as u32,
                 last: messages
                     .last()
@@ -466,6 +670,59 @@ mod tests {
         assert_eq!(current(&db).id, MAIN);
         let task = create(&db, "fix the build").unwrap();
         assert_eq!(current(&db).id, task.id);
+    }
+
+    #[test]
+    fn engine_sessions_stay_with_their_tasks() {
+        let db = db();
+        let first = create(&db, "first").unwrap();
+        let second = create(&db, "second").unwrap();
+        set_engine_session(&db, &first.id, "ses_first").unwrap();
+        set_engine_session(&db, &second.id, "ses_second").unwrap();
+        assert_eq!(
+            resolve(&db, Some(&first.id))
+                .unwrap()
+                .engine_session
+                .as_deref(),
+            Some("ses_first")
+        );
+        assert_eq!(
+            resolve(&db, Some(&second.id))
+                .unwrap()
+                .engine_session
+                .as_deref(),
+            Some("ses_second")
+        );
+        assert!(set_engine_session(&db, &second.id, "ses_first").is_err());
+        assert!(set_engine_session(&db, &second.id, "../../other").is_err());
+    }
+
+    #[test]
+    fn checkpoint_reference_survives_task_reload() {
+        let db = db();
+        let task = create(&db, "restore me").unwrap();
+        let reference = "refs/aether1/checkpoints/001795689600";
+        set_checkpoint(&db, &task.id, Some(reference)).unwrap();
+        assert_eq!(
+            resolve(&db, Some(&task.id)).unwrap().checkpoint.as_deref(),
+            Some(reference)
+        );
+        assert_eq!(
+            listed(&db)
+                .iter()
+                .find(|row| row.id == task.id)
+                .unwrap()
+                .checkpoint
+                .as_deref(),
+            Some(reference)
+        );
+        assert!(set_checkpoint(&db, &task.id, Some("refs/heads/main")).is_err());
+        let current = "refs/aether1/checkpoints/01798600000000000000-0000000042";
+        set_checkpoint(&db, &task.id, Some(current)).unwrap();
+        assert_eq!(
+            resolve(&db, Some(&task.id)).unwrap().checkpoint.as_deref(),
+            Some(current)
+        );
     }
 
     #[test]
@@ -628,5 +885,166 @@ mod tests {
         assert!(!valid_id("../default"));
         assert!(!valid_id("a/b"));
         assert!(!valid_id(&"t".repeat(33)));
+    }
+
+    /// Step B: a task can be given a kind, the kind survives a reload, and clearing it puts
+    /// the task back to meaning what every task meant before kinds existed.
+    #[test]
+    fn a_task_can_be_given_a_kind_and_have_it_taken_away() {
+        let db = db();
+        let task = create(&db, "look over the parser").unwrap();
+        assert_eq!(
+            task.kind, None,
+            "a new task has no kind until it is given one"
+        );
+
+        let marked = set_kind(&db, &task.id, Some("  Review ")).unwrap();
+        assert_eq!(marked.kind.as_deref(), Some("review"), "stored by its key");
+        let row = listed(&db)
+            .into_iter()
+            .find(|row| row.id == task.id)
+            .unwrap();
+        assert_eq!(row.kind.as_deref(), Some("review"));
+        assert_eq!(row.kind_label.as_deref(), Some("Reviewing a change"));
+
+        set_kind(&db, &task.id, Some("")).unwrap();
+        assert_eq!(resolve(&db, Some(&task.id)).unwrap().kind, None);
+        set_kind(&db, &task.id, Some("plan")).unwrap();
+        set_kind(&db, &task.id, None).unwrap();
+        assert_eq!(resolve(&db, Some(&task.id)).unwrap().kind, None);
+    }
+
+    /// A kind that is not a piece of coding work is refused with the five named, and nothing
+    /// is written on the way to refusing.
+    #[test]
+    fn a_task_cannot_be_a_job_that_is_not_coding_work() {
+        let db = db();
+        let task = create(&db, "").unwrap();
+        for wrong in ["transcribe", "judge", "describe-image", "deploy"] {
+            let refused = set_kind(&db, &task.id, Some(wrong))
+                .expect_err(&format!("{wrong} is not a kind of task"));
+            assert!(
+                refused.contains("review") && refused.contains(wrong),
+                "names what it can be and what was asked, got: {refused}"
+            );
+        }
+        assert_eq!(resolve(&db, Some(&task.id)).unwrap().kind, None);
+    }
+
+    /// The row is a text blob an operator can edit, so a kind that picks nothing is dropped
+    /// from that task alone -- the list and the task's other fields survive it.
+    #[test]
+    fn a_hand_edited_kind_costs_that_task_its_kind_and_nothing_else() {
+        let db = db();
+        db.set_setting(
+            SETTING,
+            &Value::String(
+                r#"[{"id":"t1","title":"one","kind":"judge"},{"id":"t2","title":"two","kind":"plan"}]"#
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        let tasks = all(&db);
+        let one = tasks.iter().find(|task| task.id == "t1").unwrap();
+        assert_eq!(one.kind, None, "the judge is not a kind of task");
+        assert_eq!(one.title, "one", "and the rest of the task is kept");
+        let two = tasks.iter().find(|task| task.id == "t2").unwrap();
+        assert_eq!(two.kind.as_deref(), Some("plan"));
+    }
+
+    /// A row written before kinds existed reads as tasks with no kind, and a task with no kind
+    /// is written back without the field, so an older build reading it sees what it wrote.
+    #[test]
+    fn a_row_from_before_kinds_reads_and_writes_the_same() {
+        let db = db();
+        db.set_setting(
+            SETTING,
+            &Value::String(r#"[{"id":"t1","title":"old work"}]"#.to_string()),
+        )
+        .unwrap();
+        let task = resolve(&db, Some("t1")).unwrap();
+        assert_eq!(task.kind, None);
+        rename(&db, "t1", "older work").unwrap();
+        let raw = db.get_setting_string(SETTING, "");
+        assert!(
+            !raw.contains("kind"),
+            "no kind written for a task without one: {raw}"
+        );
+    }
+
+    fn with_kind(kind: Option<&str>) -> Task {
+        let mut task = Task::main();
+        task.kind = kind.map(str::to_string);
+        task
+    }
+
+    fn installed(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// No kind: the coding model, with nothing to say. This is every task that exists today.
+    #[test]
+    fn a_task_with_no_kind_runs_on_the_coding_model() {
+        let chosen = choose_model(
+            &with_kind(None),
+            "qwen2.5-coder:14b",
+            &installed(&["qwen2.5-coder:14b", "qwen2.5-coder:7b"]),
+            "qwen2.5-coder:7b",
+        );
+        assert_eq!(chosen.model, "qwen2.5-coder:7b");
+        assert!(!chosen.from_seat);
+        assert_eq!(chosen.kind, None);
+        assert_eq!(chosen.note, None);
+    }
+
+    /// The point of step B: the kind picks the earmarked model when the server has it.
+    #[test]
+    fn a_kind_runs_on_the_model_earmarked_for_it() {
+        let chosen = choose_model(
+            &with_kind(Some("review")),
+            "qwen2.5-coder:14b",
+            &installed(&["qwen2.5-coder:7b", "qwen2.5-coder:14b"]),
+            "qwen2.5-coder:7b",
+        );
+        assert_eq!(chosen.model, "qwen2.5-coder:14b");
+        assert!(chosen.from_seat);
+        assert_eq!(chosen.kind.as_deref(), Some("review"));
+        assert_eq!(chosen.note, None);
+    }
+
+    /// A kind with nothing earmarked runs on the coding model, and says how to change that.
+    #[test]
+    fn a_kind_with_nothing_earmarked_says_so() {
+        let chosen = choose_model(
+            &with_kind(Some("plan")),
+            "  ",
+            &installed(&["qwen2.5-coder:7b"]),
+            "qwen2.5-coder:7b",
+        );
+        assert_eq!(chosen.model, "qwen2.5-coder:7b");
+        assert!(!chosen.from_seat);
+        let note = chosen.note.expect("an unset seat is said, not hidden");
+        assert!(note.contains("planning a piece of work"), "got: {note}");
+    }
+
+    /// A pick the server does not have is not sent: the coding model runs, and the reason is
+    /// on screen with the name of what was earmarked.
+    #[test]
+    fn a_pick_the_server_does_not_have_falls_back_and_says_why() {
+        let chosen = choose_model(
+            &with_kind(Some("write-code")),
+            "deepseek-coder:33b",
+            &installed(&["qwen2.5-coder:7b"]),
+            "qwen2.5-coder:7b",
+        );
+        assert_eq!(chosen.model, "qwen2.5-coder:7b");
+        assert!(!chosen.from_seat);
+        let note = chosen
+            .note
+            .expect("a pick that could not be honoured is said");
+        assert!(
+            note.contains("deepseek-coder:33b") && note.contains("qwen2.5-coder:7b"),
+            "names what was wanted and what ran instead, got: {note}"
+        );
     }
 }

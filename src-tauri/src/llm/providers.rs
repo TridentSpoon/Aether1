@@ -257,6 +257,12 @@ pub enum Exchange {
     },
     /// What those calls returned, in the same order.
     Returned(Vec<CallResult>),
+    /// An answer the program sent back, and why: the model's own words as one assistant
+    /// turn, then the program's reason as one user turn. This is how a native turn that has
+    /// already been round a tool can be asked to try again -- the reason cannot go where the
+    /// text protocol puts it, in the prompt, because the prompt sits *before* the tool
+    /// rounds it would be about. See `tools::sources::uncited_notice`.
+    Retold { answer: String, notice: String },
 }
 
 fn role_for(sender: &str, model_role: &str) -> String {
@@ -271,7 +277,8 @@ fn role_for(sender: &str, model_role: &str) -> String {
 /// wrong, short of pasting a wall of JSON into the chat.
 const MAX_ERROR_BODY: usize = 600;
 
-/// Turns a non-2xx response into an error that carries what the provider actually said.
+/// Turns a non-2xx response into an error that carries what the provider actually said,
+/// and notes what its headers said about the allowance it was spent from.
 ///
 /// Every request here is built with `http_status_as_error(false)` so a 400 arrives as a
 /// response with a readable body rather than as a bare status code. That body is the whole
@@ -279,10 +286,18 @@ const MAX_ERROR_BODY: usize = 600;
 /// body attached says `messages: roles must alternate between "user" and "assistant"`, or
 /// names the model that does not exist, or the max_tokens that is too high for it. The
 /// status stays in the string too, because `explain_failure` matches on it.
+///
+/// The provider is taken for the reading, and the reading is taken here rather than at each
+/// of the thirteen call sites because this is the one funnel every response passes through
+/// -- including the refusals. A 429 is the single most informative response the ledger ever
+/// sees, since it carries `retry-after`, and it is exactly the one that would be missed by
+/// metering only the replies that worked. See `ledger`.
 fn checked(
+    provider: Provider,
     response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
     let mut response = response.map_err(|e| e.to_string())?;
+    note_headroom(provider, response.headers());
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -301,6 +316,28 @@ fn checked(
         shown.push_str("...");
     }
     Err(format!("http status: {} -- {shown}", status.as_u16()))
+}
+
+/// Hands one response's rate-limit headers to the ledger.
+///
+/// Best-effort throughout: a header that is not valid UTF-8, a provider that sends none of
+/// them, and a lock that cannot be taken all end the same way, with nothing written and the
+/// turn proceeding. Nothing about a reply may depend on whether its own metering worked.
+fn note_headroom(provider: Provider, headers: &ureq::http::HeaderMap) {
+    let now = super::ledger::now();
+    let reading = super::ledger::reading_from(
+        provider,
+        |name| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        },
+        now,
+    );
+    if let Some(reading) = reading {
+        super::ledger::note(provider, reading, now);
+    }
 }
 
 // ------------------------------------------------------------- stream plumbing
@@ -1000,6 +1037,10 @@ fn ollama_payload(
                     });
                 }
             }
+            Exchange::Retold { answer, notice } => {
+                messages.push(OllamaMessage::plain("assistant", answer.clone()));
+                messages.push(OllamaMessage::plain("user", notice.clone()));
+            }
         }
     }
 
@@ -1036,6 +1077,51 @@ fn ollama_payload(
 
 fn ollama_url(endpoint: &str) -> String {
     format!("{}/api/chat", endpoint.trim_end_matches('/'))
+}
+
+/// One request to `/api/chat`, with the same bargain `openai_send` makes for `tools`.
+///
+/// `/api/show` capabilities are how this path is *supposed* to learn whether a model can
+/// take a tool list, and against Ollama itself that works. It is not the only thing that
+/// answers on this shape: an `/api/chat`-compatible server that has no `/api/show`, or has
+/// one that overstates the model, used to end the turn with nothing -- the request was
+/// refused for carrying `tools` and there was no second attempt. A harness that writes a
+/// whole model off because the server would not carry one field is the failure this
+/// exists to prevent, so the field is dropped, the refusal is remembered per
+/// endpoint+model exactly as the OpenAI-shaped path remembers it, and the turn carries on
+/// over the fenced text protocol instead.
+fn ollama_send(
+    endpoint: &str,
+    timeout: std::time::Duration,
+    payload: &mut OllamaChatRequest,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    /* The memo is consulted here as well as by `native_tools_for`, and not only as a
+    belt. Everything above this line can rebuild the payload after the decision was
+    taken -- the retry that drops streaming does exactly that -- and a rebuilt payload
+    carries a tool list the server has already refused. One request, wasted, at the
+    heaviest size the body ever reaches. */
+    if payload.tools.is_some() && refused_tools(endpoint, &payload.model) {
+        payload.tools = None;
+    }
+    let once = |payload: &OllamaChatRequest| {
+        checked(
+            Provider::Ollama,
+            crate::net::post(&ollama_url(endpoint), "the model was not asked")?
+                .config()
+                .timeout_global(Some(timeout))
+                .http_status_as_error(false)
+                .build()
+                .send_json(payload),
+        )
+    };
+    match once(payload) {
+        Err(refusal) if payload.tools.is_some() && refused_the_tools_field(&refusal) => {
+            remember_tool_refusal(endpoint, &payload.model);
+            payload.tools = None;
+            once(payload)
+        }
+        other => other,
+    }
 }
 
 /// The context size to ask for: the smallest of what the model was built with, what
@@ -1096,22 +1182,11 @@ pub fn call_ollama(endpoint: &str, model: &str, ctx: &ChatContext) -> Result<Com
     // Ollama on loopback or on the LAN is what local-only mode exists to keep working,
     // and the gate judges that by the endpoint rather than by the provider's name: an
     // `endpoint` pointing at a rented box is outbound traffic whatever it is running.
-    let response: OllamaResponse = checked(
-        crate::net::post(&ollama_url(endpoint), "the model was not asked")?
-            .config()
-            .timeout_global(Some(CALL_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .send_json(ollama_payload(
-                model,
-                ctx,
-                false,
-                ollama_facts(endpoint, model),
-            )),
-    )?
-    .into_body()
-    .read_json()
-    .map_err(|e| e.to_string())?;
+    let mut payload = ollama_payload(model, ctx, false, ollama_facts(endpoint, model));
+    let response: OllamaResponse = ollama_send(endpoint, CALL_TIMEOUT, &mut payload)?
+        .into_body()
+        .read_json()
+        .map_err(|e| e.to_string())?;
 
     // Through a relay even with nowhere to stream to: a model that writes `<think>` into
     // its answer does it on the blocking path too, and the two paths must not disagree
@@ -1130,19 +1205,8 @@ pub fn stream_ollama(
     ctx: &ChatContext,
     relay: &mut Relay,
 ) -> Result<Completion, String> {
-    let response = checked(
-        crate::net::post(&ollama_url(endpoint), "the model was not asked")?
-            .config()
-            .timeout_global(Some(STREAM_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .send_json(ollama_payload(
-                model,
-                ctx,
-                true,
-                ollama_facts(endpoint, model),
-            )),
-    )?;
+    let mut payload = ollama_payload(model, ctx, true, ollama_facts(endpoint, model));
+    let response = ollama_send(endpoint, STREAM_TIMEOUT, &mut payload)?;
 
     let mut usage = None;
     let mut calls: Vec<NativeCall> = Vec::new();
@@ -1375,6 +1439,21 @@ pub struct LocalCapability {
     /// "Q4_K_M" and friends. Together with the parameter size this is most of what decides
     /// whether a reply will be fast and shallow or slow and careful.
     pub quantization: Option<String>,
+    /// The window AETHER1 will actually ask this server for, which is rarely the one
+    /// above.
+    ///
+    /// Without it the panel showed `context_tokens` alone and was read as a statement
+    /// about how the app is running -- an operator on an Intel iGPU saw "256k" beside a
+    /// machine at 94% memory and concluded, reasonably and wrongly, that AETHER1 had
+    /// opened a quarter-million-token window on a laptop. What it had opened was 16,384:
+    /// `local_context_window` clamps the model's own figure to the ceiling and then to
+    /// what `fit` says this machine has room for. Both numbers are worth showing; only
+    /// one of them is a fact about this turn.
+    ///
+    /// `None` when the model's size is not known well enough to size a window, which is
+    /// the same condition that leaves `local_context_window` clamping on the first two
+    /// terms alone.
+    pub window_tokens: Option<u64>,
 }
 
 impl LocalCapability {
@@ -1411,10 +1490,135 @@ pub fn ollama_capability(endpoint: &str, model: &str) -> Option<LocalCapability>
             .and_then(|d| d.get("quantization_level"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        // Filled in below, deliberately after the emptiness test: it is derived rather
+        // than reported, so a server that said nothing must not be made to look like a
+        // server that said one thing.
+        window_tokens: None,
     };
 
     // Nothing known is not the same as a model with no properties; say so with None.
-    (!capability.is_empty()).then_some(capability)
+    if capability.is_empty() {
+        return None;
+    }
+    /* The same reader as the request uses, off the same cached probe, for the reason
+    stated all over this file: two readers of one fact are two answers waiting to
+    disagree, and a panel that disagreed with the request would be worse than a panel
+    that said nothing. */
+    let facts = ollama_facts(endpoint, model);
+    Some(LocalCapability {
+        window_tokens: Some(local_context_window(
+            facts.context_tokens,
+            local_context_room(facts),
+        )),
+        ..capability
+    })
+}
+
+/// Asks LM Studio how big a window it has actually opened for the model it has loaded.
+///
+/// This exists because `window_tokens` was `None` for every provider except Ollama, and the
+/// consequence was not cosmetic: the conversation budget needs a window, and without one the
+/// turn fell back to `HISTORY_ROWS_BLIND` -- eight stored messages, four exchanges, for ever,
+/// whatever the server could have held. Driven against a stub server on 2026-12-12: the
+/// twelfth question in a session went out with the first seven exchanges missing.
+///
+/// The OpenAI-compatible surface that `endpoint` points at cannot answer the question --
+/// `/v1/models` carries an id and nothing else, which is what `loaded_models` says in its
+/// own header. LM Studio's native REST API can, on `/api/v0/models`, and it is a measured
+/// fact rather than a table of guesses: `loaded_context_length` is the window the server has
+/// opened right now, and `max_context_length` the most that model could be given.
+///
+/// Unlike Ollama, AETHER1 does not *choose* this window -- there is no `num_ctx` to send on
+/// the OpenAI shape, so the server's figure is the truth and this must not raise it to
+/// `LOCAL_CTX_FLOOR` the way `local_context_window` does for a figure AETHER1 asks for. It is
+/// clamped down to `LOCAL_CTX_CEILING` and never up: sending less conversation than the
+/// server could hold costs some memory of the conversation, and sending more costs the whole
+/// turn.
+pub fn lmstudio_capability(endpoint: &str, model: &str) -> Option<LocalCapability> {
+    lmstudio_capability_of(&lmstudio_models(endpoint)?, model)
+}
+
+/// The reading half of `lmstudio_capability`, kept a free function over the server's answer
+/// so the shape is testable on a machine with no LM Studio on it.
+fn lmstudio_capability_of(body: &serde_json::Value, model: &str) -> Option<LocalCapability> {
+    let entry = body
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model))?;
+    let read = |key: &str| entry.get(key).and_then(|v| v.as_u64()).filter(|n| *n > 0);
+    let max = read("max_context_length");
+    // The opened window first, the model's own ceiling only as a fallback: a model that is
+    // listed but not loaded has no opened window, and its maximum is the honest answer about
+    // what it would be given.
+    let window = read("loaded_context_length").or(max)?;
+    Some(LocalCapability {
+        context_tokens: max,
+        parameter_size: None,
+        quantization: entry
+            .get("quantization")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        window_tokens: Some(window.min(LOCAL_CTX_CEILING)),
+    })
+}
+
+/// LM Studio's own model list, which lives beside the OpenAI-compatible one rather than in it.
+///
+/// The stored endpoint ends in `/v1` because that is what the chat requests need, so the
+/// native API is reached by stepping back out of it.
+fn lmstudio_models(endpoint: &str) -> Option<serde_json::Value> {
+    let root = endpoint
+        .trim_end_matches('/')
+        .trim_end_matches("/v1")
+        .trim_end_matches('/');
+    let url = format!("{root}/api/v0/models");
+    crate::net::get(&url, "the model was not asked")
+        .ok()?
+        .config()
+        .timeout_global(Some(std::time::Duration::from_millis(2500)))
+        .build()
+        .call()
+        .ok()?
+        .into_body()
+        .read_json()
+        .ok()
+}
+
+/// The window to assume for a cloud model that cannot be asked how big its own is.
+///
+/// Deliberately the same number as the ceiling AETHER1 opens locally, and deliberately not a
+/// table of per-model figures. Neither Anthropic's nor OpenAI's models endpoint reports a
+/// context length, so a table would be a list of remembered numbers going stale in the
+/// binary -- and a wrong one in the *large* direction costs the whole turn, because the
+/// request is refused for being too long.
+///
+/// So this is a floor and the comment should be read as one: the providers it is claimed for
+/// are at least this big -- Claude's models are 200K
+/// (<https://docs.claude.com/en/docs/about-claude/models/overview>), OpenAI's current line is
+/// 128K upward, Gemini's 1M -- and until an operator can state the real one, AETHER1 does not
+/// send a cloud model more conversation than it would send a local one.
+///
+/// Two providers are deliberately left out, both for the same reason: a window claimed too
+/// large is not a smaller memory but a refused turn. `Gateway` forwards to anything, so
+/// nothing here could be true of it. `Groq` hosts whatever its catalogue holds at the time,
+/// some of it with an 8K window, and this cannot tell which -- so a Groq turn keeps the blind
+/// path, which now says that is what it is doing rather than saying nothing. Determining it
+/// per model, from the provider's own answer, is the fix that would include them both.
+pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_CEILING;
+
+/// The window for a provider that does not answer a probe. See `CLOUD_CTX_ASSUMED`.
+pub fn declared_window(provider: Provider) -> Option<u64> {
+    match provider {
+        Provider::Anthropic | Provider::OpenAi | Provider::Gemini => Some(CLOUD_CTX_ASSUMED),
+        // Not unknown by accident: a gateway's window is a property of whatever is behind it,
+        // and Groq's of whichever model in its catalogue was named. See `CLOUD_CTX_ASSUMED`.
+        Provider::Gateway | Provider::Groq => None,
+        // Probed rather than assumed -- `ollama_capability`, `lmstudio_capability`.
+        Provider::Ollama | Provider::LmStudio => None,
+        // Never leaves the process.
+        Provider::Offline => None,
+    }
 }
 
 /// What a local model can be asked to do, as its own server describes it.
@@ -1554,7 +1758,7 @@ pub fn forget_local_facts() {
     if let Ok(mut cache) = LOCAL_FACTS.lock() {
         cache.clear();
     }
-    if let Ok(mut seen) = NO_NATIVE_TOOLS.lock() {
+    if let Ok(mut seen) = TOOL_FIELD.lock() {
         seen.clear();
     }
 }
@@ -1822,6 +2026,10 @@ fn openai_payload(
                     });
                 }
             }
+            Exchange::Retold { answer, notice } => {
+                messages.push(OpenAiMessage::plain("assistant", answer.clone()));
+                messages.push(OpenAiMessage::plain("user", notice.clone()));
+            }
         }
     }
 
@@ -1973,8 +2181,12 @@ fn openai_request(
 /// Keyed on endpoint and model, like `LOCAL_FACTS`, and cleared by the same
 /// `forget_local_facts` -- an operator who has changed something and reopened the hub is
 /// asking for everything cached about their server to be dropped, and this is that.
-static NO_NATIVE_TOOLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+///
+/// Three states, not two, and the third is what makes `probe_tool_field` affordable: a
+/// *yes* has to be remembered as well as a no, or the probe would run again every turn
+/// against every server that does carry the field.
+static TOOL_FIELD: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Whether this server has already said it cannot take a `tools` field for this model.
@@ -1983,17 +2195,138 @@ static NO_NATIVE_TOOLS: std::sync::LazyLock<
 /// capability endpoint to probe. Unknown means yes: a server is asked rather than assumed
 /// about, and it gets to say no once.
 pub fn refused_tools(endpoint: &str, model: &str) -> bool {
-    NO_NATIVE_TOOLS
-        .lock()
-        .map(|seen| seen.contains(&(endpoint.to_string(), model.to_string())))
-        .unwrap_or(false)
+    tool_field_known(endpoint, model) == Some(false)
+}
+
+/// What this server has already said about carrying a `tools` field for this model, or
+/// `None` when it has not been asked.
+pub fn tool_field_known(endpoint: &str, model: &str) -> Option<bool> {
+    TOOL_FIELD.lock().ok().and_then(|seen| {
+        seen.get(&(endpoint.to_string(), model.to_string()))
+            .copied()
+    })
+}
+
+fn remember_tool_field(endpoint: &str, model: &str, carries: bool) {
+    if let Ok(mut seen) = TOOL_FIELD.lock() {
+        seen.insert((endpoint.to_string(), model.to_string()), carries);
+    }
+}
+
+/// `remember_tool_refusal` for a test in a sibling module, which cannot reach a private
+/// function here. Deliberately not `pub` beyond the crate and not used outside tests: the
+/// refusal is something a server says, and nothing but a real refusal should record one.
+#[cfg(test)]
+pub fn remember_tool_refusal_for_test(endpoint: &str, model: &str) {
+    remember_tool_refusal(endpoint, model);
 }
 
 fn remember_tool_refusal(endpoint: &str, model: &str) {
-    if let Ok(mut seen) = NO_NATIVE_TOOLS.lock() {
-        seen.insert((endpoint.to_string(), model.to_string()));
+    remember_tool_field(endpoint, model, false);
+}
+
+/// Settles, before a turn's prompt is written, whether this server will carry a `tools`
+/// field for this model.
+///
+/// The reason this exists rather than letting the send path find out: **the protocol has
+/// to be decided before the system prompt is built, because the prompt is half of the
+/// protocol.** A turn that attaches native tools writes `native_instructions`, which
+/// deliberately leaves out the tool catalogue and the fenced-call rules -- they would be a
+/// second, incompatible description of tools the model can already see. So a refusal
+/// discovered *during* the round leaves the retry in the worst of both worlds: no tools on
+/// the request, and a prompt that never told the model fenced calls were an option. The
+/// model answers in prose, the turn looks like a model that would not call a tool, and the
+/// operator is told as much. That is the exact mistake this whole change is about.
+///
+/// One tiny request, at most once per endpoint and model, and only for the two local
+/// shapes that cannot be asked any other way. `/api/show` answers for Ollama whenever it
+/// answers at all; this is for the server that has no such endpoint, or has one that
+/// overstates its model. Nothing is generated: the request asks for a single token and the
+/// reply is thrown away. Only the question "did the field come back refused?" is kept.
+///
+/// A failure that is *not* about the field -- unreachable, wrong model name, a timeout --
+/// records nothing. The server has not answered the question, and guessing an answer here
+/// would pin a turn to the text protocol over a dropped packet.
+pub fn probe_tool_field(
+    provider: Provider,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<bool> {
+    if let Some(known) = tool_field_known(endpoint, model) {
+        return Some(known);
+    }
+    let only = [probe_tool()];
+    let probe = ChatContext {
+        system_prompt: "",
+        history: &[],
+        prompt: "hi",
+        images: &[],
+        agent_name: "",
+        tools: &only,
+        exchanges: &[],
+        reasoning: Reasoning::Off,
+    };
+    let refused = match provider {
+        Provider::Ollama => {
+            let mut payload = ollama_payload(model, &probe, false, LocalFacts::default());
+            payload.options.num_ctx = LOCAL_CTX_FLOOR;
+            send_once_for_probe(provider, || {
+                Ok(
+                    crate::net::post(&ollama_url(endpoint), "the server was not asked")?
+                        .config()
+                        .timeout_global(Some(PROBE_TIMEOUT))
+                        .http_status_as_error(false)
+                        .build()
+                        .send_json(&payload),
+                )
+            })
+        }
+        Provider::LmStudio => {
+            let (url, payload) = openai_payload(provider, endpoint, model, &probe, false);
+            send_once_for_probe(provider, || {
+                Ok(openai_request(provider, &url, api_key, PROBE_TIMEOUT)?.send_json(&payload))
+            })
+        }
+        // Everything else either has no server to ask or documents the field.
+        _ => return None,
+    }?;
+    remember_tool_field(endpoint, model, !refused);
+    Some(!refused)
+}
+
+/// `Some(true)` the field was refused, `Some(false)` it was carried, `None` the server did
+/// not answer the question and nothing should be recorded.
+fn send_once_for_probe<F>(provider: Provider, send: F) -> Option<bool>
+where
+    F: FnOnce() -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, String>,
+{
+    // The outer Result is the egress gate refusing to make the call at all, which says
+    // nothing about the server and so records nothing.
+    match send().map(|sent| checked(provider, sent)) {
+        Ok(Ok(_)) => Some(false),
+        Ok(Err(refusal)) if refused_the_tools_field(&refusal) => Some(true),
+        Ok(Err(_)) | Err(_) => None,
     }
 }
+
+/// The smallest thing that is still a tool definition. Its only job is to be in the
+/// request so the server has something to refuse; it is never offered to a model that
+/// could call it, because the probe's reply is discarded.
+fn probe_tool() -> crate::tools::ToolSchema {
+    crate::tools::ToolSchema {
+        name: "noop",
+        description: "Does nothing. Never call this.",
+        input_schema: json!({"type": "object", "properties": {}}),
+        mutating: false,
+        always_allowable: false,
+    }
+}
+
+/// Short on purpose. A probe is in front of the operator's first question, so a server
+/// that is slow to answer should not be allowed to hold the turn -- an unanswered probe
+/// records nothing and the turn proceeds exactly as it did before.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether a refusal is the provider objecting to `tools` specifically.
 ///
@@ -2041,13 +2374,27 @@ fn openai_send(
     timeout: std::time::Duration,
     payload: &mut OpenAiRequest,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let sent = checked(openai_request(provider, url, api_key, timeout)?.send_json(&*payload));
+    /* The memo is consulted here as well as by `native_tools_for`, and not only as a
+    belt. Everything above this line can rebuild the payload after the decision was
+    taken -- the retry that drops streaming does exactly that -- and a rebuilt payload
+    carries a tool list the server has already refused. One request, wasted, at the
+    heaviest size the body ever reaches. */
+    if payload.tools.is_some() && refused_tools(endpoint, &payload.model) {
+        payload.tools = None;
+    }
+    let sent = checked(
+        provider,
+        openai_request(provider, url, api_key, timeout)?.send_json(&*payload),
+    );
     match sent {
         Err(refusal)
             if payload.reasoning_effort.is_some() && refused_the_effort_field(&refusal) =>
         {
             payload.reasoning_effort = None;
-            checked(openai_request(provider, url, api_key, timeout)?.send_json(&*payload))
+            checked(
+                provider,
+                openai_request(provider, url, api_key, timeout)?.send_json(&*payload),
+            )
         }
         /* The same bargain for `tools`, and the reason LM Studio is allowed to be asked at
         all now. The refusal is remembered so it costs one request rather than one per
@@ -2057,7 +2404,10 @@ fn openai_send(
         Err(refusal) if payload.tools.is_some() && refused_the_tools_field(&refusal) => {
             remember_tool_refusal(endpoint, &payload.model);
             payload.tools = None;
-            checked(openai_request(provider, url, api_key, timeout)?.send_json(&*payload))
+            checked(
+                provider,
+                openai_request(provider, url, api_key, timeout)?.send_json(&*payload),
+            )
         }
         other => other,
     }
@@ -2384,6 +2734,16 @@ fn gemini_payload(ctx: &ChatContext) -> GeminiRequest {
                     })
                     .collect(),
             }),
+            Exchange::Retold { answer, notice } => {
+                contents.push(GeminiContent {
+                    role: "model".to_string(),
+                    parts: vec![GeminiPart::text(answer.clone())],
+                });
+                contents.push(GeminiContent {
+                    role: "user".to_string(),
+                    parts: vec![GeminiPart::text(notice.clone())],
+                });
+            }
         }
     }
 
@@ -2415,6 +2775,7 @@ pub fn call_gemini(api_key: &str, model: &str, ctx: &ChatContext) -> Result<Comp
     );
 
     let response: GeminiResponse = checked(
+        Provider::Gemini,
         crate::net::post(&url, "the model was not asked")?
             .config()
             .timeout_global(Some(CALL_TIMEOUT))
@@ -2466,6 +2827,7 @@ pub fn stream_gemini(
     );
 
     let response = checked(
+        Provider::Gemini,
         crate::net::post(&url, "the model was not asked")?
             .config()
             .timeout_global(Some(STREAM_TIMEOUT))
@@ -2818,6 +3180,18 @@ fn anthropic_payload(model: &str, ctx: &ChatContext, stream: bool) -> AnthropicR
                     content: Value::Array(blocks),
                 });
             }
+            // Follows a `Returned`, which is a user turn, so assistant then user keeps the
+            // alternation Anthropic insists on.
+            Exchange::Retold { answer, notice } => {
+                messages.push(AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: json!([{"type": "text", "text": answer}]),
+                });
+                messages.push(AnthropicMessage {
+                    role: "user".to_string(),
+                    content: json!([{"type": "text", "text": notice}]),
+                });
+            }
         }
     }
 
@@ -2872,6 +3246,7 @@ fn anthropic_request(
 
 pub fn call_anthropic(api_key: &str, model: &str, ctx: &ChatContext) -> Result<Completion, String> {
     let response: AnthropicResponse = checked(
+        Provider::Anthropic,
         anthropic_request(api_key, CALL_TIMEOUT)?.send_json(anthropic_payload(model, ctx, false)),
     )?
     .into_body()
@@ -2915,6 +3290,7 @@ pub fn stream_anthropic(
     relay: &mut Relay,
 ) -> Result<Completion, String> {
     let response = checked(
+        Provider::Anthropic,
         anthropic_request(api_key, STREAM_TIMEOUT)?.send_json(anthropic_payload(model, ctx, true)),
     )?;
 
@@ -3435,6 +3811,7 @@ fn judge_ollama(
         },
     };
     let response: OllamaResponse = checked(
+        Provider::Ollama,
         crate::net::post(&ollama_url(endpoint), "no judgment was asked for")?
             .config()
             .timeout_global(Some(ask.pace.timeout()))
@@ -3536,6 +3913,7 @@ pub fn look(
         },
     };
     let response: OllamaResponse = checked(
+        Provider::Ollama,
         crate::net::post(&ollama_url(endpoint), "the attachment was not looked at")?
             .config()
             .timeout_global(Some(pace.timeout()))
@@ -3602,6 +3980,7 @@ fn judge_openai(
         top_logprobs: JUDGE_ALTERNATIVES,
     };
     let response: Value = checked(
+        Provider::LmStudio,
         crate::net::post(&url, "no judgment was asked for")?
             .config()
             .timeout_global(Some(ask.pace.timeout()))
@@ -4195,6 +4574,62 @@ mod failure_tests {
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "call_1");
         assert_eq!(blocks[0]["content"], "aether");
+    }
+
+    /// An answer sent back to be cited goes after the round it is about, as the model's
+    /// words and then the reason -- and on every provider the turns still alternate, which
+    /// Anthropic and Gemini refuse a request for breaking.
+    #[test]
+    fn an_answer_sent_back_follows_the_round_on_every_provider() {
+        let tools = vec![a_tool()];
+        let mut exchanges = one_round();
+        exchanges.push(Exchange::Retold {
+            answer: "It is aether.".to_string(),
+            notice: "[CITE YOUR SOURCES]".to_string(),
+        });
+        let ctx = with_tools(&tools, &exchanges);
+
+        let anthropic = serde_json::to_value(anthropic_payload("m", &ctx, true)).unwrap();
+        let messages = anthropic["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "user", "assistant", "user"],
+            "{anthropic}"
+        );
+        assert_eq!(messages[3]["content"][0]["text"], "It is aether.");
+        assert_eq!(messages[4]["content"][0]["text"], "[CITE YOUR SOURCES]");
+
+        let (_, openai) = openai_payload(Provider::OpenAi, "", "", &ctx, true);
+        let openai = serde_json::to_value(openai).unwrap();
+        let tail: Vec<(&str, &str)> = openai["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(2)
+            .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                ("user", "[CITE YOUR SOURCES]"),
+                ("assistant", "It is aether.")
+            ],
+            "{openai}"
+        );
+
+        let gemini = serde_json::to_value(gemini_payload(&ctx)).unwrap();
+        let contents = gemini["contents"].as_array().unwrap();
+        let last = &contents[contents.len() - 1];
+        let before = &contents[contents.len() - 2];
+        assert_eq!(before["role"], "model");
+        assert_eq!(before["parts"][0]["text"], "It is aether.");
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["parts"][0]["text"], "[CITE YOUR SOURCES]");
     }
 
     /// OpenAI is the other arrangement: the call rides on the assistant message and each
@@ -4864,6 +5299,125 @@ mod failure_tests {
         );
     }
 
+    /// The probe records nothing when the server did not answer the question.
+    ///
+    /// Nothing is listening on this port, so the send fails for a reason that has nothing
+    /// to do with the tool field. Recording a refusal here would pin every later turn to
+    /// the text protocol over a dropped packet -- and because a `yes` is cached too, it
+    /// would stay pinned.
+    #[test]
+    fn a_probe_that_went_unanswered_decides_nothing() {
+        let endpoint = "http://127.0.0.1:65533";
+        for provider in [Provider::Ollama, Provider::LmStudio] {
+            forget_local_facts();
+            assert_eq!(
+                probe_tool_field(provider, endpoint, "", "no-one-home"),
+                None,
+                "{provider}: an unreachable server has not said anything"
+            );
+            assert_eq!(
+                tool_field_known(endpoint, "no-one-home"),
+                None,
+                "{provider}: and nothing is cached about it"
+            );
+            assert!(
+                !refused_tools(endpoint, "no-one-home"),
+                "{provider}: silence is not a refusal"
+            );
+        }
+        forget_local_facts();
+    }
+
+    /// A provider that documents the field is not probed at all, and neither is one with
+    /// no server to ask.
+    #[test]
+    fn only_the_two_local_shapes_are_probed() {
+        forget_local_facts();
+        for provider in [
+            Provider::OpenAi,
+            Provider::Groq,
+            Provider::Gemini,
+            Provider::Anthropic,
+            Provider::Offline,
+        ] {
+            assert_eq!(
+                probe_tool_field(provider, "http://127.0.0.1:65533", "", "m"),
+                None,
+                "{provider} is not asked a question it has already answered"
+            );
+        }
+        forget_local_facts();
+    }
+
+    /// An answer already on record is the answer, and costs no request. The `yes` half
+    /// matters as much as the `no`: without it the probe would run again every turn
+    /// against every server that does carry the field.
+    #[test]
+    fn a_settled_question_is_not_asked_again() {
+        let endpoint = "http://127.0.0.1:65533";
+        forget_local_facts();
+        remember_tool_field(endpoint, "yes-model", true);
+        remember_tool_field(endpoint, "no-model", false);
+        // Nothing is listening, so a value coming back at all proves the memo answered.
+        assert_eq!(
+            probe_tool_field(Provider::Ollama, endpoint, "", "yes-model"),
+            Some(true)
+        );
+        assert_eq!(
+            probe_tool_field(Provider::Ollama, endpoint, "", "no-model"),
+            Some(false)
+        );
+        assert!(refused_tools(endpoint, "no-model"));
+        assert!(!refused_tools(endpoint, "yes-model"));
+        forget_local_facts();
+        assert_eq!(
+            tool_field_known(endpoint, "yes-model"),
+            None,
+            "changing the server drops both answers"
+        );
+    }
+
+    /// The Ollama path makes the same bargain, and the request it builds honours the memo
+    /// however it was built.
+    ///
+    /// Two separate holes, both reachable before this: `/api/chat` had no
+    /// retry-without-tools at all, so a server that would not carry the field ended the
+    /// turn with nothing rather than falling back to the fenced protocol; and the payload
+    /// is rebuilt below the decision -- the retry that drops streaming does exactly
+    /// that -- so a rebuilt one re-sent a list already refused.
+    #[test]
+    fn a_remembered_refusal_strips_tools_from_a_rebuilt_ollama_payload() {
+        let endpoint = "http://127.0.0.1:65535";
+        let model = "a-server-that-said-no";
+        forget_local_facts();
+        assert!(
+            !refused_tools(endpoint, model),
+            "nothing is assumed about a server that has not been asked"
+        );
+        remember_tool_refusal(endpoint, model);
+
+        let mut payload = OllamaChatRequest {
+            model: model.to_string(),
+            messages: Vec::new(),
+            stream: false,
+            options: OllamaOptions {
+                temperature: 0.7,
+                top_p: 0.9,
+                num_ctx: 16_384,
+            },
+            tools: Some(Vec::new()),
+            think: None,
+        };
+        // The send itself cannot reach anything on port 65535, which is the point: the
+        // field has to be gone before the request leaves, not after it is refused again.
+        let _ = ollama_send(endpoint, std::time::Duration::from_millis(50), &mut payload);
+        assert!(
+            payload.tools.is_none(),
+            "a refusal already on record is not paid for a second time"
+        );
+        forget_local_facts();
+    }
+
     /// Both local providers carry tools now. LM Studio was excluded on the guess that it
     /// would be an old build and reject the field; the cost of that guess was that no
     /// model behind it could call a tool however capable it was, and nothing said so. It
@@ -4882,6 +5436,96 @@ mod failure_tests {
         ] {
             assert!(provider.supports_native_tools(), "{provider}");
         }
+    }
+
+    /// LM Studio's own list answers the question its OpenAI-compatible surface cannot, and
+    /// the window read off it is the one the server has *opened*, clamped down but never up.
+    #[test]
+    fn lm_studio_reports_the_window_it_has_opened() {
+        let body = serde_json::json!({"data": [
+            {"id": "other-model", "max_context_length": 8_192},
+            {
+                "id": "qwen2.5-7b-instruct",
+                "type": "llm",
+                "quantization": "Q4_K_M",
+                "max_context_length": 32_768,
+                "loaded_context_length": 8_192,
+            },
+            {"id": "listed-not-loaded", "max_context_length": 4_096},
+        ]});
+
+        let loaded = lmstudio_capability_of(&body, "qwen2.5-7b-instruct").expect("it is listed");
+        assert_eq!(
+            loaded.window_tokens,
+            Some(8_192),
+            "the opened window wins over the model's maximum"
+        );
+        assert_eq!(
+            loaded.context_tokens,
+            Some(32_768),
+            "the panel's second half"
+        );
+        assert_eq!(loaded.quantization.as_deref(), Some("Q4_K_M"));
+
+        let idle = lmstudio_capability_of(&body, "listed-not-loaded").expect("it is listed");
+        assert_eq!(
+            idle.window_tokens,
+            Some(4_096),
+            "nothing is loaded, so its maximum is the honest answer"
+        );
+
+        assert!(
+            lmstudio_capability_of(&body, "never-heard-of-it").is_none(),
+            "a model the server does not list says nothing about a window"
+        );
+    }
+
+    /// A server that reports a window larger than the ceiling is clamped to it, because the
+    /// ceiling is about this machine's memory rather than about the model.
+    #[test]
+    fn an_lm_studio_window_is_clamped_down_but_never_up() {
+        let big = serde_json::json!({"data": [
+            {"id": "m", "max_context_length": 262_144, "loaded_context_length": 262_144}
+        ]});
+        assert_eq!(
+            lmstudio_capability_of(&big, "m").and_then(|c| c.window_tokens),
+            Some(LOCAL_CTX_CEILING)
+        );
+
+        // Below the floor and left there: AETHER1 does not choose this window, so raising
+        // the figure would be claiming room the server has not opened.
+        let small = serde_json::json!({"data": [
+            {"id": "m", "max_context_length": 2_048, "loaded_context_length": 2_048}
+        ]});
+        assert_eq!(
+            lmstudio_capability_of(&small, "m").and_then(|c| c.window_tokens),
+            Some(2_048),
+            "{}",
+            "a 2,048-token window is a fact, not a figure to be improved"
+        );
+    }
+
+    /// The three cloud providers whose models are all far above the floor get it, so the
+    /// conversation budget runs at all; the gateway and Groq do not, because nothing here
+    /// can be true of whatever they were pointed at.
+    #[test]
+    fn a_cloud_provider_is_given_a_floor_and_the_gateway_is_not() {
+        for provider in [Provider::Anthropic, Provider::OpenAi, Provider::Gemini] {
+            assert_eq!(
+                declared_window(provider),
+                Some(CLOUD_CTX_ASSUMED),
+                "{provider:?} answers no probe and must still be budgeted against"
+            );
+        }
+        assert_eq!(declared_window(Provider::Gateway), None);
+        // Left out on purpose: some models in Groq's catalogue have an 8K window, and a
+        // 16K claim against one of those is a refused request rather than a shorter memory.
+        assert_eq!(declared_window(Provider::Groq), None);
+        // Probed, not assumed -- a declared figure here would be a second answer to a
+        // question `ollama_capability` and `lmstudio_capability` already answer.
+        assert_eq!(declared_window(Provider::Ollama), None);
+        assert_eq!(declared_window(Provider::LmStudio), None);
+        assert_eq!(declared_window(Provider::Offline), None);
     }
 
     /// A model that says nothing about its context gets the floor rather than Ollama's

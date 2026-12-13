@@ -117,7 +117,10 @@ pub fn borrow(
     }
     let installed = crate::model_scanner::models_at(endpoint)?;
     let loaded = providers::loaded_models(provider, endpoint);
-    let stored = db.get_setting_string(EYES_SETTING, "");
+    // Asked through the seat table rather than read here, so "which model does this machine
+    // use for which job" has one answer. Same value: `seats` reads this very setting for
+    // this job -- see its header for why it does not own it.
+    let stored = crate::llm::seats::earmarked(db, crate::llm::seats::Kind::DescribeImage);
     let order = probe_order(&installed, turn_model, &loaded, &stored);
 
     let model = order

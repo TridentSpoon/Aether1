@@ -28,9 +28,19 @@ use crate::paths;
 /// `Windows\Logs` holds setup and servicing logs. The registry hives next door in
 /// `System32\config` are not included, and are denied outright below in case a link ever
 /// leads there.
+///
+/// **Not the home directory, for a turn spoken by anybody but the owner.** The home
+/// directory is the owner's: their vault, their documents, and the folder the database sits
+/// in. A member's or a shared screen's turn (`crate::spaces`) reads its own vault in its
+/// place, so "read ~/Aether1Vault/profile.md" asked from a child's phone is outside the
+/// paths it may read rather than a tour of the owner's memory. The system roots below are
+/// the machine's, not the owner's, and stay readable to everybody: "why is the wifi slow"
+/// is a fair question from anyone in the house.
 fn allowed_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(home) = paths::home_dir() {
+    if let Some(theirs) = crate::spaces::fenced_vault() {
+        roots.push(theirs);
+    } else if let Some(home) = paths::home_dir() {
         roots.push(home);
     }
     if cfg!(unix) {
@@ -92,6 +102,28 @@ const DENIED_FRAGMENTS: &[&str] = &[
     "/.config/google-chrome/",
     "/.config/chromium/",
     "/.config/bravesoftware/",
+    "/.config/microsoft-edge/",
+    // The same stores in their Windows and macOS spellings. Home is an allowed read root on
+    // all three, and `paths::comparable` lower-cases and forward-slashes the path, so a
+    // Linux-only entry matches nothing over there -- "read my Chrome cookies" would have
+    // been one sentence away on a machine whose operator believes it is covered.
+    "/appdata/local/google/chrome/user data/",
+    "/appdata/local/chromium/user data/",
+    "/appdata/local/microsoft/edge/user data/",
+    "/appdata/local/bravesoftware/",
+    "/appdata/roaming/mozilla/",
+    "/appdata/roaming/gcloud/",
+    "/library/application support/google/chrome/",
+    "/library/application support/chromium/",
+    "/library/application support/microsoft edge/",
+    "/library/application support/bravesoftware/",
+    "/library/application support/firefox/",
+    "/library/application support/com.apple.sharedfilelist/",
+    "/library/keychains/",
+    "/library/cookies/",
+    // Aurora's own browser profile (src/browser), which holds whatever the operator signs
+    // in to inside her window.
+    "/companion-browser-profile/",
     "/etc/shadow",
     "/etc/gshadow",
     "/etc/sudoers",
@@ -133,6 +165,11 @@ const DENIED_NAMES: &[&str] = &[
     "serve_pair_code.json",
     "serve_peers.json",
     "serve_key.pem",
+    // This computer's key for the loopback server, stored as itself, the device file that
+    // answers to it, and the page that carries it to a browser.
+    "serve_local_token",
+    "serve_local_device.json",
+    "serve_local_open.html",
     "github_token",
     "id_rsa",
     "id_ed25519",
@@ -152,6 +189,13 @@ const DENIED_NAMES: &[&str] = &[
     ".lesshst",
     "consolehost_history.txt",
 ];
+
+/// Whether `path` is on the list of paths that are never read or written, judged by its
+/// spelling alone. For a caller that has already resolved the path and has to check a
+/// part of it that does not exist yet.
+pub fn off_limits(path: &Path) -> bool {
+    denied(path)
+}
 
 fn denied(path: &Path) -> bool {
     // A trailing slash so "/.ssh/" matches the directory itself as well as its contents.
@@ -174,6 +218,12 @@ fn denied(path: &Path) -> bool {
                 // are -- Aether1's own included. The rest of /proc is how the diagnostic
                 // persona sees the machine and stays readable.
                 || (name == "environ" && as_text.starts_with("/proc/"))
+                // And the command line it was started with, for the same reason: a key
+                // passed as `--api-key=...` is in it. Only a process's own -- the kernel's
+                // boot line at /proc/cmdline holds no secrets and is a fair question.
+                || (name == "cmdline"
+                    && as_text.starts_with("/proc/")
+                    && as_text != "/proc/cmdline/")
         })
         .unwrap_or(false)
 }
@@ -183,14 +233,23 @@ fn denied(path: &Path) -> bool {
 /// `.env.local` and `.env.production` hold the same secrets `.env` does. The templates a
 /// repository checks in to show which variables exist hold none, and are what someone
 /// asking "what does this project need set" wants read.
+///
+/// Only the three names that say "this is an illustration". `.env.dist` and
+/// `.env.defaults` are not on the list: both are commonly the file real values are kept
+/// in, and the exemption is keyed on the name, not on anything about the contents.
 fn env_file(name: &str) -> bool {
-    const TEMPLATES: &[&str] = &["example", "sample", "template", "dist", "defaults"];
+    const TEMPLATES: &[&str] = &["example", "sample", "template"];
     name.strip_prefix(".env.")
         .is_some_and(|rest| !TEMPLATES.contains(&rest))
 }
 
 /// Files that run by themselves later: shell start-up files, things the desktop or systemd
-/// starts at login, git hooks, and a skill's instructions.
+/// starts at login, git hooks and git settings, and a skill's instructions.
+///
+/// Git settings are here because they are the same act as a hook. An alias starting with
+/// `!`, `core.pager`, `core.editor` and a `filter.*.clean` command all run a shell command
+/// the next time the operator types `git`, and a coding companion's operator types `git`
+/// constantly. `.gitattributes` is what switches such a filter on for a file.
 const RUNS_LATER_NAMES: &[&str] = &[
     ".bashrc",
     ".bash_profile",
@@ -205,6 +264,8 @@ const RUNS_LATER_NAMES: &[&str] = &[
     ".xinitrc",
     ".xsessionrc",
     ".pam_environment",
+    ".gitconfig",
+    ".gitattributes",
     "skill.md",
 ];
 
@@ -214,6 +275,13 @@ const RUNS_LATER_FRAGMENTS: &[&str] = &[
     "/.config/environment.d/",
     "/.config/fish/",
     "/.git/hooks/",
+    "/.git/config/",
+    "/.git/info/attributes/",
+    "/.config/git/config/",
+    "/.config/git/attributes/",
+    // A `.desktop` file here is a launcher the desktop runs when it is clicked or opened
+    // as a file's handler, with whatever `Exec=` line it says.
+    "/.local/share/applications/",
     "/start menu/programs/startup/",
 ];
 
@@ -236,8 +304,8 @@ pub fn runs_later(path: &Path) -> Option<&'static str> {
             .any(|fragment| as_text.contains(fragment)))
     .then_some(
         "This file runs or is obeyed by itself later (a shell start-up file, a login or \
-         service entry, a git hook, or a skill), so it is asked about every time, even with \
-         always-allow on.",
+         service entry, a launcher, a git hook or git setting, or a skill), so it is asked \
+         about every time, even with always-allow on.",
     )
 }
 
@@ -307,17 +375,37 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    let Some(home) = paths::home_dir() else {
-        return Err(
-            "no home directory could be found (neither HOME nor USERPROFILE is set)".to_string(),
-        );
+    // Fenced, outside the owner's space, to the one folder that turn may change: its own
+    // vault. See `allowed_roots` for why the home directory is not that folder.
+    let (area, area_root, why) = match crate::spaces::fenced_vault() {
+        Some(theirs) => {
+            let root = comparable_root(&theirs);
+            (
+                theirs,
+                root,
+                "and a member's companion only writes in their own notes",
+            )
+        }
+        None => {
+            let Some(home) = paths::home_dir() else {
+                return Err(
+                    "no home directory could be found (neither HOME nor USERPROFILE is set)"
+                        .to_string(),
+                );
+            };
+            let root = comparable_root(&home);
+            (
+                home,
+                root,
+                "and Aether1 only writes inside the operator's home directory",
+            )
+        }
     };
-    let home_root = comparable_root(&home);
-    if !resolved.starts_with(&home_root) {
+    if !resolved.starts_with(&area_root) {
         return Err(format!(
-            "{} is outside {}, and Aether1 only writes inside the operator's home directory",
+            "{} is outside {}, {why}",
             resolved.display(),
-            home.display()
+            area.display()
         ));
     }
 
@@ -327,7 +415,7 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         let target = resolved
             .canonicalize()
             .map_err(|e| format!("cannot resolve the symlink {}: {e}", resolved.display()))?;
-        if denied(&target) || !target.starts_with(&home_root) {
+        if denied(&target) || !target.starts_with(&area_root) {
             return Err(format!(
                 "{} is a symlink pointing outside the writable area ({})",
                 resolved.display(),
@@ -603,20 +691,31 @@ mod tests {
             "/home/t/.local/share/keyrings/login.keyring",
             "/home/t/.mozilla/firefox/x.default/logins.json",
             "/home/t/.config/chromium/Default/Cookies",
+            "/home/t/.local/share/aether1/companion-browser-profile/Default/Cookies",
+            "C:\\Users\\t\\AppData\\Local\\Aether1\\companion-browser-profile\\Default\\Login Data",
             "/home/t/.local/share/fish/fish_history",
             "/home/t/Documents/passwords.kdbx",
             "/home/t/.local/share/aether1/backend/serve_peers.json",
             "/home/t/.local/share/aether1/backend/serve_key.pem",
             "/home/t/.local/share/aether1/backend/github_token",
             "/proc/1234/environ",
+            "/proc/1234/cmdline",
+            "/proc/self/task/99/cmdline",
             "/home/t/app/.env.local",
             "/home/t/app/.env.production",
+            "/home/t/app/.env.dist",
+            "/home/t/app/.env.defaults",
+            "/home/t/.config/microsoft-edge/Default/Login Data",
         ] {
             assert!(denied(Path::new(path)), "{path} should be off limits");
         }
         for path in [
             "/home/t/app/.env.example",
+            "/home/t/app/.env.sample",
+            "/home/t/app/.env.template",
             "/home/t/app/environ",
+            "/home/t/app/cmdline",
+            "/proc/cmdline",
             "/proc/1234/status",
             "/home/t/.config/aether1/notes.md",
             "/home/t/.cargo/config.toml",
@@ -636,9 +735,16 @@ mod tests {
             "/home/t/code/app/.git/hooks/pre-commit",
             "/home/t/.aurora/skills/tidy/SKILL.md",
             r"C:\Users\T\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.bat",
+            "/home/t/.gitconfig",
+            "/home/t/.config/git/config",
+            "/home/t/code/app/.git/config",
+            "/home/t/code/app/.gitattributes",
+            "/home/t/.local/share/applications/thing.desktop",
         ] {
             assert!(runs_later(Path::new(path)).is_some(), "{path}");
         }
+        // A file that merely mentions git is still an ordinary file.
+        assert!(runs_later(Path::new("/home/t/notes/git-config-tips.md")).is_none());
         assert!(runs_later(Path::new("/home/t/notes/todo.md")).is_none());
         assert!(runs_later(Path::new("/home/t/code/app/src/main.rs")).is_none());
     }
@@ -654,6 +760,31 @@ mod tests {
         )));
         assert!(denied(Path::new("/home/operator/.ssh/ID_RSA")));
         assert!(!denied(Path::new(r"C:\Users\Trident\notes.md")));
+    }
+
+    #[test]
+    fn browser_profiles_and_keychains_are_refused_on_windows_and_macos_too() {
+        for path in [
+            r"C:\Users\T\AppData\Local\Google\Chrome\User Data\Default\Cookies",
+            r"C:\Users\T\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+            r"C:\Users\T\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Cookies",
+            r"C:\Users\T\AppData\Roaming\Mozilla\Firefox\Profiles\x.default\logins.json",
+            r"C:\Users\T\AppData\Roaming\gcloud\credentials.db",
+            "/Users/t/Library/Application Support/Google/Chrome/Default/Cookies",
+            "/Users/t/Library/Application Support/Microsoft Edge/Default/Login Data",
+            "/Users/t/Library/Application Support/Firefox/Profiles/x.default/key4.db",
+            "/Users/t/Library/Keychains/login.keychain-db",
+            "/Users/t/Library/Cookies/Cookies.binarycookies",
+        ] {
+            assert!(denied(Path::new(path)), "{path} should be off limits");
+        }
+        for path in [
+            r"C:\Users\T\AppData\Local\Temp\notes.txt",
+            "/Users/t/Library/Application Support/Code/User/settings.json",
+            "/Users/t/Documents/chrome-notes.md",
+        ] {
+            assert!(!denied(Path::new(path)), "{path} should be readable");
+        }
     }
 
     #[test]
@@ -703,6 +834,43 @@ mod tests {
                 resolve_readable(fine.to_str().unwrap()).is_ok(),
                 "an ordinary dotfile should still be readable"
             );
+        });
+    }
+
+    #[test]
+    fn a_members_turn_reads_and_writes_its_own_vault_and_not_the_owners_home() {
+        with_home(|home| {
+            // The owner's vault and documents, under the owner's home.
+            let owners_note = home.join("Aether1Vault").join("profile.md");
+            write(&owners_note, "the owner's profile");
+            let data = home.join("member-fence-data");
+            std::fs::create_dir_all(&data).unwrap();
+            let db = crate::llm::MemoryDb::open(data.join("memory.db")).unwrap();
+
+            // The owner, outside any guard, reads it exactly as before.
+            assert!(resolve_readable(owners_note.to_str().unwrap()).is_ok());
+
+            let _speaking = crate::spaces::Speaking::begin(
+                crate::spaces::Space::Member("m1f".to_string()),
+                &db,
+            );
+            let theirs = crate::spaces::fenced_vault().unwrap();
+            let own_note = theirs.join("profile.md");
+            write(&own_note, "Millie's profile");
+
+            let refused = resolve_readable(owners_note.to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("outside the paths"), "{refused}");
+            assert!(resolve_readable("~/Aether1Vault/profile.md").is_err());
+            assert!(resolve_readable(own_note.to_str().unwrap()).is_ok());
+
+            assert!(resolve_writable(own_note.to_str().unwrap()).is_ok());
+            let refused = resolve_writable(home.join("new.txt").to_str().unwrap()).unwrap_err();
+            assert!(refused.contains("their own notes"), "{refused}");
+
+            // The machine's own folders are not the owner's, and stay readable.
+            if cfg!(unix) && Path::new("/etc/hostname").exists() {
+                assert!(resolve_readable("/etc/hostname").is_ok());
+            }
         });
     }
 }

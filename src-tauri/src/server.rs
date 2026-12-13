@@ -15,7 +15,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path, Query, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -31,6 +31,7 @@ use tower_http::services::ServeDir;
 use crate::commands;
 use crate::discovery;
 use crate::llm::{self, LlmEngine};
+use crate::members;
 use crate::model_scanner;
 use crate::project_root;
 use crate::serve_auth::{self, AttemptLimiter, ServeAuth, Setup, TicketStore, TICKET_TTL};
@@ -51,6 +52,50 @@ struct AppState {
     lan: bool,
 }
 
+/// Who made this request, for a handler that needs to know before it acts.
+///
+/// Two paths lead here and both are deliberate.
+///
+/// On `--lan`, `require_lan_token` has already identified the device the token belongs to
+/// and left a `members::Caller` in the request's extensions; this reads it back.
+///
+/// On loopback the same middleware runs, with one device behind it: this computer, whose key
+/// is the owner's (see `serve_auth::load_local`). So a request there resolves to the owner
+/// too, through the gate rather than around it, and a single-operator install behaves
+/// exactly as it did before members existed. The desktop shell does not use this server at
+/// all -- it calls the engine through `invoke` -- so it sees no change either.
+///
+/// Note the direction of the failure, because it is the one thing here worth being uneasy
+/// about: a missing extension is read as the owner. That is safe only for as long as no
+/// route reaches a handler without passing `require_lan_token` -- in either mode now, since
+/// loopback has a key to check as well. Today none does: the layer is applied with
+/// `route_layer` to the whole `/api` router in one place (see `run`), so a new route is
+/// behind it by construction and a route could only escape by being added to a different
+/// router. One router deliberately
+/// is outside it -- `/api/pair`, which is how a device with no token gets one -- and neither
+/// of its two handlers asks for a caller, which is the property to keep.
+///
+/// There is deliberately no test asserting that, because there is no honest one to write:
+/// axum does not let a built `Router` be enumerated, so a test could only re-list the routes
+/// by hand and would then pass by agreeing with itself. The protection is the single
+/// `route_layer` and this note; if a second `/api` router is ever introduced, resolve the
+/// caller there too or this extractor starts calling strangers the owner.
+struct CallerOf(members::Caller);
+
+impl axum::extract::FromRequestParts<AppState> for CallerOf {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(caller) = parts.extensions.get::<members::Caller>() {
+            return Ok(CallerOf(caller.clone()));
+        }
+        Ok(CallerOf(members::Caller::Member(state.engine.db().owner())))
+    }
+}
+
 /// What the two `--lan` gates share: the token to check against, and the record of who has
 /// been getting it wrong. Bundled because `/api/pair` and the middleware both need both --
 /// a failed phrase and a failed token are the same attack seen at two doors, and counting
@@ -67,6 +112,11 @@ struct LanState {
     /// proof is made with. Carried on the state because `/api/pair` has to recompute the
     /// proof it expects on each attempt, and the certificate is loaded once at startup.
     fingerprint: Arc<String>,
+    /// The engine, for its database alone: the middleware resolves a device to the member
+    /// it belongs to, and the member list is a table. Held as the engine rather than a
+    /// `MemoryDb` because that is what the caller already has to hand and a second handle
+    /// to the same file would be two things to keep in step for no gain.
+    engine: Arc<LlmEngine>,
 }
 
 /// The port both modes listen on. Named here because it is the one thing start.sh,
@@ -171,9 +221,11 @@ fn is_loopback_host(host: &str) -> bool {
 /// Why a request to the loopback server should be refused as coming from somebody else's
 /// page, or None when it is fine.
 ///
-/// Loopback has no token because nothing off this machine can reach it -- but a web page
-/// open in this machine's browser is *on* this machine, and can be made to send requests
-/// here. Two things tell such a page from the HUD:
+/// Nothing off this machine can reach loopback -- but a web page open in this machine's
+/// browser is *on* this machine, and can be made to send requests here. Loopback has its own
+/// key now (see `serve_auth::load_local`), which such a page does not have; this check is the
+/// layer in front of it, and refuses the page before the key is even looked at. Two things
+/// tell such a page from the HUD:
 ///
 /// - **Host.** A page that reaches this port by pointing its own domain at 127.0.0.1 (DNS
 ///   rebinding) still sends its own name in Host. The HUD is only ever opened by a loopback
@@ -181,7 +233,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// - **Origin.** A browser attaches the calling page's origin to every cross-origin request,
 ///   every POST and every WebSocket upgrade. When it is present it has to be this server (the
 ///   same authority as Host) or the desktop shell. A request with no Origin at all is not a
-///   cross-site browser request -- it is curl, a script, or a same-origin GET -- and passes.
+///   cross-site browser request -- it is curl, a script, or a same-origin GET -- and passes
+///   this check. A *write* with no Origin is turned away by the one after it, `unsigned_write`.
 ///
 /// `--lan` is left alone: its Host is whatever name the operator's network gives the machine,
 /// and every route there is already behind the pairing token.
@@ -207,7 +260,41 @@ fn foreign_page(lan: bool, host: Option<&str>, origin: Option<&str>) -> Option<&
     }
 }
 
-/// Turns away requests that another site's page sent. See foreign_page.
+/// Why a request to the loopback server should be refused as a write that names no page,
+/// or None when it is fine.
+///
+/// Every browser puts an Origin on a POST, PUT, PATCH or DELETE, same-origin ones included,
+/// so the HUD always sends one. A write that arrives without one was sent by a program --
+/// curl, a script, or something that has no business changing settings. The HUD is only a
+/// window; it has no reason to be driven by anything that is not a browser.
+///
+/// Said plainly, because it is easy to overrate: this is a speed bump, not a lock. Origin is
+/// a header like any other to a program, and a program that sets it passes. What actually
+/// stops a program is the key, which it has to read out of a file only this user can read.
+/// What this adds is that a program has to *mean* it -- a stray tool that POSTs to every
+/// open port, or a script written before the key existed, is turned away with a reason
+/// rather than allowed through on a key it happened to find.
+///
+/// Reads are left alone: a GET with no Origin is how a browser loads the page and how a
+/// WebSocket starts, and neither changes anything. `--lan` is left alone too, because its
+/// paired peers are AETHER1 instances talking Rust to Rust, which send no Origin and are
+/// already behind their own tokens.
+fn unsigned_write(lan: bool, method: &Method, origin: Option<&str>) -> Option<&'static str> {
+    if lan || origin.is_some() {
+        return None;
+    }
+    if [Method::GET, Method::HEAD, Method::OPTIONS].contains(method) {
+        return None;
+    }
+    Some(
+        "changes are only accepted from the AETHER1 page. A script on this computer has to \
+         send `Origin: http://localhost:8378` as well as `Authorization: Bearer` with the key \
+         in backend/serve_local_token",
+    )
+}
+
+/// Turns away requests that another site's page sent, and writes that came from no page at
+/// all. See foreign_page and unsigned_write.
 async fn refuse_foreign_pages(State(lan): State<bool>, request: Request, next: Next) -> Response {
     let refusal = {
         // A header that is not text is not one of ours either: it reads as a name that
@@ -218,7 +305,9 @@ async fn refuse_foreign_pages(State(lan): State<bool>, request: Request, next: N
                 .get(name)
                 .map(|value| value.to_str().unwrap_or("\u{0}"))
         };
-        foreign_page(lan, text(header::HOST), text(header::ORIGIN))
+        let origin = text(header::ORIGIN);
+        foreign_page(lan, text(header::HOST), origin)
+            .or_else(|| unsigned_write(lan, request.method(), origin))
     };
     if let Some(reason) = refusal {
         return (StatusCode::FORBIDDEN, reason).into_response();
@@ -302,7 +391,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
     }
 
     let state = AppState {
-        engine,
+        engine: engine.clone(),
         telemetry_tx,
         telemetry_pulse: pulse,
         lan,
@@ -310,7 +399,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
     let static_service =
         ServeDir::new(project_root().join("frontend")).append_index_html_on_directories(true);
 
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/api/static-info", get(static_info))
         .route("/api/chat", post(chat))
         .route("/api/agent/genesis", post(genesis))
@@ -326,15 +415,30 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/voice/advice", get(voice_advice))
         .route("/api/code/advice", get(code_advice))
         .route("/api/code/models", get(code_local_models))
+        .route("/api/task/models", get(task_seats))
+        .route("/api/task/choices", get(task_seat_choices))
+        .route("/api/task/model", post(set_task_model))
         .route("/api/code/model", post(code_set_model_preference))
         .route("/api/code/conventions", get(code_conventions))
         .route("/api/code/chat", post(code_chat))
         .route("/api/code/engine", post(code_engine_run))
+        .route(
+            "/api/code/checkpoint/preview",
+            post(code_checkpoint_preview),
+        )
+        .route("/api/code/checkpoints", get(code_checkpoint_list))
+        .route(
+            "/api/code/checkpoint/restore",
+            post(code_checkpoint_restore),
+        )
         .route("/api/code/chat/history", get(code_chat_history))
         .route("/api/code/chat/clear", post(code_chat_clear))
         .route("/api/code/tasks", get(code_tasks).post(code_task_create))
+        .route("/api/code/journal", get(code_journal))
         .route("/api/code/tasks/focus", post(code_task_focus))
         .route("/api/code/tasks/rename", post(code_task_rename))
+        .route("/api/code/tasks/kind", post(code_task_kind))
+        .route("/api/code/tasks/model", get(code_task_model))
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
@@ -373,23 +477,57 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/pending", get(get_pending_actions))
         .route("/api/actions/{id}/approve", post(approve_action))
         .route("/api/actions/{id}/resume", post(resume_after_action))
+        .route("/api/actions/{id}/answer", post(answer_question))
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
+        .route("/api/browser/status", get(browser_status))
+        .route("/api/browser/take-over", post(browser_take_over))
+        .route("/api/browser/stop", post(browser_stop))
+        .route("/api/browser/sites", post(browser_allow_site))
         .route(
             "/api/persona/access",
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/turn/interrupted", get(get_interrupted_turn))
+        .route("/api/turn/resume", post(resume_interrupted_turn))
+        .route("/api/whoami", get(whoami))
+        .route("/api/members", get(list_members).post(add_member))
+        .route("/api/members/rename", post(rename_member))
+        .route("/api/members/authority", post(set_member_authority))
+        .route("/api/members/remove", post(remove_member))
+        .route("/api/members/age", post(set_member_age))
+        .route(
+            "/api/household/rules",
+            get(house_rules).post(save_house_rules),
+        )
+        .route("/api/household/flags", get(household_flags))
+        .route("/api/household/flags/dismiss", post(dismiss_household_flag))
+        .route("/api/household/child/sessions", get(child_sessions))
+        .route("/api/household/child/messages", get(child_messages))
+        .route("/api/household/child/notes", get(child_notes))
+        .route("/api/household/child/note", get(child_note))
+        .route("/api/devices/owner", post(set_device_owner))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/new", post(new_session))
         .route("/api/sessions/rename", post(rename_session))
         .route("/api/sessions/delete", post(delete_session))
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
+        .route(
+            "/api/connectors",
+            get(connectors_list).post(connectors_save),
+        )
+        .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/allow", post(connectors_allow))
         .route("/api/vault/notes", get(vault_notes))
-        .route("/api/vault/note", get(vault_note))
+        .route("/api/vault/note", get(vault_note).post(vault_save_note))
+        .route("/api/vault/note/undo", post(vault_restore_note))
+        .route("/api/vault/seal/accept", post(vault_seal_accept))
+        .route("/api/vault/seal/restore", post(vault_seal_restore))
         .route("/api/vault/graph", get(vault_graph))
+        .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
         .route("/api/vault/search", get(vault_search))
         .route("/api/settings", get(get_settings).post(save_settings))
@@ -416,16 +554,21 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/ws/telemetry", get(ws_telemetry))
         .with_state(state);
 
-    // Loopback mode needs none of this: the operating system already refuses every
-    // connection that isn't from this machine, so a second "type a phrase in" gate on top
-    // would be friction with nothing behind it. --lan is where an actual network boundary
-    // exists, so it's the only mode that gets one.
+    // Both modes go through the same token gate, with different credentials behind it.
+    // --lan answers to the devices that paired. Loopback answers to one key, this computer's,
+    // kept in a file only this user can read (see `serve_auth::load_local`). It used to have
+    // none, on the reasoning that reaching 127.0.0.1 already meant being on this machine --
+    // true, but every program on the machine is on it too, and with no key any of them could
+    // write `/api/settings` as the owner, sandbox switch included. Pairing, the certificate
+    // and the network announcement stay --lan's alone: nothing pairs with loopback.
     //
     // `_announcement` is never read again -- its only job is to stay alive (keeping the
     // mDNS daemon answering queries) for as long as `run()`'s stack frame does, which is
     // the life of the server.
     let mut _announcement = None;
     let mut tls = None;
+    let gate_state;
+    let mut pairing = None;
     if lan {
         let (auth, setup) =
             serve_auth::load_or_create().expect("could not set up the --lan pairing token");
@@ -450,13 +593,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             limiter: Arc::new(AttemptLimiter::new()),
             tickets: Arc::new(TicketStore::new()),
             fingerprint: Arc::new(certificate.fingerprint.clone()),
+            engine: engine.clone(),
         };
-        // `/api/ws-ticket` is merged *before* the token layer and `/api/pair` after it, which
-        // is the whole difference between them: asking for a ticket requires a device token,
-        // and asking to be paired is how a device gets one.
-        let ticket_router = Router::new()
-            .route("/api/ws-ticket", post(ws_ticket))
-            .with_state(lan_state.clone());
+        // `/api/pair` is outside the token layer, which is the whole point of it: asking to be
+        // paired is how a device gets a token. So it is kept aside here and merged only after
+        // the layer has been applied, below.
         let pair_router = Router::new()
             // GET says which certificate this machine identifies itself by, POST pairs. The
             // GET is deliberately open: it tells a caller nothing the TLS handshake has not
@@ -465,10 +606,8 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             // thing an operator can read back and compare by eye.
             .route("/api/pair", get(pairing_identity).post(pair))
             .with_state(lan_state.clone());
-        app = app
-            .merge(ticket_router)
-            .route_layer(middleware::from_fn_with_state(lan_state, require_lan_token))
-            .merge(pair_router);
+        pairing = Some(pair_router);
+        gate_state = lan_state;
 
         println!(
             "\n[AETHER1] --lan certificate fingerprint (SHA-256):\n\n    {}\n\n\
@@ -485,7 +624,46 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             Ok(guard) => _announcement = Some(guard),
             Err(e) => eprintln!("[AETHER1] could not announce on the LAN: {e} (still serving)"),
         }
+    } else {
+        let auth = serve_auth::load_local().expect("could not set up this computer's key");
+        gate_state = LanState {
+            auth: Arc::new(auth),
+            limiter: Arc::new(AttemptLimiter::new()),
+            tickets: Arc::new(TicketStore::new()),
+            // Nothing pairs with loopback, so there is no proof to salt and no certificate.
+            fingerprint: Arc::new(String::new()),
+            engine: engine.clone(),
+        };
+        // The path, never the key: this line ends up in logs/aether1.log under
+        // start_daemon.sh, and a key in a log is a key anyone who reads logs holds.
+        println!(
+            "[AETHER1] this computer's key is in {} -- open {} to reach the HUD with it.",
+            project_root()
+                .join("backend")
+                .join("serve_local_token")
+                .display(),
+            serve_auth::local_open_path().display()
+        );
     }
+
+    // One gate, applied once, for both modes: `/api/ws-ticket` is merged before it so that
+    // buying a ticket needs a token, and `/api/pair` (--lan only) is merged after it so that
+    // pairing does not. The `route_layer` covers every `/api` and `/ws` route already on
+    // `app`, which is what lets `CallerOf` treat a missing caller as the owner: there is no
+    // route left that reaches a handler without going through here.
+    let ticket_router = Router::new()
+        .route("/api/ws-ticket", post(ws_ticket))
+        .with_state(gate_state.clone());
+    let app = app
+        .merge(ticket_router)
+        .route_layer(middleware::from_fn_with_state(
+            gate_state,
+            require_lan_token,
+        ));
+    let app = match pairing {
+        Some(pair_router) => app.merge(pair_router),
+        None => app,
+    };
 
     let app = app
         .fallback_service(static_service)
@@ -645,10 +823,12 @@ fn unauthorized() -> Response {
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({
             "error": "pairing required",
-            "hint": "POST your pairing phrase to /api/pair to get a token, then send it back \
-                      as `Authorization: Bearer <token>`. For a WebSocket, POST to \
-                      /api/ws-ticket with that token and offer the ticket it returns as the \
-                      `aether1.ticket.<ticket>` subprotocol"
+            "hint": "Send a token as `Authorization: Bearer <token>`. Over --lan a device gets \
+                      one by pairing at /api/pair. On this computer the token is the key in \
+                      backend/serve_local_token, and opening backend/serve_local_open.html \
+                      gives it to a browser. For a WebSocket, POST to /api/ws-ticket with that \
+                      token and offer the ticket it returns as the `aether1.ticket.<ticket>` \
+                      subprotocol"
         })),
     )
         .into_response()
@@ -719,16 +899,33 @@ async fn require_lan_token(
     // decoration rather than a boundary.
     if is_socket_route(&request) {
         return match ticket_from_subprotocol(&request) {
-            Some(ticket) if lan.tickets.spend(&ticket) => {
-                lan.limiter.record_success(ip);
-                next.run(request).await
-            }
-            // A ticket that does not match is either a guess at 256 bits of randomness or a
-            // replay of one already spent. Both are worth counting.
-            Some(_) => {
-                lan.limiter.record_failure(ip);
-                stale_ticket()
-            }
+            Some(ticket) => match lan.tickets.redeem(&ticket) {
+                serve_auth::Redeemed::Accepted(holder) => {
+                    lan.limiter.record_success(ip);
+                    // The socket is the device's that asked for the ticket, resolved now the
+                    // way its token would be, so a member's socket speaks in their space and
+                    // not the owner's. A ticket that names no device is from a build that
+                    // did not record one; the household is the space that can be trusted
+                    // with least, so that is what it gets rather than the owner's.
+                    let caller = match holder {
+                        Some(holder) => {
+                            members::resolve(&holder.owner, &holder.label, lan.engine.db())
+                        }
+                        None => members::Caller::Shared {
+                            device: "a socket".to_string(),
+                        },
+                    };
+                    let mut request = request;
+                    request.extensions_mut().insert(caller);
+                    next.run(request).await
+                }
+                // A ticket that does not match is either a guess at 256 bits of randomness or
+                // a replay of one already spent. Both are worth counting.
+                serve_auth::Redeemed::Refused => {
+                    lan.limiter.record_failure(ip);
+                    stale_ticket()
+                }
+            },
             // A device token offered here is a client that predates tickets, not a guess, so
             // it costs no attempts -- it would otherwise lock out a stale tab on reload.
             None if offered_device_token(&request) => token_not_accepted_on_socket(),
@@ -737,14 +934,27 @@ async fn require_lan_token(
     }
 
     match bearer_token(&request) {
-        Some(token) if lan.auth.accepts(&token) => {
+        Some(token) => {
+            let Some(device) = lan.auth.identify(&token) else {
+                // A token that is wrong is a guess, and guesses are what the budget is for.
+                lan.limiter.record_failure(ip);
+                return unauthorized();
+            };
             lan.limiter.record_success(ip);
+            // Whose request this is, worked out once here rather than in each handler that
+            // cares: the device list and the member list are both files that can change
+            // under a running server, and resolving twice in one request could answer
+            // twice differently.
+            let caller = members::resolve(&device.owner, &device.label, lan.engine.db());
+            let mut request = request;
+            request.extensions_mut().insert(caller);
+            // And the device itself, for `/api/ws-ticket`: a socket cannot carry this token,
+            // so the ticket it is opened with has to remember whose it is.
+            request.extensions_mut().insert(serve_auth::TicketHolder {
+                owner: device.owner.clone(),
+                label: device.label.clone(),
+            });
             next.run(request).await
-        }
-        // A token that is wrong is a guess, and guesses are what the budget is for.
-        Some(_) => {
-            lan.limiter.record_failure(ip);
-            unauthorized()
         }
         // A request carrying no credential at all is *not* counted, which is a change from
         // how this started out. The original reasoning was that a bare request looks like
@@ -787,6 +997,11 @@ struct PairRequest {
     /// it paired even if both are called the same thing.
     #[serde(default)]
     device: Option<String>,
+    /// Whether this device is shared by several people -- a screen on a wall, a tablet in
+    /// the kitchen -- rather than one person's. Asks for *less* than the default, which is
+    /// why a device is allowed to say it about itself; see where this is read, in `pair`.
+    #[serde(default)]
+    shared: bool,
 }
 
 /// The name a device gets when it did not choose one. A User-Agent is long and full of
@@ -829,8 +1044,14 @@ async fn pairing_identity(State(lan): State<LanState>) -> Response {
 /// short-lived one goes into a handshake. A device that can reach this route can already
 /// read everything a socket carries, so issuing a ticket grants nothing new -- it narrows
 /// what the handshake is worth to anyone who reads it later.
-async fn ws_ticket(State(lan): State<LanState>) -> Response {
-    match lan.tickets.mint() {
+async fn ws_ticket(
+    State(lan): State<LanState>,
+    holder: Option<axum::Extension<serve_auth::TicketHolder>>,
+) -> Response {
+    match lan
+        .tickets
+        .mint_for(holder.map(|axum::Extension(holder)| holder))
+    {
         Ok(ticket) => (
             // A ticket is a credential with a one-minute life; a cache holding one is a
             // cache handing out a credential, and a revalidation is cheaper than a socket.
@@ -942,7 +1163,17 @@ async fn pair(
         .device
         .filter(|chosen| !chosen.trim().is_empty())
         .unwrap_or_else(|| label_from_user_agent(&headers, peer));
-    match lan.auth.add_device(&label) {
+    // A device may declare itself *shared* as it pairs, and may not declare itself
+    // anybody's. The asymmetry is the point: asking to be trusted less is safe from any
+    // source, while a credential that could name its own holder would let a screen on a
+    // wall claim to be a person. Raising a device to a member is `set_device_owner`, which
+    // is the owner's call and cannot be reached by presenting anything.
+    let belongs = if req.shared {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        serve_auth::DeviceOwner::Owner
+    };
+    match lan.auth.add_device(&label, belongs) {
         Ok(device_token) => Json(serde_json::json!({ "token": device_token })).into_response(),
         Err(e) => internal_error(e).into_response(),
     }
@@ -970,6 +1201,7 @@ struct ChatRequest {
 /// matching what the old Python /api/chat did and what app.js's non-Tauri branch reads.
 async fn chat(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     headers: header::HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
@@ -991,6 +1223,9 @@ async fn chat(
             // Held for the whole answer: the flag is thread-local, and this is the thread
             // the answer is produced on.
             let _relaying = relayed.then(crate::peers::Relaying::begin);
+            // Whose conversation and whose vault this answer reads and writes -- see
+            // `crate::spaces`. Opened on this thread for the same reason as the flag above.
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
             commands::generate_response_streamed_with_media(
                 &engine,
                 message,
@@ -1043,9 +1278,13 @@ struct ActionsQuery {
 
 async fn get_actions(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<ActionsQuery>,
 ) -> Json<Vec<llm::ActionRecord>> {
-    Json(commands::recent_actions(&state.engine, q.limit))
+    Json(visible_actions(
+        &caller,
+        commands::recent_actions(&state.engine, q.limit),
+    ))
 }
 
 /// Takes a WAV recording made in the page and returns what was said. The body is raw
@@ -1163,8 +1402,13 @@ struct RevokeRequest {
 /// Revoking from a browser can cut off the browser doing the revoking -- that is the point
 /// of `revoke all`, and the frontend says so before it asks.
 async fn revoke_device(
+    CallerOf(caller): CallerOf,
     Json(req): Json<RevokeRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // `id: "all"` revokes every device including the owner's, so without this a member
+    // could lock the owner out of their own machine until they paired again. Taking access
+    // away is the same authority as giving it.
+    the_owner_alone(&caller, "Revoking a device")?;
     crate::profile::revoke(&req.id)
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1234,21 +1478,109 @@ async fn clear_persona_voice(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
-async fn get_pending_actions(State(state): State<AppState>) -> Json<Vec<llm::ActionRecord>> {
-    Json(commands::pending_actions(&state.engine))
+async fn get_pending_actions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<Vec<llm::ActionRecord>> {
+    Json(visible_actions(
+        &caller,
+        commands::pending_actions(&state.engine),
+    ))
+}
+
+/// The action log as one caller may see it.
+///
+/// Somebody who may approve sees every proposal in the house, because answering them is
+/// their job -- and what a card shows is the request itself, which the approver has to read
+/// to say yes to it. Anybody else sees only what was asked for in their own space
+/// (`crate::spaces`): the log carries a tool's arguments and output, and a note somebody's
+/// companion wrote is theirs.
+///
+/// Either way a conversation is named only to the space it belongs to, by the id that space
+/// knows it by. An approver looking at Millie's proposal is not handed Millie's
+/// conversation key, which is what `resume_after_action` would carry on.
+fn visible_actions(
+    caller: &members::Caller,
+    records: Vec<llm::ActionRecord>,
+) -> Vec<llm::ActionRecord> {
+    let mine = crate::spaces::Space::of(caller);
+    let approver = caller.may_approve();
+    records
+        .into_iter()
+        .filter_map(|mut record| {
+            let theirs = record
+                .session_id
+                .as_deref()
+                .map(crate::spaces::Space::of_key)
+                .unwrap_or(crate::spaces::Space::Owner);
+            if theirs != mine && !approver {
+                return None;
+            }
+            record.session_id = record
+                .session_id
+                .as_deref()
+                .and_then(|key| mine.client_id(key))
+                .map(str::to_string);
+            Some(record)
+        })
+        .collect()
 }
 
 async fn approve_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The consent card is the one thing standing between a conversation and a tool that
+    // changes the machine. A member can raise a proposal by asking for something; whoever
+    // the owner has let approve things is who answers it. Default authority for a new
+    // member is to approve nothing, so this refuses by default rather than by
+    // configuration.
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal_to_approve(&caller, "Approving this"),
+        ));
+    }
     let engine = state.engine.clone();
+    let approver = caller.describe();
     // Blocking: approving runs the tool, and a tool can take as long as the work takes.
-    tokio::task::spawn_blocking(move || commands::approve_action(&engine, id))
-        .await
-        .map_err(internal_error)?
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+    tokio::task::spawn_blocking(move || {
+        // The approver's own space, so `approve_action` can tell whether the conversation it
+        // resumes is theirs; the tool itself runs in the space of whoever asked for it.
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::approve_action(&engine, id, &approver)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+}
+
+/// The operator's answer to a question the companion asked. Open to the caller whose
+/// conversation it was and to nobody else -- see `commands::answer_question` -- so unlike
+/// approving there is no authority to hold: it is the speaker's own say.
+async fn answer_question(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Path(id): Path<i64>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answerer = caller.describe();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::answer_question(&engine, id, &body.answer, &answerer)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// The browser twin of `resume_after_action_rust`. It waits for the whole answer rather than
@@ -1256,10 +1588,14 @@ async fn approve_action(
 /// resumed turn is short enough that buffering it is not the thing worth fixing here.
 async fn resume_after_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || {
+        // Only the conversation's own space may carry it on -- `resume_after_action` refuses
+        // anybody else's, and this is what tells it who is asking.
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
         commands::resume_after_action(&engine, id, &mut |_delta| {}, &mut |_delta| {})
     })
     .await
@@ -1268,10 +1604,42 @@ async fn resume_after_action(
     .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+/// Whether this caller may undo or decline action `id`.
+///
+/// Their own, always: it was asked for in their conversation. Anybody else's only if they are
+/// somebody the owner lets approve things, the same people who could have said yes to it.
+/// Without this a member could decline or undo what was asked for in another member's
+/// conversation by counting up action ids, which `get_actions` no longer shows them.
+fn may_answer_action(
+    caller: &members::Caller,
+    engine: &llm::LlmEngine,
+    id: i64,
+) -> Result<(), (StatusCode, String)> {
+    let theirs = engine
+        .db()
+        .get_action(id)
+        .ok()
+        .flatten()
+        .and_then(|record| record.session_id)
+        .map(|key| crate::spaces::Space::of_key(&key))
+        .unwrap_or(crate::spaces::Space::Owner);
+    if theirs == crate::spaces::Space::of(caller) || caller.may_approve() {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "That was asked for in somebody else's conversation, so it is theirs to answer."
+                .to_string(),
+        ))
+    }
+}
+
 async fn undo_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    may_answer_action(&caller, &state.engine, id)?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::undo_action(&engine, id))
         .await
@@ -1282,8 +1650,10 @@ async fn undo_action(
 
 async fn reject_action(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    may_answer_action(&caller, &state.engine, id)?;
     commands::reject_action(&state.engine, id)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -1315,10 +1685,91 @@ struct AlwaysAllowRequest {
 
 async fn set_always_allowed(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<AlwaysAllowRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // A standing exception is approval given once for every time afterwards, so it belongs
+    // to whoever may approve at all -- which, since Trident chose a full admin, is an admin
+    // as well as the owner. Worth saying why it is not held back: `tool_always_allow` is
+    // not a key `/api/settings` will write (the allowlist from #304 refuses it), so this is
+    // genuinely a second door rather than a lock in front of an open one -- and a lock kept
+    // against somebody who may turn the sandbox off would be the decoration.
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Allowing a tool without asking"),
+        ));
+    }
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// Aurora's browser holds the owner's logins, so what it is showing, and the controls on
+/// it, belong to whoever may approve -- the same people its cards go to. Anybody else is
+/// told it is closed rather than shown where it is.
+fn browser_caller(caller: &members::Caller, action: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_approve() {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, members::refusal(caller, action)))
+    }
+}
+
+async fn browser_status(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<crate::browser::Status> {
+    if browser_caller(&caller, "Seeing Aurora's browser").is_err() {
+        return Json(crate::browser::Status::default());
+    }
+    Json(commands::browser_status(&state.engine))
+}
+
+#[derive(Deserialize)]
+struct BrowserTakeOverRequest {
+    taken: bool,
+}
+
+async fn browser_take_over(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<BrowserTakeOverRequest>,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    browser_caller(&caller, "Taking over Aurora's browser")?;
+    Ok(Json(commands::browser_take_over(&state.engine, req.taken)))
+}
+
+async fn browser_stop(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    browser_caller(&caller, "Stopping Aurora's browser")?;
+    // Closing waits a few seconds for the browser to go, which is not for the runtime's
+    // own threads.
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::browser_stop(&engine))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct BrowserSiteRequest {
+    site: String,
+    allowed: bool,
+}
+
+async fn browser_allow_site(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<BrowserSiteRequest>,
+) -> Result<Json<crate::browser::Status>, (StatusCode, String)> {
+    // A standing yes for a site, given once for every time after -- the same kind of
+    // answer as always-allow, and held back from the same people.
+    browser_caller(&caller, "Letting Aurora use a site without asking")?;
+    commands::browser_allow_site(&state.engine, &req.site, req.allowed)
+        .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
@@ -1392,14 +1843,18 @@ struct GenesisRequest {
 /// non-Tauri branch expects audio_url straight back in the response -- so do that here too.
 async fn genesis(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<GenesisRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let mut result =
-        tokio::task::spawn_blocking(move || commands::agent_genesis(&engine, req.purpose))
-            .await
-            .map_err(internal_error)?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // The greeting is stored in the caller's own default conversation, not the owner's.
+    let mut result = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::agent_genesis(&engine, req.purpose)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let greeting = result
         .get("greeting")
@@ -1522,6 +1977,44 @@ async fn code_local_models() -> Json<Vec<commands::LocalModelChoice>> {
     )
 }
 
+/// Every job and the model earmarked for it, so one request answers "which model does this
+/// machine use for which job".
+async fn task_seats(State(state): State<AppState>) -> Json<Vec<crate::llm::seats::Seat>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::task_seats(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+/// What a seat may be set to, from the endpoint these jobs run against.
+async fn task_seat_choices(State(state): State<AppState>) -> Json<Value> {
+    let engine = state.engine.clone();
+    let choices = tokio::task::spawn_blocking(move || commands::task_seat_choices(&engine)).await;
+    Json(match choices {
+        Ok(choices) => serde_json::to_value(choices).unwrap_or_else(|_| serde_json::json!({})),
+        Err(_) => serde_json::json!({"endpoint": "", "models": []}),
+    })
+}
+
+#[derive(Deserialize)]
+struct TaskModelRequest {
+    kind: String,
+    /// Absent or empty clears the pick, which is not the same as picking nothing.
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn set_task_model(
+    State(state): State<AppState>,
+    Json(req): Json<TaskModelRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    commands::set_task_model(&state.engine, &req.kind, req.model.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 #[derive(Deserialize)]
 struct CodeModelPreferenceRequest {
     model: String,
@@ -1630,6 +2123,14 @@ struct TaskTitleRequest {
 }
 
 #[derive(Deserialize)]
+struct TaskKindRequest {
+    id: String,
+    /// Absent, null or empty clears the kind.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TaskFlagRequest {
     id: String,
     #[serde(default)]
@@ -1672,6 +2173,62 @@ async fn code_tasks(State(state): State<AppState>) -> Json<Vec<crate::code_tasks
     )
 }
 
+async fn code_journal(
+    State(state): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Result<Json<Vec<llm::ActionRecord>>, (StatusCode, String)> {
+    let rows = tokio::task::spawn_blocking(move || {
+        commands::code_journal(&state.engine, query.task.as_deref(), Some(100))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct CheckpointRequest {
+    reference: String,
+    #[serde(default)]
+    fingerprint: String,
+}
+
+async fn code_checkpoint_preview(
+    State(state): State<AppState>,
+    Json(req): Json<CheckpointRequest>,
+) -> Result<Json<crate::code_checkpoint::Preview>, (StatusCode, String)> {
+    let plan = tokio::task::spawn_blocking(move || {
+        commands::code_checkpoint_preview(&state.engine, Some(&req.reference))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(plan))
+}
+
+async fn code_checkpoint_list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::code_checkpoint::Checkpoint>>, (StatusCode, String)> {
+    let rows = tokio::task::spawn_blocking(move || commands::code_checkpoint_list(&state.engine))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(rows))
+}
+
+async fn code_checkpoint_restore(
+    State(state): State<AppState>,
+    Json(req): Json<CheckpointRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let report = tokio::task::spawn_blocking(move || {
+        commands::code_checkpoint_restore(&state.engine, &req.reference, &req.fingerprint)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "report": report })))
+}
+
 async fn code_task_create(
     State(state): State<AppState>,
     Json(req): Json<NewTaskRequest>,
@@ -1707,6 +2264,33 @@ async fn code_task_rename(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(task))
+}
+
+async fn code_task_kind(
+    State(state): State<AppState>,
+    Json(req): Json<TaskKindRequest>,
+) -> Result<Json<crate::code_tasks::Task>, (StatusCode, String)> {
+    let task = tokio::task::spawn_blocking(move || {
+        commands::code_task_set_kind(&state.engine, &req.id, req.kind.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(task))
+}
+
+/// What a task's next turn will run on, for the strip above the composer.
+async fn code_task_model(
+    State(state): State<AppState>,
+    Query(query): Query<TaskQuery>,
+) -> Result<Json<crate::code_tasks::TaskModel>, (StatusCode, String)> {
+    let chosen = tokio::task::spawn_blocking(move || {
+        commands::code_task_model(&state.engine, query.task.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(chosen))
 }
 
 async fn code_task_done(
@@ -1826,8 +2410,15 @@ async fn run_agents(
 /// Browser-transport twin of code_set_level_rust.
 async fn code_level(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The level *is* the boundary: `Level::Unrestricted` applies
+    // `code_sandbox::UNCONFINED_SETTING` through `Level::apply`, so this route reaches the
+    // same switch `/api/settings` refuses. Gating one door and not the other would have
+    // made that refusal decorative -- found by review on the first version of this change,
+    // which did exactly that.
+    owner_only(&caller, "Changing the autonomy level")?;
     let level = body
         .get("level")
         .and_then(Value::as_str)
@@ -1859,8 +2450,11 @@ async fn code_effective(
 /// policy file proposes.
 async fn code_policy_pending(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // Accepting a project's proposed policy is an approval, and approvals are the owner's.
+    owner_only(&caller, "Accepting a project's policy")?;
     let accept = body.get("accept").and_then(Value::as_bool).ok_or((
         StatusCode::BAD_REQUEST,
         "say whether to accept: {\"accept\": true} or {\"accept\": false}".to_string(),
@@ -1890,8 +2484,10 @@ fn domain_of(body: &Value) -> String {
 
 async fn code_net_allow(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Letting the sandbox reach a host")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_allow(&state.engine, &domain))
@@ -1903,8 +2499,10 @@ async fn code_net_allow(
 
 async fn code_net_forget(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Changing which hosts the sandbox may reach")?;
     let domain = domain_of(&body);
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_forget(&state.engine, &domain))
@@ -1917,8 +2515,14 @@ async fn code_net_forget(
 /// Browser-transport twin of code_net_decide_rust: the HUD card's answer.
 async fn code_net_decide(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The card that decides whether a sandboxed command reaches a host it asked for. Its
+    // `project` answer writes that host into the policy, and even `once` lets the workspace
+    // out to somewhere a web page may have chosen -- so it is an approval, and a member who
+    // approves nothing does not approve this either.
+    owner_only(&caller, "Deciding whether the sandbox may reach a host")?;
     let id = body
         .get("id")
         .and_then(Value::as_str)
@@ -1940,7 +2544,9 @@ async fn code_net_decide(
 
 async fn code_net_clear(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    owner_only(&caller, "Clearing the sandbox's refused hosts")?;
     let status =
         tokio::task::spawn_blocking(move || commands::code_net_clear_denied(&state.engine))
             .await
@@ -2157,27 +2763,70 @@ struct LimitQuery {
 
 async fn get_messages(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Vec<llm::Message>>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let rows =
-        tokio::task::spawn_blocking(move || commands::get_messages(&engine, q.limit, q.session_id))
-            .await
-            .map_err(internal_error)?
-            // A refused conversation id is the caller's mistake, not the server's.
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let rows = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::get_messages(&engine, q.limit, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused conversation id is the caller's mistake, not the server's.
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(rows))
+}
+
+/// Whether this conversation was left mid-turn, and what its tools had already done.
+async fn get_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::interrupted_turn(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The browser twin of `resume_interrupted_turn_rust`: waits for the whole answer, as
+/// `resume_after_action` does, for the same reason. Only the conversation's own space can
+/// carry it on -- the key is derived from the caller, so there is no way to name another's.
+async fn resume_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::resume_interrupted_turn(&engine, q.session_id, &mut |_| {}, &mut |_| {})
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 async fn clear_messages(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || commands::clear_messages(&engine, q.session_id))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::clear_messages(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "cleared" })))
 }
 
@@ -2187,14 +2836,395 @@ struct SessionBody {
     title: Option<String>,
 }
 
-async fn list_sessions(
+/// Who is asking, and what that lets them do.
+///
+/// Every page in the interface was written when the answer was "the operator", and several
+/// of them still assume it: a member's phone draws the owner's consent cards and a kitchen
+/// screen offers a Save button that cannot save. This is the one read that lets a page know
+/// better before it offers something that will be refused.
+///
+/// Readable by anybody, because the answer is about the caller and tells them nothing they
+/// could not find out by trying.
+async fn whoami(
     State(state): State<AppState>,
-) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
+    CallerOf(caller): CallerOf,
+) -> Json<serde_json::Value> {
+    let mut who = members::whoami(&caller);
+    // A child's or teen's own screen says their messages are checked, so it says so before
+    // they find out from a held message. The age group comes from the database, which
+    // `members::whoami` does not read.
+    let group = match &caller {
+        members::Caller::Member(member) => state.engine.db().age_group(&member.id),
+        members::Caller::Shared { .. } => members::AgeGroup::Adult,
+    };
+    who["age_group"] = serde_json::json!(group);
+    Json(who)
+}
+
+/// Who lives here.
+///
+/// Readable by anybody who got through the door, including a shared screen: a household
+/// list is not a secret from the household, and the kitchen screen has to be able to show
+/// whose turn it is to do something. Nothing here is a credential -- see `members::new_id`.
+async fn list_members(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let rows = tokio::task::spawn_blocking(move || commands::list_sessions(&engine))
+    // With each member's age group, so Household can draw it. An age group is not a
+    // secret from the household any more than a name is.
+    tokio::task::spawn_blocking(move || commands::household(&engine))
         .await
         .map_err(internal_error)?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(Deserialize)]
+struct MemberName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MemberId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct MemberRename {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MemberAuthority {
+    id: String,
+    authority: members::Authority,
+}
+
+/// Adds somebody to the household. The owner's call, and the new member can approve
+/// nothing until the owner says otherwise -- `MemoryDb::add_member` does not take an
+/// authority for exactly that reason.
+async fn add_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberName>,
+) -> Result<Json<members::Member>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Adding somebody to the household")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.db().add_member(&req.name))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn rename_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberRename>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Renaming somebody")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.db().rename_member(&req.id, &req.name))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Changes what a member may do.
+///
+/// `MemoryDb::set_member_authority` refuses the *owner's own row*, so no call can leave the
+/// house without somebody who can approve things. It does **not** refuse raising another
+/// member to `Authority::Owner`, and an earlier version of this comment said it did.
+///
+/// The Household pane has a control on this route, and it offers two of the three values:
+/// a member can be made an `Admin` and taken back down. A second `Owner` is reachable by a
+/// request and by nothing a person can tap. That is still the right shape now that an admin
+/// runs the machine, because the one thing the owner has left is deciding who lives here --
+/// a button that hands *that* away as a side effect of promoting somebody would be a
+/// different decision from the one that was made, and it is not this route's to make.
+async fn set_member_authority(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberAuthority>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Changing what somebody may do")?;
+    // A child or a teen is never raised to admin; the window refuses the same way.
+    commands::may_take_authority(&state.engine, &req.id, req.authority)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let engine = state.engine.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        engine.db().set_member_authority(&req.id, req.authority)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if changed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "no such member, or that is the owner's own row".to_string(),
+        ))
+    }
+}
+
+/// Takes somebody out of the household. Their conversations and memories stay -- see
+/// `MemoryDb::remove_member` for why that is deliberate rather than unfinished.
+async fn remove_member(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberId>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Removing somebody from the household")?;
+    let engine = state.engine.clone();
+    let removed = tokio::task::spawn_blocking(move || engine.db().remove_member(&req.id))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            "no such member, or that is the owner".to_string(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceOwnerRequest {
+    /// The device's short id, as `aether1 devices` lists it.
+    device: String,
+    /// Whose it is now. Absent means the owner's own.
+    #[serde(default)]
+    member: Option<String>,
+    /// Whether it is a shared screen rather than one person's. Wins over `member`, because
+    /// a request that says both is a request whose intent cannot be read, and the reading
+    /// that grants less is the one to take.
+    #[serde(default)]
+    shared: bool,
+}
+
+/// Records whose a paired device is.
+///
+/// The only way a device can be raised from shared to somebody's, and it is the owner's
+/// call made about the device rather than by it. A device cannot say whose it is: see
+/// `pair`, where declaring yourself *shared* is allowed precisely because it asks for less.
+async fn set_device_owner(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<DeviceOwnerRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying whose a device is")?;
+    let owner = if req.shared {
+        serve_auth::DeviceOwner::Shared
+    } else {
+        match req.member {
+            Some(id) => {
+                // A device pointed at a member who does not exist would resolve to a
+                // shared device anyway, which is safe but silently not what was asked.
+                let known = state
+                    .engine
+                    .db()
+                    .member(&id)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if known.is_none() {
+                    return Err((StatusCode::BAD_REQUEST, "no such member".to_string()));
+                }
+                serve_auth::DeviceOwner::Member(id)
+            }
+            None => serve_auth::DeviceOwner::Owner,
+        }
+    };
+    let auth = serve_auth::open_devices().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if auth
+        .set_device_owner(&req.device, owner)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::BAD_REQUEST, "no such device".to_string()))
+    }
+}
+
+/// Refuses anybody who may not change what the machine will do -- the owner and, since
+/// Trident's call, an admin. In the words `members::refusal` chooses.
+fn owner_only(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_write_settings() {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
+}
+
+/// Refuses anybody but the owner for the handful of calls that decide **who lives here**.
+///
+/// Kept apart from `owner_only` rather than folded into it, because the two now admit
+/// different people and the difference is the entire remaining meaning of the `Owner` rung.
+/// An admin runs the machine; the owner decides who may run it. The two directions an admin
+/// could otherwise take the house away from the person whose house it is are making more
+/// admins, and `revoke` with `id: "all"`, which cuts off every paired device at once.
+#[derive(Deserialize)]
+struct MemberAge {
+    id: String,
+    group: members::AgeGroup,
+}
+
+/// Marks a member as an adult, a teen or a child. The owner's call: it decides whose
+/// messages are checked and whose conversations the owner can read.
+async fn set_member_age(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberAge>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying how old somebody is")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_age_group(&engine, &req.id, req.group))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The house rules, and which local model would check against them now. Readable by the
+/// whole household: a teen whose messages are checked can see what they are checked for.
+async fn house_rules(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    // Blocking: looking for a running model probes the machine's ports.
+    tokio::task::spawn_blocking(move || commands::house_rules(&engine))
+        .await
+        .map_err(internal_error)
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct HouseRules {
+    rules: Vec<String>,
+}
+
+async fn save_house_rules(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<HouseRules>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Changing the house rules")?;
+    commands::save_house_rules(&state.engine, req.rules)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// What the house-rule check found. The owner's alone: a teen's flag goes to the owner and
+/// to nobody else in the house.
+async fn household_flags(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading the house-rule flags")?;
+    commands::household_flags(&state.engine)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(Deserialize)]
+struct FlagId {
+    id: i64,
+}
+
+async fn dismiss_household_flag(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<FlagId>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Dismissing a house-rule flag")?;
+    commands::dismiss_flag(&state.engine, req.id)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct ChildQuery {
+    id: String,
+    session: Option<String>,
+    name: Option<String>,
+}
+
+/// A child's conversations and notes, for the owner. The owner check is here, on the door;
+/// the child check is `spaces::Speaking::for_child`, which refuses a teen's or an adult's.
+async fn child_sessions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_sessions(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_messages(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Vec<llm::Message>>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's conversations")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_messages(&engine, &q.id, q.session))
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_notes(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_notes(&engine, &q.id))
+        .await
+        .map_err(internal_error)?
+        .map(|notes| Json(serde_json::json!(notes)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+async fn child_note(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<ChildQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    the_owner_alone(&caller, "Reading a child's notes")?;
+    let name = q.name.unwrap_or_default();
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::child_note(&engine, &q.id, &name))
+        .await
+        .map_err(internal_error)?
+        .map(|note| Json(serde_json::json!(note)))
+        .map_err(|e| (StatusCode::FORBIDDEN, e))
+}
+
+fn the_owner_alone(caller: &members::Caller, what: &str) -> Result<(), (StatusCode, String)> {
+    if caller.may_change_the_household() {
+        return Ok(());
+    }
+    Err((StatusCode::FORBIDDEN, members::refusal(caller, what)))
+}
+
+async fn list_sessions(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Result<Json<Vec<llm::SessionSummary>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::list_sessions(&engine)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(rows))
 }
 
@@ -2208,27 +3238,35 @@ async fn new_session() -> Json<Value> {
 
 async fn rename_session(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<SessionBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     let title = req.title.unwrap_or_default();
-    tokio::task::spawn_blocking(move || commands::rename_session(&engine, req.session_id, title))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::rename_session(&engine, req.session_id, title)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "renamed" })))
 }
 
 async fn delete_session(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(req): Json<SessionBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
     let id = req.session_id.unwrap_or_default();
-    tokio::task::spawn_blocking(move || commands::delete_session(&engine, id))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::delete_session(&engine, id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
 }
 
@@ -2248,12 +3286,16 @@ async fn reset_benchmarks(
 /// under `--lan`.
 async fn open_vault_folder(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || commands::open_vault_folder(&engine))
-        .await
-        .map_err(internal_error)?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::open_vault_folder(&engine)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::json!({ "status": "opened" })))
 }
 
@@ -2262,12 +3304,85 @@ async fn open_vault_folder(
 /// outside the vault folder than the companion's own tools can -- vault::reader checks
 /// every name it is handed, both for its shape and, after canonicalising, for where it
 /// actually lands.
-async fn vault_notes(State(state): State<AppState>) -> Json<Vec<vault::reader::NoteSummary>> {
+async fn connectors_list(State(state): State<AppState>) -> Json<Vec<crate::connectors::Server>> {
     let engine = state.engine.clone();
     Json(
-        tokio::task::spawn_blocking(move || commands::vault_notes(&engine))
+        tokio::task::spawn_blocking(move || commands::connectors(&engine))
             .await
             .unwrap_or_default(),
+    )
+}
+
+async fn connectors_save(
+    State(state): State<AppState>,
+    Json(servers): Json<Vec<crate::connectors::Server>>,
+) -> Result<Json<Vec<crate::connectors::Server>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || commands::save_connectors(&engine, servers))
+        .await
+        .map_err(internal_error)?
+        // A name that is not a name, a missing command, two connectors sharing a name: all
+        // of them are the caller's mistake rather than the server's.
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct ConnectorName {
+    name: String,
+}
+
+/// Starts one connector and asks it what it offers.
+///
+/// Deliberately a request of its own rather than something saving a connector does for
+/// you: starting somebody else's program is an act, and it happens when the operator
+/// presses the button that says so.
+async fn connectors_check(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorName>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server =
+        tokio::task::spawn_blocking(move || commands::probe_connector(&engine, &body.name))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorAllow {
+    name: String,
+    tool: String,
+    allowed: bool,
+}
+
+async fn connectors_allow(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorAllow>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::allow_connector_tool(&engine, &body.name, &body.tool, body.allowed)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
+async fn vault_notes(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Json<Vec<vault::reader::NoteSummary>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+            commands::vault_notes(&engine)
+        })
+        .await
+        .unwrap_or_default(),
     )
 }
 
@@ -2278,31 +3393,164 @@ struct NoteQuery {
 
 async fn vault_note(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Query(q): Query<NoteQuery>,
 ) -> Result<Json<vault::reader::NoteView>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let view = tokio::task::spawn_blocking(move || commands::vault_note(&engine, &q.name))
-        .await
-        .map_err(internal_error)?
-        // A refused name is the caller's mistake, not the server's: 404 rather than 500,
-        // and the same answer whether the note is missing or the path was never allowed,
-        // so a probe cannot use the difference to map the disk.
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    let view = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_note(&engine, &q.name)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused name is the caller's mistake, not the server's: 404 rather than 500,
+    // and the same answer whether the note is missing or the path was never allowed,
+    // so a probe cannot use the difference to map the disk.
+    .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     Ok(Json(view))
 }
 
-async fn vault_graph(State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize)]
+struct SaveNote {
+    name: String,
+    content: String,
+}
+
+/// The operator saving one of their own notes from the Memories pane.
+///
+/// A POST, so it is covered by `refuse_foreign_pages` the same way every other write here
+/// is: a page on another site cannot send one without an Origin that gives it away, and
+/// `--lan` is behind the pairing token. What it is *not* behind is the tool consent path,
+/// and `vault::save_note` says at length why that is right rather than an oversight.
+async fn vault_save_note(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<SaveNote>,
+) -> Result<Json<vault::Saved>, (StatusCode, String)> {
     let engine = state.engine.clone();
-    let graph = tokio::task::spawn_blocking(move || commands::vault_graph(&engine)).await;
+    let saved = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_save_note(&engine, &body.name, &body.content)
+    })
+    .await
+    .map_err(internal_error)?
+    // A refused name or an oversized note is the caller's mistake, and saying which keeps
+    // the pane able to show the operator why their save did not take.
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct UndoNote {
+    name: String,
+}
+
+/// Puts back what the last save replaced.
+async fn vault_restore_note(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<Json<vault::Saved>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_restore_note(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(saved))
+}
+
+/// The operator keeping a note as it is on disk after it was changed outside the app. Sealed
+/// as theirs from then on. A POST behind the same Origin and pairing rules as every other
+/// write here, and `Speaking::for_caller` points it at the caller's own vault.
+async fn vault_seal_accept(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_accept(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+async fn vault_seal_restore(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_restore(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RelatedQuery {
+    note: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
+}
+
+/// Which notes are near this one, or how two notes connect when `to` is given.
+async fn vault_related(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<RelatedQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        match q.to {
+            Some(ref to) if !to.trim().is_empty() => commands::vault_between(&engine, &q.note, to)
+                .map(|route| serde_json::json!({ "route": route })),
+            _ => commands::vault_related(&engine, &q.note, q.depth.unwrap_or(2))
+                .and_then(|found| serde_json::to_value(found).map_err(|e| e.to_string())),
+        }
+    })
+    .await
+    .map_err(internal_error)?
+    // A name no note matches is the caller's mistake, and the answer is the same whether
+    // the note is missing or never existed -- the same reasoning as `vault_note`.
+    .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(answer))
+}
+
+async fn vault_graph(State(state): State<AppState>, CallerOf(caller): CallerOf) -> Json<Value> {
+    let engine = state.engine.clone();
+    let graph = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_graph(&engine)
+    })
+    .await;
     Json(match graph {
         Ok(g) => serde_json::to_value(g).unwrap_or_else(|_| serde_json::json!({})),
         Err(_) => serde_json::json!({}),
     })
 }
 
-async fn vault_review(State(state): State<AppState>) -> Json<Value> {
+async fn vault_review(State(state): State<AppState>, CallerOf(caller): CallerOf) -> Json<Value> {
     let engine = state.engine.clone();
-    let review = tokio::task::spawn_blocking(move || commands::vault_review(&engine)).await;
+    let review = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_review(&engine)
+    })
+    .await;
     Json(match review {
         Ok(r) => serde_json::to_value(r).unwrap_or_else(|_| serde_json::json!({})),
         Err(_) => serde_json::json!({}),
@@ -2314,12 +3562,19 @@ struct SearchQuery {
     q: String,
 }
 
-async fn vault_search(State(state): State<AppState>, Query(sq): Query<SearchQuery>) -> Json<Value> {
+async fn vault_search(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(sq): Query<SearchQuery>,
+) -> Json<Value> {
     let engine = state.engine.clone();
     Json(
-        tokio::task::spawn_blocking(move || commands::vault_search(&engine, &sq.q))
-            .await
-            .unwrap_or_else(|_| serde_json::json!({})),
+        tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+            commands::vault_search(&engine, &sq.q)
+        })
+        .await
+        .unwrap_or_else(|_| serde_json::json!({})),
     )
 }
 
@@ -2334,8 +3589,20 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
 
 async fn save_settings(
     State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    // The owner's alone, and not because settings are precious. `/api/settings` reaches
+    // every security switch the Settings pane can save, `code_run_unconfined` among them,
+    // so a member who can write a setting can take the sandbox away from the coding agent.
+    // The allowlist from #304 decided *which* keys a request may write; this decides *who*
+    // may write one, and they are different questions -- neither closes the other.
+    if !caller.may_write_settings() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Changing settings"),
+        ));
+    }
     let settings = body.get("settings").cloned().unwrap_or(body);
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::save_settings(&engine, settings))
@@ -2413,12 +3680,18 @@ async fn tts(
     ))
 }
 
-async fn ws_chat(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_chat(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+) -> Response {
+    // The caller is read from the upgrade request, which passed the token layer like any
+    // other: a socket is the same person as the request that opened it.
     ws.protocols([WS_PROTOCOL])
-        .on_upgrade(move |socket| chat_socket(socket, state))
+        .on_upgrade(move |socket| chat_socket(socket, state, caller))
 }
 
-async fn chat_socket(mut socket: WebSocket, state: AppState) {
+async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Caller) {
     let Some(Ok(Message::Text(raw))) = socket.recv().await else {
         return;
     };
@@ -2468,6 +3741,7 @@ async fn chat_socket(mut socket: WebSocket, state: AppState) {
         let handover_tx = tx.clone();
         let thought_tx = tx.clone();
         tokio::task::spawn_blocking(move || {
+            let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
             commands::generate_response_streamed_with_media(
                 &engine,
                 message,
@@ -2658,6 +3932,39 @@ mod foreign_page_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod unsigned_write_tests {
+    use super::unsigned_write;
+    use axum::http::Method;
+
+    #[test]
+    fn a_write_with_no_origin_is_refused_on_loopback() {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(unsigned_write(false, &method, None).is_some(), "{method}");
+        }
+    }
+
+    #[test]
+    fn the_hud_and_plain_reads_pass() {
+        // The HUD's own writes carry its origin; whether it is the right one is foreign_page's
+        // question, asked first.
+        assert_eq!(
+            unsigned_write(false, &Method::POST, Some("http://localhost:8378")),
+            None
+        );
+        // Loading the page, a WebSocket upgrade, and a preflight send no Origin or don't need
+        // one, and change nothing.
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert_eq!(unsigned_write(false, &method, None), None, "{method}");
+        }
+    }
+
+    #[test]
+    fn lan_peers_which_send_no_origin_are_left_to_their_tokens() {
+        assert_eq!(unsigned_write(true, &Method::POST, None), None);
     }
 }
 

@@ -455,3 +455,15 @@ jobs:
       # picker offers to play. It skips rather than fails when the network is unreachable.
       - name: Check every offered voice is a voice that exists
         run: ./scripts/check_voice_catalogue.sh
+
+      # The operator's rule for every answer, in chat and in the coding panel: "I never want
+      # an answer invented. It must always be cited facts." This checks that every piece of
+      # the citation audit is still wired in.
+      - name: Check answers are still held to their sources
+        run: ./scripts/check_grounding.sh
+
+      # Each household member has their own conversations and notes. A server handler that
+      # touches either without opening the caller's space answers in the owner's instead,
+      # which is how the live chat socket first leaked: its ticket remembered nobody.
+      - name: Check every conversation and note route opens the caller's space
+        run: ./scripts/check_member_spaces.sh

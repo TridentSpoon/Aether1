@@ -1175,11 +1175,23 @@ runs perfectly and simply says it cannot check for updates.
    `minisign -G -W -p minisign.pub -s minisign.key`. Put the contents of `minisign.key` in a
    repository **secret** named `MINISIGN_SECRET_KEY`, and the bare base64 line from
    `minisign.pub` (the second line, not the comment) in a repository *variable* named
-   `AETHER1_MINISIGN_PUBLIC_KEY`. Keep `minisign.key` somewhere safe and off the repository:
-   losing it means every copy already out there stops accepting new releases.
+   `AETHER1_MINISIGN_PUBLIC_KEY` -- pasting the whole two-line file there works too, since
+   both halves of the pipeline read it through `scripts/minisign_public_key.sh`. Keep
+   `minisign.key` somewhere safe and off the repository: losing it means every copy already
+   out there stops accepting new releases.
 
 Set both or neither -- the release workflow fails on half a keypair rather than shipping
-signatures nothing can check, or apps that reject every release.
+signatures nothing can check, or apps that reject every release. It asks that question in
+its first job, in a few seconds, by signing a scratch file and verifying it: a keypair that
+does not work costs a ten-second job rather than the whole build matrix and a tag to push
+again.
+
+**Set them before the tag, not after.** A release run reads the pair when it starts, and a
+keypair added while one is in flight -- or after it has finished -- changes nothing about
+the assets already published. An unsigned release is fixed by deleting it, deleting the tag,
+and pushing the same tag again. The copies already installed matter here too: a build made
+before the public key existed carries none, so it cannot check *any* release and says so
+instead of updating. One install by hand gets a machine onto the signed track.
 
 ### Serving the HUD to a browser
 
@@ -1187,12 +1199,26 @@ signatures nothing can check, or apps that reject every release.
 <http://localhost:8378> — the development flow, and the fallback if the native
 webview misbehaves. It listens on this machine only.
 
-That default matters: reaching 127.0.0.1 already means being a process on this machine, so
-loopback mode needs no password of its own -- the operating system is the password.
+It still asks for a key. Every program on this machine can reach 127.0.0.1, so without one
+any of them could change your settings through the server, sandbox switch included. The key
+is made the first time the server runs and kept in `backend/serve_local_token`, readable by
+you alone. You never type it: `start.sh` opens `backend/serve_local_open.html`, which hands
+the key to the browser, and opening that file again is how another tab gets in. Delete
+`serve_local_token` to make a new key; every open tab then has to be opened that way again.
+
+A script talking to the server sends the key, and for anything that changes something, the
+page's origin too, which every browser sends on its own:
+
+```bash
+curl -X POST http://localhost:8378/api/settings \
+  -H "Authorization: Bearer $(cat backend/serve_local_token)" \
+  -H "Origin: http://localhost:8378" \
+  -H "Content-Type: application/json" -d '{...}'
+```
 
 `aether1 --serve --lan` opens it to your whole network, for the case where you genuinely
-want the HUD on your phone or another machine in the house. Unlike loopback mode, this
-*does* need a password, and every device that gets in carries a token of its own.
+want the HUD on your phone or another machine in the house. Every device that gets in there
+carries a token of its own, which it gets by pairing.
 
 From the window, **Settings → Network & Remote → Pair a device** is the short way: it puts
 this machine on the network, shows a QR code and the address for the other device, and a

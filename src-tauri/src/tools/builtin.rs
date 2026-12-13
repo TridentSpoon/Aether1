@@ -108,17 +108,42 @@ impl Tool for ReadFile {
         // A note fetched by name is the strongest form of "this is where the answer came
         // from", so it is worth reporting to the HUD. Only vault files: the rest of the
         // filesystem is not the operator's memory and does not belong in that footer.
-        if let Some(note) = crate::vault::note_in_vault(ctx.db, &path) {
-            crate::vault::consulted::record(&note, crate::vault::consulted::How::Read);
+        let note = crate::vault::note_in_vault(ctx.db, &path);
+        if let Some(note) = &note {
+            crate::vault::consulted::record(note, crate::vault::consulted::How::Read);
         }
+
+        /* What the vault was sealed as, where a note has been changed from outside the app:
+        the sealed text and a sentence saying so, rather than the file -- see `vault::seal`.
+        A note nobody touched comes through exactly as before. */
+        let (shown, notice): (std::borrow::Cow<str>, Option<String>) = match note.as_deref() {
+            Some(note) => match crate::vault::seal::for_prompt(ctx.db, note) {
+                // Whatever the seal returns stands in for the file, including nothing at all
+                // for a note planted from outside: the text is withheld, not warned about.
+                Some((sealed, notice))
+                    if notice.is_some()
+                        && !matches!(
+                            crate::vault::seal::check(ctx.db, note),
+                            crate::vault::seal::State::Unverifiable
+                        ) =>
+                {
+                    (std::borrow::Cow::Owned(sealed), notice)
+                }
+                // As before, size cap and all, for a note that is as it was left.
+                Some((_, notice)) => (std::borrow::Cow::Borrowed(text), notice),
+                None => (std::borrow::Cow::Borrowed(text), None),
+            },
+            None => (std::borrow::Cow::Borrowed(text), None),
+        };
+        let notice = notice.map(|n| format!("\n{n}")).unwrap_or_default();
 
         Ok(Outcome::text(if truncated {
             format!(
-                "{} (first {MAX_FILE_BYTES} bytes of {total}):\n{text}\n[truncated]",
+                "{} (first {MAX_FILE_BYTES} bytes of {total}):\n{shown}\n[truncated]{notice}",
                 path.display(),
             )
         } else {
-            format!("{}:\n{text}", path.display())
+            format!("{}:\n{shown}{notice}", path.display())
         }))
     }
 }
@@ -312,7 +337,12 @@ impl Tool for SearchMemory {
         creates one, since `ensure` copies those rows into imported-memories.md and after
         that the vault search covers them. Reading both would mean answering the same fact
         twice under two names. */
-        if crate::vault::vault_path(ctx.db).exists() {
+        /* And the table is the owner's: it was written before anybody else could talk to
+        this machine. A member's turn searches their own vault whether or not it has a note
+        in it yet, rather than falling back to the owner's old facts. */
+        if crate::vault::vault_path(ctx.db).exists()
+            || crate::spaces::current() != crate::spaces::Space::Owner
+        {
             let results = crate::vault::search::search(ctx.db, query);
             return Ok(Outcome::text(crate::vault::search::render(
                 ctx.db, query, &results,
@@ -343,6 +373,65 @@ impl Tool for SearchMemory {
                 hits.join("\n")
             )
         }))
+    }
+}
+
+// ------------------------------------------------------------ related_notes
+
+pub struct RelatedNotes;
+
+impl Tool for RelatedNotes {
+    fn name(&self) -> &'static str {
+        "related_notes"
+    }
+
+    fn description(&self) -> &'static str {
+        "Follow the [[links]] between the operator's notes. Given one note, returns the notes within a few links of it, nearest first -- the reasons behind a decision and the things it touched, which keyword search cannot find because they do not share the topic's words. Given two notes, returns the chain of links connecting them. Returns note names to read with read_file, not their contents."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "The note to start from. `profile`, `profile.md` and `projects/aether1.md` all resolve."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Optional. With this, answers how `note` and this note connect instead of what is near `note`."
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Optional, 1 to 3, default 2. How many links out to walk. 1 is only the notes that name it directly."
+                }
+            },
+            "required": ["note"]
+        })
+    }
+
+    fn mutating(&self) -> bool {
+        false
+    }
+
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let note = string_arg(args, "note")?;
+        if !crate::vault::vault_path(ctx.db).exists() {
+            return Err("there is no vault yet, so there are no links to follow".to_string());
+        }
+        if let Some(to) = args
+            .get("to")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+        {
+            let (start, end, route) = crate::vault::related::between(ctx.db, note, to)?;
+            return Ok(Outcome::text(crate::vault::related::render_between(
+                &start, &end, &route,
+            )));
+        }
+        let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as u32;
+        let found = crate::vault::related::related(ctx.db, note, depth)?;
+        Ok(Outcome::text(crate::vault::related::render_related(&found)))
     }
 }
 
@@ -478,7 +567,8 @@ impl Tool for FetchUrl {
 
         /* Redirects are followed here rather than by the client, so that each hop is put
         to the same questions as the first: is it http or https, is it somewhere on the web
-        rather than on this machine, and does local-only mode allow it. Left to the client,
+        rather than on this machine, does local-only mode allow it, and -- once web pages
+        have been read this turn -- is a new site one the operator could have expected. Left to the client,
         a public page could answer "302, go to http://localhost:8378/..." and be obeyed. */
         let mut url = url.to_string();
         let mut hops = 0;
@@ -519,6 +609,12 @@ impl Tool for FetchUrl {
                     "{url} was still redirecting after {MAX_REDIRECTS} hops, so the page was \
                      not fetched"
                 ));
+            }
+            // A hop to another site is put to the question the first address was, because
+            // a redirect is a page asking for an address -- see `web_guard`.
+            if let Some(refusal) = super::web_guard::redirect_needs_asking(ctx, &url, next.as_str())
+            {
+                return Err(refusal);
             }
             url = next.to_string();
         };

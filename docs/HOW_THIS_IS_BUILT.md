@@ -29,6 +29,7 @@ them first is that the message is written for whoever broke it, and it tells you
 | --- | --- |
 | **Nothing leaves this machine when local-only mode is on.** One way to build an HTTP request; one HTTP client in the tree; every outbound socket enumerated with its reason and its gate; the TTS engine resolved against the mode; the policy actually loaded. | `check_egress_gate.sh` |
 | **The companion cannot reach the terminal.** No tool, no route, no record. | `check_terminal_isolation.sh` |
+| **An answer is never invented; it cites what it rests on.** Every source a turn has is numbered by the program (`tools/sources.rs`) -- the readings, each primed note, every tool result, each search result's link. The answer is audited on every way out of the turn: citations to numbers never handed out and links no source contained are removed, an answer that cites none of what it looked up is sent back once, and one that still rests on nothing says so. The HUD links each `[n]` to what it names. | `check_grounding.sh` |
 | **The content security policy stays strict.** It is what stands between a stray string and the whole program. | `check_csp.sh` |
 | **Every undockable panel's window is covered by a Tauri capability.** | `check_panel_capability.sh` |
 | **Every argument passed to a Tauri command is named the way Tauri will look for it.** | `check_invoke_arg_names.sh` |

@@ -68,7 +68,11 @@ pub fn generate_response_streamed_with_media(
         return Err("Add a message or image first".to_string());
     }
     validate_chat_media(media)?;
-    let session_id = valid_session_id(session_id)?;
+    // From here on the conversation is named by its stored key, which says whose it is --
+    // see `crate::spaces`. Everything below that writes or reads history, raises a proposal
+    // or journals the exchange is handed that key, so none of it can land in somebody
+    // else's conversation.
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
 
     let stored_prompt = if media.is_empty() {
         prompt.clone()
@@ -81,6 +85,25 @@ pub fn generate_response_streamed_with_media(
         )
     };
     engine.add_message(&session_id, "user", &stored_prompt);
+
+    /* A child's or teen's message is read against the house rules before anything answers
+    it, flow mode and instant commands included (`moderation`). Stored above either way, so
+    a held message is still in their conversation and the owner's flag points at something
+    real. When the check says not to answer, the companion says why, and that is the turn. */
+    if let crate::moderation::Screen::Answer(text) = crate::moderation::screen(engine, &prompt) {
+        sink(&text);
+        let agent_name = engine.agent_name();
+        engine.add_message(&session_id, &agent_name.to_lowercase(), &text);
+        return Ok(serde_json::json!({
+            "reply": text,
+            "reasoning": "",
+            "agent_name": agent_name,
+            "notes": crate::vault::consulted::to_json(&[]),
+            "sources": crate::tools::sources::to_json(&[]),
+            "handover": Value::Null,
+            "stats": Value::Null,
+        }));
+    }
 
     // Flow mode, before a word is generated: the question has to reach whoever it belongs
     // to, and the hand-off line belongs to the node on its way out, so it is said first and
@@ -122,13 +145,23 @@ pub fn generate_response_streamed_with_media(
         &mut tapped,
     );
     let notes = crate::vault::consulted::taken();
+    /* What the answer cites, read from the answer as it was returned -- after the audit in
+    the engine took out anything that was not a source -- and then the turn's numbering is
+    closed, so nothing of it is reported under the next answer. */
+    let cited = crate::tools::sources::cited_in(&reply);
+    crate::tools::sources::taken();
     let agent_name = engine.agent_name();
     /* Stored without its trace lines, shown with them. The trace is the machine explaining
     itself beside an answer; it is not part of the answer, and a model handed its own
     previous turn with `⚙ vault notes loaded: ...` in it writes that line itself from then
     on -- which an operator reads as the same line twice. Same lesson as the forged
     [TOOL RESULTS] block: never feed the machine's own envelope back as the model's words. */
-    let stored_reply = crate::tools::protocol::without_trace_lines(&reply);
+    /* And stored with what each citation was. The numbers are this turn's alone, so a bare
+    `[2]` in the transcript would mean nothing next turn -- see `sources::for_storage`. */
+    let stored_reply = crate::tools::sources::for_storage(
+        &crate::tools::protocol::without_trace_lines(&reply),
+        &cited,
+    );
     engine.add_message(&session_id, &agent_name.to_lowercase(), &stored_reply);
 
     // The exchange goes into the vault as well as the database, because the two are for
@@ -149,7 +182,15 @@ pub fn generate_response_streamed_with_media(
         "reasoning": reasoning,
         "agent_name": agent_name,
         "notes": crate::vault::consulted::to_json(&notes),
+        /* The sources the answer cites, by number, so the HUD can link each `[n]` in the
+        text to what it names. Only what was cited: the rest was looked at and not used. */
+        "sources": crate::tools::sources::to_json(&cited),
         "handover": handover.as_ref().map(handover_json),
+        /* What this one reply cost, beside the reply itself. The telemetry panel has
+        always carried the session totals, and a session total cannot answer "why was
+        that one slow" -- which is the question a 2.8 tok/s laptop makes somebody ask on
+        every turn. */
+        "stats": engine.last_turn_stats(),
     }))
 }
 
@@ -202,7 +243,11 @@ pub fn agent_genesis(engine: &LlmEngine, purpose: String) -> Result<Value, Strin
         return Err("Please provide a purpose description".to_string());
     }
     let identity = engine.generate_identity_from_purpose(&purpose);
-    engine.add_message("default", &identity.name.to_lowercase(), &identity.greeting);
+    engine.add_message(
+        &crate::spaces::current().storage_key(DEFAULT_SESSION),
+        &identity.name.to_lowercase(),
+        &identity.greeting,
+    );
 
     Ok(serde_json::json!({
         "name": identity.name,
@@ -234,7 +279,37 @@ pub fn agent_genesis(engine: &LlmEngine, purpose: String) -> Result<Value, Strin
 ///     never have more than one ready member.
 ///
 /// Read-only. Switching is `save_settings`, which already writes both halves at once.
+/// One provider's standing, as the picker reads it. Null for "nothing known", which is
+/// what a provider that reports no such headers must come back as.
+///
+/// The wording is left to the front end on purpose, the way `tools: null` already is: the
+/// same figure is said differently in an option label and in a pane row, and a sentence
+/// built here would have to be unpicked there to fit either.
+fn headroom_json(standing: llm::ledger::Standing) -> Value {
+    match standing {
+        llm::ledger::Standing::Unknown => Value::Null,
+        llm::ledger::Standing::Clear {
+            requests_left,
+            tokens_left,
+            left_percent,
+        } => serde_json::json!({
+            "spent": false,
+            "requests_left": requests_left,
+            "tokens_left": tokens_left,
+            "left_percent": left_percent,
+        }),
+        llm::ledger::Standing::Spent { clears_in } => serde_json::json!({
+            "spent": true,
+            "clears_in": clears_in,
+        }),
+    }
+}
+
 pub fn brains(engine: &LlmEngine) -> Value {
+    // So that the figures the picker shows are the ones from the last reply rather than the
+    // ones from the reply before it. The picker is often the first thing opened after a
+    // refusal, and a stale row is exactly what somebody would be opening it to check.
+    engine.absorb_provider_readings();
     let db = engine.db();
     let provider_key = db.get_setting_string("llm_provider", "offline");
     let model = db.get_setting_string("llm_model", "");
@@ -267,6 +342,11 @@ pub fn brains(engine: &LlmEngine) -> Value {
                 // stored for it. A gateway deliberately has none -- its model ids are
                 // whatever an administrator connected, and an invented one is a 404.
                 "model": entry.model,
+                // What this key has left, as the provider last reported it. Absent rather
+                // than zeroed where nothing is known, so the picker can say nothing at all
+                // about a provider that meters nothing -- an invented "100%" on a provider
+                // that never said would be the one figure somebody would plan around.
+                "headroom": headroom_json(entry.headroom),
             })
         })
         .collect();
@@ -504,7 +584,18 @@ pub fn start_local_server_tracked(engine: &LlmEngine) -> (Value, Option<std::pro
             None,
         );
     }
+    spawn_local_server()
+}
 
+/// The start itself, without the local-only question.
+///
+/// Split out for the house-rule check (`moderation`), which starts a local model server
+/// when a child's or teen's message needs checking and nothing is running. Trident asked
+/// for exactly that -- checking *"should always be done for child and teen accounts even if
+/// a local model needs to be spun up"* -- and starting a server on this machine sends
+/// nothing anywhere, so local-only mode, which is about what leaves the machine, has no
+/// reason to stop it there. The manual Start button still asks local-only mode first.
+pub fn spawn_local_server() -> (Value, Option<std::process::Child>) {
     // Ollama if it is installed, LM Studio's `lms` otherwise. Which one is not a
     // preference the operator should have to express: whichever is on the machine is the
     // one to start. See `local_server::startable`.
@@ -655,11 +746,24 @@ const MAX_SESSIONS: u32 = 200;
 /// boundary as much as a convenience -- the model is given the history of the session it
 /// is answering in and has no way to reach across to another one, or even to learn that
 /// another one exists.
+///
+/// And only the caller's own: the list is of the space this thread is speaking in (see
+/// `crate::spaces`), with each id turned back into the one the client knows. A row that
+/// does not belong to the space is dropped rather than shown under its stored key.
 pub fn list_sessions(engine: &LlmEngine) -> Result<Vec<llm::SessionSummary>, String> {
-    engine
+    let space = crate::spaces::current();
+    let prefix = space.prefix();
+    let rows = engine
         .db()
-        .list_sessions(MAX_SESSIONS)
-        .map_err(|e| e.to_string())
+        .list_sessions_in(prefix.as_deref(), MAX_SESSIONS)
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|mut row| {
+            row.id = space.client_id(&row.id)?.to_string();
+            Some(row)
+        })
+        .collect())
 }
 
 /// Mints an id for a new conversation. Nothing is written: a conversation starts existing
@@ -698,7 +802,7 @@ pub fn rename_session(
     }
     engine
         .db()
-        .set_session_title(&session_id, &title)
+        .set_session_title(&crate::spaces::current().storage_key(&session_id), &title)
         .map_err(|e| e.to_string())
 }
 
@@ -713,6 +817,8 @@ pub fn delete_session(engine: &LlmEngine, session_id: String) -> Result<(), Stri
     if session_id == DEFAULT_SESSION {
         return Err("The first conversation can be cleared, but not deleted".to_string());
     }
+    let session_id = crate::spaces::current().storage_key(&session_id);
+    forget_recap(engine, &session_id);
     engine
         .db()
         .delete_session(&session_id)
@@ -724,7 +830,7 @@ pub fn get_messages(
     limit: Option<u32>,
     session_id: Option<String>,
 ) -> Result<Vec<llm::Message>, String> {
-    let session_id = valid_session_id(session_id)?;
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
     Ok(engine
         .db()
         .get_messages(&session_id, limit.unwrap_or(50))
@@ -732,11 +838,40 @@ pub fn get_messages(
 }
 
 pub fn clear_messages(engine: &LlmEngine, session_id: Option<String>) -> Result<(), String> {
-    let session_id = valid_session_id(session_id)?;
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    forget_recap(engine, &session_id);
     engine
         .db()
         .clear_history(&session_id)
         .map_err(|e| e.to_string())
+}
+
+/// Deletes a conversation's recap note, if it has one.
+///
+/// **Clearing a conversation has to clear its summary too, and review caught that it did
+/// not.** `llm::recap` keeps what the dropped part of a long conversation said in
+/// `recap/<session>.md`, and the note is keyed on the conversation id -- which the app
+/// reuses, because "default" is the conversation every session-unaware caller lands in and
+/// cannot be deleted at all. So without this, somebody who cleared a long conversation got
+/// an empty transcript on screen and a summary of everything they had just cleared sent to
+/// the model on their very next question. Deleting the rows and leaving the summary is not
+/// a partial delete, it is the wrong one: the operator asked for the conversation to be
+/// gone, and the summary is the one copy of it that was still being read back to them.
+///
+/// `daily/` is untouched, and that is the same answer as everywhere else: it is the
+/// verbatim archive the operator asked for, written by a setting they gave once, and it is
+/// their folder to empty. The difference is that nothing sends a day note to a model
+/// unasked, where the recap goes out every turn.
+///
+/// Failure is swallowed on purpose. A note that cannot be removed -- a vault on a disk that
+/// has gone away, a file the operator has made read-only -- must not make clearing a
+/// conversation fail, because the rows are the thing they asked to be rid of. It is written
+/// before the rows go, so the one ordering that can be wrong is a cleared summary with the
+/// conversation still there, which the next question simply re-folds.
+fn forget_recap(engine: &LlmEngine, storage_key: &str) {
+    if let Some(path) = llm::recap_note_path(engine.db(), storage_key) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Throws away the model-speed scoreboard.
@@ -955,6 +1090,9 @@ pub fn forget_provider_account(engine: &LlmEngine, provider_key: &str) -> Result
     }
     let _ = db.delete_setting(&llm::endpoint_setting_for(provider));
     let _ = db.delete_setting(&llm::model_setting_for(provider));
+    // What that account had left is a fact about the account, so it goes with it. A
+    // provider set up again later starts as one nothing is known about, which is what it is.
+    let _ = db.forget_provider_headroom(provider.key());
     Ok(provider_accounts(engine))
 }
 
@@ -1527,11 +1665,45 @@ fn check_pane_settings(map: &serde_json::Map<String, Value>) -> Result<(), Strin
     Ok(())
 }
 
+/// What a provider's ledger row was recorded against: the key its replies were answered
+/// with, and the address they came from.
+///
+/// Never stored anywhere -- it is built, compared against itself a few lines later, and
+/// dropped. See `MemoryDb::forget_provider_headroom` for why the row is thrown away rather
+/// than filed under this.
+fn connection_identity(engine: &LlmEngine, provider: llm::Provider) -> String {
+    let db = engine.db();
+    let address = if provider == llm::Provider::Gateway {
+        db.get_setting_string(llm::GATEWAY_URL_SETTING, "")
+    } else {
+        db.get_setting_string(&llm::endpoint_setting_for(provider), "")
+    };
+    format!("{address}\u{0}{}", llm::api_key_for(db, provider))
+}
+
+/// Every online provider's connection identity, to be compared across a save.
+fn connection_identities(engine: &LlmEngine) -> Vec<(llm::Provider, String)> {
+    llm::auto::online_providers()
+        .map(|provider| (provider, connection_identity(engine, provider)))
+        .collect()
+}
+
 pub fn save_settings(engine: &LlmEngine, settings: Value) -> Result<(), String> {
     let Some(map) = settings.as_object() else {
         return Err("settings payload must be a JSON object".to_string());
     };
     check_pane_settings(map)?;
+    /* What every online provider's connection looked like before this save, so that the
+    ones it changes can have their recorded allowance thrown away. A ledger row is filed
+    under the provider, because the provider is all a response identifies -- so a key
+    pasted in to replace one that ran out would inherit the exhausted key's allowance and
+    Auto would go on keeping turns local for a window the new key never spent.
+
+    Taken as a before-and-after over the whole list rather than hooked onto each of the
+    four places a credential or address can be written. Those four are easy to write a
+    fifth beside, and a fifth that forgot this line would be a bug visible only to somebody
+    who had just paid for a new key. */
+    let before = connection_identities(engine);
     /* Which provider this payload is about. Settings saves the provider and its details
     in one request, so the stored value is still the *previous* provider at this point and
     reading it here would file OpenAI's key under Anthropic. */
@@ -1686,6 +1858,15 @@ pub fn save_settings(engine: &LlmEngine, settings: Value) -> Result<(), String> 
             crate::secrets::clear(engine.db(), llm::SHARED_KEY_SETTING);
         }
     }
+
+    // Best-effort, and after everything else: a row that outlives its connection costs a
+    // provider the operator may not be offered, but a failure to delete one must not cost
+    // them the save they actually asked for.
+    for (provider, was) in before {
+        if connection_identity(engine, provider) != was {
+            let _ = engine.db().forget_provider_headroom(provider.key());
+        }
+    }
     Ok(())
 }
 
@@ -1714,6 +1895,116 @@ pub fn vault_notes(engine: &LlmEngine) -> Vec<crate::vault::reader::NoteSummary>
     crate::vault::reader::notes(engine.db())
 }
 
+/// Every connector the operator has set up, with what each one last said it offered.
+///
+/// Read-only like the vault reader above, and for a narrower reason: the list is the
+/// operator's own, so reading it is theirs, but *running* one is a tool call that goes
+/// through the consent path like any other.
+pub fn connectors(engine: &LlmEngine) -> Vec<crate::connectors::Server> {
+    crate::connectors::load(engine.db())
+}
+
+/// Replaces the list of connectors.
+pub fn save_connectors(
+    engine: &LlmEngine,
+    servers: Vec<crate::connectors::Server>,
+) -> Result<Vec<crate::connectors::Server>, String> {
+    // The tools and the approvals a connector already has are not the operator's to type
+    // in: they are what the server said, and what the operator agreed to per tool. Carried
+    // over here rather than taken from the request, so a page cannot pre-approve a tool by
+    // posting a list that says it was already approved.
+    let existing = crate::connectors::load(engine.db());
+    let merged: Vec<crate::connectors::Server> = servers
+        .into_iter()
+        .map(|mut incoming| {
+            if let Some(old) = existing.iter().find(|s| s.name == incoming.name) {
+                // A connector whose command changed is a different program under the same
+                // name, so what the old one offered and what it was allowed to do do not
+                // carry over. Probing it again is what fills them back in.
+                let same_program = old.command == incoming.command && old.args == incoming.args;
+                incoming.tools = if same_program {
+                    old.tools.clone()
+                } else {
+                    Vec::new()
+                };
+                incoming.allowed = if same_program {
+                    old.allowed.clone()
+                } else {
+                    Vec::new()
+                };
+                incoming.status = if same_program {
+                    old.status.clone()
+                } else {
+                    "not checked yet".to_string()
+                };
+                // What the server said about itself belongs to the program it said it
+                // about, and so does the revision it was found speaking: a page cannot set
+                // either, and a different program starts again from not knowing.
+                if same_program {
+                    incoming.protocol = old.protocol.clone();
+                    incoming.reported_name = old.reported_name.clone();
+                    incoming.reported_version = old.reported_version.clone();
+                } else {
+                    incoming.protocol = String::new();
+                    incoming.reported_name = String::new();
+                    incoming.reported_version = String::new();
+                }
+            } else {
+                incoming.tools = Vec::new();
+                incoming.allowed = Vec::new();
+                incoming.status = "not checked yet".to_string();
+                incoming.protocol = String::new();
+                incoming.reported_name = String::new();
+                incoming.reported_version = String::new();
+            }
+            incoming
+        })
+        .collect();
+    crate::connectors::save(engine.db(), &merged)?;
+    Ok(merged)
+}
+
+/// Starts one connector, asks it what it offers, and remembers the answer.
+pub fn probe_connector(
+    engine: &LlmEngine,
+    name: &str,
+) -> Result<crate::connectors::Server, String> {
+    crate::connectors::probe(engine.db(), name)
+}
+
+/// Says whether one tool of one connector may run without the operator being asked.
+///
+/// Per tool, never per connector and never for `use_connector` as a whole -- see
+/// `Tool::pre_approved`. A tool the connector does not offer cannot be approved, so an
+/// approval can never be waiting for a name to come into existence.
+pub fn allow_connector_tool(
+    engine: &LlmEngine,
+    name: &str,
+    tool: &str,
+    allowed: bool,
+) -> Result<crate::connectors::Server, String> {
+    let db = engine.db();
+    let mut servers = crate::connectors::load(db);
+    let Some(server) = servers
+        .iter_mut()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(format!("no connector called {name}"));
+    };
+    if !server.tools.iter().any(|t| t.name == tool) {
+        return Err(format!(
+            "{name} does not offer a tool called {tool:?}; check the connector first"
+        ));
+    }
+    server.allowed.retain(|t| t != tool);
+    if allowed {
+        server.allowed.push(tool.to_string());
+    }
+    let updated = server.clone();
+    crate::connectors::save(db, &servers)?;
+    Ok(updated)
+}
+
 /// One note: its text, the links in it, and the notes pointing back at it.
 pub fn vault_note(
     engine: &LlmEngine,
@@ -1722,9 +2013,50 @@ pub fn vault_note(
     crate::vault::reader::read(engine.db(), name)
 }
 
+/// The operator's own edit to a note, from the Memories pane.
+pub fn vault_save_note(
+    engine: &LlmEngine,
+    name: &str,
+    content: &str,
+) -> Result<crate::vault::Saved, String> {
+    crate::vault::save_note(engine.db(), name, content)
+}
+
+/// Puts back what the last save from the pane replaced.
+pub fn vault_restore_note(engine: &LlmEngine, name: &str) -> Result<crate::vault::Saved, String> {
+    crate::vault::restore_note(engine.db(), name)
+}
+
+/// The operator keeping a note's text as it is on disk, after it was changed outside the app.
+pub fn vault_seal_accept(engine: &LlmEngine, name: &str) -> Result<(), String> {
+    crate::vault::seal::accept(engine.db(), name)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+pub fn vault_seal_restore(engine: &LlmEngine, name: &str) -> Result<(), String> {
+    crate::vault::seal::restore(engine.db(), name)
+}
+
 /// The vault as a graph, for drawing.
 pub fn vault_graph(engine: &LlmEngine) -> crate::vault::reader::Graph {
     crate::vault::reader::graph(engine.db())
+}
+
+/// Which notes are near this one in the vault's own link structure.
+///
+/// Backs both the `related_notes` tool and the Memories pane, so the companion and the
+/// operator are reading the same graph rather than two walks that could disagree.
+pub fn vault_related(
+    engine: &LlmEngine,
+    note: &str,
+    depth: u32,
+) -> Result<crate::vault::related::Related, String> {
+    crate::vault::related::related(engine.db(), note, depth)
+}
+
+/// How two notes connect, as the shortest chain of `[[links]]` between them.
+pub fn vault_between(engine: &LlmEngine, from: &str, to: &str) -> Result<Vec<String>, String> {
+    crate::vault::related::between(engine.db(), from, to).map(|(_, _, route)| route)
 }
 
 /// What a look over the vault found, handed to the operator rather than to the model.
@@ -1772,16 +2104,106 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// `session_id` comes back so the caller knows whether the conversation that asked for this
 /// can be resumed -- see `resume_after_action`, which is the half that makes an approved
 /// tool worth approving.
-pub fn approve_action(engine: &LlmEngine, id: i64) -> Result<Value, String> {
-    let ctx = tools::ToolContext::new(engine.db());
-    let result = tools::consent::approve(tools::registry(), &ctx, id, "operator")?;
-    let session_id = engine
+/// `approver` is who tapped approve, by name -- `members::Caller::describe`. It used to be
+/// the literal string "operator", which was true when there was only ever one person who
+/// could tap it; in a house with several members, `action_log.approved_by` is the only
+/// record of which of them did, and a column that says "operator" for all of them answers
+/// the question it exists to answer with a shrug.
+///
+/// The tool runs in the space of the conversation that asked for it, not the approver's
+/// (see `crate::spaces`). An admin approving a note Millie's companion proposed is saying
+/// yes to *Millie's* note: it goes in Millie's vault, and a file tool it runs is fenced the
+/// way Millie's turn was. Running it in the approver's space would put a member's words in
+/// the owner's memory -- and let a member reach the owner's files by asking for something
+/// that only needs approving.
+///
+/// And the conversation is resumed only by whoever it belongs to. When the approver is
+/// somebody else, the answer the model gives once it can see the result is written into
+/// that member's conversation before this returns, and the approver is told whose it was
+/// rather than shown it -- approving a proposal is not a way to read somebody's chat.
+pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
+    let record = engine
         .db()
         .get_action(id)
-        .ok()
-        .flatten()
-        .and_then(|record| record.session_id);
-    Ok(serde_json::json!({ "id": id, "result": result, "session_id": session_id }))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no action {id}"))?;
+    let theirs = record
+        .session_id
+        .as_deref()
+        .map(crate::spaces::Space::of_key)
+        .unwrap_or(crate::spaces::Space::Owner);
+    let result = {
+        let _speaking = crate::spaces::Speaking::begin(theirs.clone(), engine.db());
+        let ctx = tools::ToolContext::new(engine.db());
+        tools::consent::approve(tools::registry(), &ctx, id, approver)?
+    };
+
+    let mine = crate::spaces::current();
+    let Some(key) = record.session_id else {
+        return Ok(serde_json::json!({ "id": id, "result": result, "session_id": null }));
+    };
+    if theirs == mine {
+        let session_id = mine.client_id(&key).map(str::to_string);
+        return Ok(serde_json::json!({ "id": id, "result": result, "session_id": session_id }));
+    }
+
+    // On this thread, before answering the approver: the engine is borrowed, and an answer
+    // that is still being written when the approver's screen says "done" would be read by
+    // the member as the companion ignoring the result.
+    let whose = theirs.describe(engine.db());
+    {
+        let _speaking = crate::spaces::Speaking::begin(theirs, engine.db());
+        if let Err(e) = resume_after_action(engine, id, &mut |_| {}, &mut |_| {}) {
+            eprintln!(
+                "[AETHER1] Could not hand action {id}'s result back to its conversation: {e}"
+            );
+        }
+    }
+    Ok(serde_json::json!({
+        "id": id,
+        "result": result,
+        "session_id": null,
+        "answered_in": whose,
+    }))
+}
+
+/// Records the operator's answer to a question the companion asked them.
+///
+/// Only the conversation the question was asked in can answer it, and nobody else -- not
+/// even someone who may approve things. Approving is a decision about the machine and an
+/// admin can make it for a member; an answer is the member's own words, and a question
+/// put to Millie in Millie's conversation is not one the owner may answer *as* her. (Anyone
+/// who could see it can still decline it, as with any card.) The same check
+/// `resume_after_action` makes, made first, so a refused answer saves nothing.
+///
+/// The model is handed the answer by `resume_after_action` -- the caller does that once this
+/// returns, exactly as it does after an approval.
+pub fn answer_question(
+    engine: &LlmEngine,
+    id: i64,
+    answer: &str,
+    answerer: &str,
+) -> Result<Value, String> {
+    let record = engine
+        .db()
+        .get_action(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no action {id}"))?;
+    let Some(key) = record.session_id else {
+        return Err("that question was not asked in a conversation".to_string());
+    };
+    let mine = crate::spaces::current();
+    if crate::spaces::Space::of_key(&key) != mine {
+        return Err(
+            "that question was put to somebody else, so only they can answer it".to_string(),
+        );
+    }
+    let result = tools::consent::answer(engine.db(), id, answer, answerer)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "result": result,
+        "session_id": mine.client_id(&key),
+    }))
 }
 
 /// Hands an approved action's output back to the model that asked for it, and streams the
@@ -1827,33 +2249,176 @@ pub fn resume_after_action(
     let Some(session_id) = record.session_id else {
         return Err(format!("action {id} was not proposed in a conversation"));
     };
-    let session_id = valid_session_id(Some(session_id))?;
+    // Stored under the key that says whose conversation it is (`crate::spaces`), and only
+    // that space may carry it on: resuming feeds the model that conversation's history and
+    // returns its answer, so resuming somebody else's would be reading their chat.
+    if crate::spaces::Space::of_key(&session_id) != crate::spaces::current() {
+        return Err(format!(
+            "action {id} was asked for in somebody else's conversation, so only they can carry it on"
+        ));
+    }
+    let client_id = crate::spaces::current()
+        .client_id(&session_id)
+        .unwrap_or_default()
+        .to_string();
+    valid_session_id(Some(client_id))?;
 
-    let envelope = tools::protocol::format_results(&[(record.tool, Ok(result))]);
+    // The answer that follows is grounded in this output, so it is numbered as a source of
+    // that turn like any result the tool loop runs itself -- see `sources::carry`.
+    tools::sources::carry(&record.tool, &record.args, &result);
+    let results = vec![(record.tool, Ok(result))];
+    answer_from_results(engine, &session_id, &results, sink, thought)
+}
+
+/// One model turn answered from tool output the model did not just ask for, stored as only
+/// the reply. Shared by the two ways such output arrives: an approved action, and the steps
+/// of a turn that was interrupted. The caller has already `carry`d each result that should
+/// be numbered as a source.
+fn answer_from_results(
+    engine: &LlmEngine,
+    session_id: &str,
+    results: &[(String, Result<String, String>)],
+    sink: llm::Sink,
+    thought: llm::Sink,
+) -> Result<Value, String> {
+    let envelope = tools::protocol::format_results(results);
     let mut reasoning = String::new();
     let mut tapped = |delta: &str| {
         reasoning.push_str(delta);
         thought(delta);
     };
-    let reply = engine.generate_response_streamed_with_media(
-        &envelope,
-        &session_id,
-        &[],
-        sink,
-        &mut tapped,
-    );
+    let reply =
+        engine.generate_response_streamed_with_media(&envelope, session_id, &[], sink, &mut tapped);
+    tools::sources::drop_carried();
+    let cited = tools::sources::cited_in(&reply);
+    tools::sources::taken();
     let agent_name = engine.agent_name();
-    engine.add_message(&session_id, &agent_name.to_lowercase(), &reply);
+    engine.add_message(
+        session_id,
+        &agent_name.to_lowercase(),
+        &tools::sources::for_storage(&reply, &cited),
+    );
 
     Ok(serde_json::json!({
         "reply": reply,
         "reasoning": reasoning,
         "agent_name": agent_name,
+        "sources": tools::sources::to_json(&cited),
     }))
 }
 
+/// What the log says a tool did, in words a model can answer from.
+///
+/// A step the crash caught in the middle has no result: it was started and never finished,
+/// and whether it took effect is not something the machine knows. It is handed over as
+/// exactly that, never as success and never as nothing -- the model would otherwise either
+/// claim the work was done or do it a second time.
+fn step_outcome(step: &llm::ActionRecord) -> Result<String, String> {
+    match step.status {
+        llm::ActionStatus::Executed => Ok(step.result.clone().unwrap_or_default()),
+        llm::ActionStatus::Failed => Err(step
+            .result
+            .clone()
+            .unwrap_or_else(|| "it failed".to_string())),
+        // The operator's decision is part of what happened. Left out, the model sees only
+        // the earlier results and asks for the declined thing again.
+        llm::ActionStatus::Rejected => Err(format!(
+            "the operator declined it ({}). Do not ask for it again unless they do.",
+            step.result.as_deref().unwrap_or("declined")
+        )),
+        llm::ActionStatus::Undone => Err(
+            "it ran, and the operator then undid it. Do not do it again unless they ask."
+                .to_string(),
+        ),
+        _ => Err(
+            "it was started when the app stopped and never finished, so it is not known \
+                  whether it took effect. Say so rather than assuming either way."
+                .to_string(),
+        ),
+    }
+}
+
+/// Whether this conversation has a question that tools were run for and nobody answered --
+/// what a crash, a closed laptop or a restarted model server leaves behind -- and what
+/// they did. Nothing is run to find out: it reads the log.
+///
+/// A turn still being answered right now is not interrupted, and says nothing here.
+pub fn interrupted_turn(engine: &LlmEngine, session_id: Option<String>) -> Result<Value, String> {
+    let key = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    if engine.turn_in_flight(&key) {
+        return Ok(serde_json::json!({ "interrupted": false }));
+    }
+    let Some(turn) = engine
+        .db()
+        .interrupted_turn(&key)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(serde_json::json!({ "interrupted": false }));
+    };
+    let steps: Vec<Value> = turn
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "tool": s.tool,
+                "status": s.status.as_str(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "interrupted": true,
+        "asked": turn.asked,
+        "asked_at": turn.asked_at,
+        "steps": steps,
+    }))
+}
+
+/// Carries an interrupted turn on: hands what its tools already did back to the model and
+/// stores the answer. **Re-runs none of the steps that finished** -- not a read, not a
+/// write -- so a step that finished stays finished and is never paid for twice. (The model
+/// may still ask for a *new* tool call to answer, as in any turn; that is a new step, not a
+/// repeat.) The answer is stored the way any other is; the results themselves are
+/// transient, like the tool loop's.
+pub fn resume_interrupted_turn(
+    engine: &LlmEngine,
+    session_id: Option<String>,
+    sink: llm::Sink,
+    thought: llm::Sink,
+) -> Result<Value, String> {
+    let key = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    if engine.turn_in_flight(&key) {
+        return Err("This conversation is still being answered.".to_string());
+    }
+    let turn = engine
+        .db()
+        .interrupted_turn(&key)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is no interrupted turn to carry on.".to_string())?;
+    let mut results = Vec::with_capacity(turn.steps.len());
+    for step in &turn.steps {
+        let outcome = step_outcome(step);
+        if let Ok(text) = &outcome {
+            tools::sources::carry(&step.tool, &step.args, text);
+        }
+        results.push((step.tool.clone(), outcome));
+    }
+    answer_from_results(engine, &key, &results, sink, thought)
+}
+
 /// Reverses an action that ran.
+///
+/// In the space the action ran in, for the reason `approve_action` gives: undoing Millie's
+/// note has to look for it in Millie's vault.
 pub fn undo_action(engine: &LlmEngine, id: i64) -> Result<Value, String> {
+    let theirs = engine
+        .db()
+        .get_action(id)
+        .ok()
+        .flatten()
+        .and_then(|record| record.session_id)
+        .map(|key| crate::spaces::Space::of_key(&key))
+        .unwrap_or(crate::spaces::Space::Owner);
+    let _speaking = crate::spaces::Speaking::begin(theirs, engine.db());
     let ctx = tools::ToolContext::new(engine.db());
     let result = tools::consent::undo(tools::registry(), &ctx, id)?;
     Ok(serde_json::json!({ "id": id, "result": result }))
@@ -2268,6 +2833,40 @@ pub fn code_local_models() -> Vec<LocalModelChoice> {
     choices
 }
 
+/// Every job a model can be earmarked for, and what each runs on. One read for one pane.
+pub fn task_seats(engine: &LlmEngine) -> Vec<crate::llm::seats::Seat> {
+    crate::llm::seats::listing(engine.db())
+}
+
+/// What a seat may be set to, and where that list came from.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SeatChoices {
+    /// The server these jobs actually run against, so the pane can say so.
+    pub endpoint: String,
+    pub models: Vec<String>,
+}
+
+/// The models a job can be earmarked to, from **the one endpoint these jobs use**.
+///
+/// Not every local server that answers. `eyes::look` probes `models_at(endpoint)` for the
+/// endpoint the turn is on and `auto`'s judge checks its own installed list, so a name that
+/// exists only on some other server would be stored, offered, and then silently ignored at
+/// the moment it mattered -- the job falling back instead, with nothing said. A list that
+/// cannot be honoured is worse than a shorter one.
+pub fn task_seat_choices(engine: &LlmEngine) -> SeatChoices {
+    let endpoint = crate::llm::remembered_endpoint(engine.db(), crate::llm::Provider::Ollama);
+    let models = crate::model_scanner::models_at(&endpoint).unwrap_or_default();
+    SeatChoices { endpoint, models }
+}
+
+/// Earmarks a model for a job, or clears it. Refuses a job whose pick is made elsewhere --
+/// see `llm::seats` for why that is a refusal rather than a second place to store it.
+pub fn set_task_model(engine: &LlmEngine, kind: &str, model: Option<&str>) -> Result<(), String> {
+    let kind =
+        crate::llm::seats::Kind::from_key(kind).ok_or_else(|| format!("no job called {kind:?}"))?;
+    crate::llm::seats::set(engine.db(), kind, model)
+}
+
 /// Selects a coding model only from models the local server currently reports as installed.
 pub fn code_set_model_preference(engine: &LlmEngine, model: &str) -> Result<(), String> {
     let model = model.trim();
@@ -2318,34 +2917,121 @@ pub fn code_chat_ask(
         })?;
 
     let advice = code_advice(engine);
-    if !advice.model_installed {
-        return Err(format!(
-            "No coding model is downloaded yet. {} is the one for this machine -- download \
-             it from the coding panel under The Brain, and this will use it.",
-            advice.model
-        ));
+    let chosen = task_model_on(engine, &task, &server.models, &advice);
+    if !chosen.from_seat && !advice.model_installed {
+        return Err(no_coding_model(&advice));
     }
 
     let os = llm::Telemetry::snapshot().os_name;
-    crate::code_chat::ask_in_session(
+    let mut reply = crate::code_chat::ask_in_session(
         engine.db(),
         &server.endpoint,
         server.api,
-        &advice.model,
+        &chosen.model,
         &os,
         prompt,
         sink,
         &task.session(),
+    )?;
+    reply.model = chosen.model;
+    reply.model_note = chosen.note;
+    Ok(reply)
+}
+
+/// The refusal both turn paths give when there is no coding model to fall back on.
+fn no_coding_model(advice: &crate::code_setup::CodingAdvice) -> String {
+    format!(
+        "No coding model is downloaded yet. {} is the one for this machine -- download it \
+         from the coding panel under The Brain, and this will use it.",
+        advice.model
     )
+}
+
+/// The models on the server the coding panel puts its turns to: the first local server that
+/// has any, which is the one `code_setup::advise` judges `model_installed` against and the
+/// one `code_chat_ask` asks. A seat pick is checked against this list and no other, so a
+/// name that exists only on some other server is not sent to this one.
+fn coding_server_models(scan: &model_scanner::ScanResult) -> Vec<String> {
+    scan.local_servers
+        .iter()
+        .find(|server| !server.models.is_empty())
+        .map(|server| server.models.clone())
+        .unwrap_or_default()
+}
+
+/// What the engine's own model server has: the scanned server on the port `llm_endpoint`
+/// names. The engine dials that address, not the first server the scan found, so a seat
+/// model is only honoured when the server it will actually reach has it -- with Ollama and
+/// LM Studio both running, the first one found may not be the one configured.
+///
+/// The scan only knows this machine's ports, so an endpoint elsewhere on the network, or one
+/// that will not parse, has nothing to check against and gets an empty list: the task falls
+/// back to the coding model rather than asking a server for a model it may not have.
+fn engine_server_models(scan: &model_scanner::ScanResult, endpoint: &str) -> Vec<String> {
+    let Ok(parsed) = url::Url::parse(endpoint.trim()) else {
+        return Vec::new();
+    };
+    let on_this_machine = match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return Vec::new();
+    };
+    if !on_this_machine {
+        return Vec::new();
+    }
+    scan.local_servers
+        .iter()
+        .find(|server| server.port == port)
+        .map(|server| server.models.clone())
+        .unwrap_or_default()
+}
+
+/// Which model this task's next turn goes to: the one earmarked for its kind when the server
+/// has it, the coding model otherwise. See `code_tasks::choose_model`.
+fn task_model_on(
+    engine: &LlmEngine,
+    task: &crate::code_tasks::Task,
+    installed: &[String],
+    advice: &crate::code_setup::CodingAdvice,
+) -> crate::code_tasks::TaskModel {
+    let earmarked = task
+        .kind
+        .as_deref()
+        .and_then(crate::code_tasks::work_kind)
+        .map(|kind| crate::llm::seats::earmarked(engine.db(), kind))
+        .unwrap_or_default();
+    crate::code_tasks::choose_model(task, &earmarked, installed, &advice.model)
+}
+
+/// What a task will run on, for the panel to show before anything is asked. The same
+/// function the turn paths use, so the strip cannot name one model while the turn goes to
+/// another.
+pub fn code_task_model(
+    engine: &LlmEngine,
+    task: Option<&str>,
+) -> Result<crate::code_tasks::TaskModel, String> {
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    let installed = coding_server_models(&model_scanner::scan_all());
+    let advice = code_advice(engine);
+    Ok(task_model_on(engine, &task, &installed, &advice))
 }
 
 /// Runs a single command the operator approved from an AETHER CODE suggestion.
 /// `remember_similar` is only honored for local build/test commands and is stored in the
 /// selected project's `.aether/policy.json`; GitHub writes and pushes are always one-shot.
+///
+/// `before` is the lines above this one in the same suggestion, in order. A `cd` among them
+/// moves this command into the folder it names, as it would in the terminal: see
+/// [`carried_folder`].
 pub fn code_run_approved(
     engine: &LlmEngine,
     command: &str,
     remember_similar: bool,
+    before: &[String],
 ) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty()
@@ -2356,6 +3042,12 @@ pub fn code_run_approved(
     }
     let argv = split_approved_command(command)?;
     let first = argv.first().map(String::as_str).unwrap_or("");
+    if let Some(refusal) = shell_builtin_refusal(first) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = desktop_opener_refusal(&argv) {
+        return Err(refusal);
+    }
     if first == "gh" {
         if remember_similar {
             return Err("GitHub changes are always approved one at a time.".to_string());
@@ -2370,13 +3062,432 @@ pub fn code_run_approved(
     }
 
     let root = crate::code_workspace::root(engine.db())?;
+    let moved = carried_folder(&root, before)?;
+    let folder = root.join(&moved);
+    if !folder.is_dir() {
+        return Err(format!(
+            "{} is not there yet, and the cd above this line moves into it. Run the line that \
+             makes it first, then this one.",
+            shown_path(&folder)
+        ));
+    }
     if remember_similar {
         crate::code_policy::remember_similar_command(&root, command)?;
     }
-    crate::code_workspace::run_approved_once(
-        engine.db(),
-        &serde_json::json!({ "argv": argv, "timeout_secs": 300 }),
+    let mut args = serde_json::json!({ "argv": argv, "timeout_secs": 300 });
+    if !moved.as_os_str().is_empty() {
+        // Relative to the project folder, and checked again there: `resolve` refuses a
+        // folder that a link inside the project points out of it.
+        args["cwd"] = serde_json::json!(moved.to_string_lossy());
+    }
+    crate::code_workspace::run_approved_once(engine.db(), &args)
+}
+
+/// The most earlier lines a run may name. Twice what one reply can offer (`MAX_COMMANDS` in
+/// `code_chat`), so a real plan always fits and a made-up one cannot be a megabyte.
+const MAX_BEFORE: usize = 20;
+
+/// Where the earlier lines of a suggestion leave the shell, relative to the project folder.
+///
+/// From the operator's session of 2026-12-12: the plan was `mkdir my-html-project`,
+/// `cd my-html-project`, `xdg-open index.html`. Every approved command started afresh in
+/// the project folder, so the cd did nothing and xdg-open looked for index.html one folder
+/// too high. A cd line now carries to the lines after it, for Run with Aurora1 and To
+/// terminal alike, the way it would if the whole block were typed into one shell.
+///
+/// Worked out from the words alone, never by asking the disk, so the answer is the same
+/// before the `mkdir` above has run as after it. It stays inside the project folder: a cd
+/// out of it, to the home folder, or to somewhere it cannot follow (`cd -`, an option, a
+/// variable) is refused for every line after it, rather than quietly running those lines
+/// somewhere other than the plan says.
+fn carried_folder(root: &std::path::Path, before: &[String]) -> Result<PathBuf, String> {
+    if before.len() > MAX_BEFORE {
+        return Err(format!(
+            "This suggestion has more than {MAX_BEFORE} lines above this one, which is more \
+             than one answer offers. Ask again for a shorter plan."
+        ));
+    }
+    let mut here: Vec<String> = Vec::new();
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    for line in before {
+        let line = line.trim();
+        let word = line.split_whitespace().next().unwrap_or("");
+        if !matches!(word, "cd" | "pushd" | "popd") {
+            continue;
+        }
+        let cannot = |why: &str| {
+            format!(
+                "The line `{line}` above this one {why}, so Aurora1 cannot tell which folder \
+                 this line would run in. Run the lines in the terminal yourself, or ask for a \
+                 plan that stays inside the project folder."
+            )
+        };
+        if line.len() > 2_000 {
+            return Err(cannot("is too long to follow"));
+        }
+        let words =
+            split_approved_command(line).map_err(|_| cannot("does more than change folder"))?;
+        let args = &words[1..];
+        if word == "popd" {
+            if !args.is_empty() {
+                return Err(cannot("uses options"));
+            }
+            here = stack
+                .pop()
+                .ok_or_else(|| cannot("goes back further than the plan went"))?;
+            continue;
+        }
+        let target = match args {
+            [one] if !one.starts_with('-') && !one.is_empty() => one.as_str(),
+            [] => {
+                return Err(cannot(
+                    "goes to the home folder, outside the project folder",
+                ))
+            }
+            _ => return Err(cannot("uses options or more than one folder")),
+        };
+        let next = step_into(root, &here, target).map_err(|why| cannot(&why))?;
+        if word == "pushd" {
+            stack.push(std::mem::replace(&mut here, next));
+        } else {
+            here = next;
+        }
+    }
+    Ok(here.iter().collect())
+}
+
+/// One `cd target` from `here` (folders below the project folder), by the words alone.
+fn step_into(root: &std::path::Path, here: &[String], target: &str) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    let outside = || "leaves the project folder".to_string();
+    let expanded = crate::paths::expand_home(target);
+    let (mut parts, rest): (Vec<String>, PathBuf) = if expanded.is_absolute() {
+        // An absolute path counts only where it names somewhere in the project folder,
+        // written the way the folder is shown (`shown_path`), which is what the model was
+        // told the folder is.
+        let shown = PathBuf::from(shown_path(root));
+        let tail = expanded
+            .strip_prefix(&shown)
+            .or_else(|_| expanded.strip_prefix(root))
+            .map_err(|_| outside())?;
+        (Vec::new(), tail.to_path_buf())
+    } else {
+        (here.to_vec(), expanded)
+    };
+    for part in rest.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop().ok_or_else(outside)?;
+            }
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().to_string();
+                if name.contains('$') || name.contains('*') || name.contains('?') {
+                    return Err("names its folder with a pattern or variable".to_string());
+                }
+                parts.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => return Err(outside()),
+        }
+    }
+    Ok(parts)
+}
+
+/// Programs that open a window on the desktop, which a command run inside the sandbox has
+/// no way to reach.
+///
+/// The sandbox passes no display through (`ENV_PASSTHROUGH` in `code_sandbox` has no
+/// `DISPLAY` or `WAYLAND_DISPLAY`), and that is on purpose: a window-system socket inside the
+/// box would let a command type into every other window on the desktop. So `xdg-open
+/// index.html` run by Aurora1 could never show the page even in the right folder; on
+/// 2026-12-12 it was offered as a Run with Aurora1 button anyway. To terminal is the way to
+/// open something, and the row now offers only that. `openerRow` in app.js mirrors this list.
+const DESKTOP_OPENERS: &[&str] = &[
+    "xdg-open",
+    "gnome-open",
+    "kde-open",
+    "kde-open5",
+    "kde-open6",
+    "open",
+    "start",
+    "explorer",
+    "explorer.exe",
+    "firefox",
+    "chromium",
+    "chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "brave",
+    "brave-browser",
+    "microsoft-edge",
+];
+
+/// Whether `argv` opens something on the desktop. `gio` only for `gio open`: its other
+/// commands are file tools that work in the box.
+fn opens_on_the_desktop(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("gio") => argv.get(1).map(String::as_str) == Some("open"),
+        Some(program) => DESKTOP_OPENERS.contains(&program),
+        None => false,
+    }
+}
+
+fn desktop_opener_refusal(argv: &[String]) -> Option<String> {
+    if !opens_on_the_desktop(argv) {
+        return None;
+    }
+    Some(format!(
+        "`{}` opens a window on your desktop, and commands Aurora1 runs are boxed in a sandbox \
+         with no desktop to open one on. Use To terminal for it: it types the line in the same \
+         folder, and your Return key opens it.",
+        argv[0]
+    ))
+}
+
+/// Programs whose file arguments are files they read or open, so a name that is not in the
+/// folder is a step that will fail. Not `mkdir`, `touch` or a compiler's output name, where
+/// a missing name is the point.
+const READS_ITS_FILES: &[&str] = &[
+    "python", "python3", "node", "deno", "bun", "ruby", "perl", "php", "bash", "sh", "zsh", "cat",
+    "less", "more", "head", "tail",
+];
+
+/// The files `argv` reads or opens that are not in `folder`, so the panel can say so before
+/// the step is run rather than after it fails. From the same session: the model offered
+/// `xdg-open index.html` and had never written index.html.
+fn missing_inputs(folder: &std::path::Path, argv: &[String]) -> Vec<String> {
+    let reads = opens_on_the_desktop(argv)
+        || argv
+            .first()
+            .is_some_and(|program| READS_ITS_FILES.contains(&program.as_str()));
+    if !reads || !folder.is_dir() {
+        return Vec::new();
+    }
+    let skip = if argv.first().map(String::as_str) == Some("gio") {
+        2
+    } else {
+        1
+    };
+    let mut missing = Vec::new();
+    for arg in argv.iter().skip(skip) {
+        // What follows `-m`, `-c` or `-e` is a module or code, not a file.
+        if matches!(
+            arg.as_str(),
+            "-m" | "-c" | "-e" | "--eval" | "-p" | "--print"
+        ) {
+            break;
+        }
+        let looks_like_a_file = !arg.starts_with('-')
+            && !arg.contains("://")
+            && (arg.contains('.') || arg.contains('/'));
+        if !looks_like_a_file {
+            continue;
+        }
+        let path = crate::paths::expand_home(arg);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            folder.join(path)
+        };
+        if !path.exists() {
+            missing.push(arg.clone());
+        }
+    }
+    missing
+}
+
+/// Where new coding projects go, under the home folder. The operator's own words, on
+/// 2026-12-12: "I like coding projects to live in the ~\projects folder" (their folder is
+/// `~/Projects`, which Graft already looks in).
+const PROJECTS_HOME: &str = "Projects";
+
+/// Makes `~/Projects/<name>` and makes it the AETHER CODE project folder, so edits,
+/// approved commands and To terminal all work there. A folder of that name already there
+/// is chosen as it is, never emptied. Edit stays as it was: making a folder is not a grant.
+pub fn code_new_project(engine: &LlmEngine, name: &str) -> Result<String, String> {
+    let name = valid_project_name(name)?;
+    let home = crate::paths::home_dir().ok_or("there is no home folder to put it in")?;
+    let dir = home.join(PROJECTS_HOME).join(name);
+    if dir.exists() && !dir.is_dir() {
+        return Err(format!("{} is a file, not a folder", shown_path(&dir)));
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not make {}: {e}", shown_path(&dir)))?;
+    let db = engine.db();
+    db.set_setting(
+        crate::code_workspace::ROOT_SETTING,
+        &serde_json::json!(dir.to_string_lossy().to_string()),
     )
+    .map_err(|e| format!("the folder was made but not saved as the project folder: {e}"))?;
+    // Checked the way every later use will check it, so a folder the workspace would refuse
+    // is said now rather than at the first command.
+    let root = crate::code_workspace::root(db)?;
+    Ok(shown_path(&root))
+}
+
+/// A project's folder name: one plain name, not a path, and nothing a shell or a file
+/// manager would read as more than a name.
+fn valid_project_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    let plain = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '));
+    if plain {
+        Ok(name)
+    } else {
+        Err(
+            "Give the project a plain name of up to 64 letters, digits, spaces, dots, \
+             dashes or underscores, not starting with a dot."
+                .to_string(),
+        )
+    }
+}
+
+/// Where an approved command runs, and the line To terminal types so the terminal runs it
+/// in the same place.
+///
+/// From the operator's session of 2026-12-12: Run with Aurora1 made `my-html-project` in
+/// the project folder, and To terminal then typed `cd my-html-project` into a shell that
+/// starts in the home folder, which said the folder did not exist. Both buttons now work
+/// in the project folder, and the run card says which folder that is.
+///
+/// `before` is the lines above this one in the same suggestion, so a `cd` among them moves
+/// both buttons into its folder (see [`carried_folder`]). Also says whether that folder is
+/// there yet, and which files the command opens or reads that are not in it.
+pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> Value {
+    match crate::code_workspace::root(engine.db()) {
+        Ok(root) => {
+            let folder = match carried_folder(&root, before) {
+                Ok(moved) => root.join(moved),
+                // Nothing is typed and nothing is said to run anywhere: the plan has left
+                // the project folder, or gone somewhere it cannot be followed.
+                Err(why) => {
+                    return serde_json::json!({
+                        "folder": Value::Null,
+                        "terminal_line": Value::Null,
+                        "why": why,
+                    })
+                }
+            };
+            // The words stay inside the project folder, but a link inside it can point out
+            // of it, and the terminal follows links. Run with Aurora1 is checked for this by
+            // `code_workspace::resolve`; To terminal is checked here. A folder that is not
+            // there yet has no link to follow, and the run refuses it until it is.
+            if let Some(why) = leaves_through_a_link(&root, &folder) {
+                return serde_json::json!({
+                    "folder": Value::Null,
+                    "terminal_line": Value::Null,
+                    "why": why,
+                });
+            }
+            let missing = split_approved_command(command.trim())
+                .map(|argv| missing_inputs(&folder, &argv))
+                .unwrap_or_default();
+            let exists = folder.is_dir();
+            match terminal_line_in(&folder, command) {
+                Some(line) => serde_json::json!({
+                    "folder": shown_path(&folder),
+                    "exists": exists,
+                    "missing": missing,
+                    "terminal_line": line,
+                }),
+                // Typed without the change of folder it would run in the home folder while
+                // the card promises the project folder, so nothing is typed at all.
+                None => serde_json::json!({
+                    "folder": shown_path(&folder),
+                    "exists": exists,
+                    "missing": missing,
+                    "terminal_line": Value::Null,
+                    "why": "the folder's name has a quote or backslash in it, which cannot be \
+                            typed safely in front of a command",
+                }),
+            }
+        }
+        Err(why) => serde_json::json!({
+            "folder": Value::Null,
+            "terminal_line": command,
+            "why": why,
+        }),
+    }
+}
+
+/// Why `folder`, which is inside `root` by its words, is somewhere else on disk: a link or
+/// junction on the way that points out of the project folder. None when it stays inside,
+/// or is not there yet. `root` is already canonical (`code_workspace::root`).
+fn leaves_through_a_link(root: &std::path::Path, folder: &std::path::Path) -> Option<String> {
+    let real = folder.canonicalize().ok()?;
+    if real.starts_with(root) {
+        return None;
+    }
+    Some(format!(
+        "{} is a link to {}, outside the project folder, so neither button will run the \
+         lines below the cd there. Use a folder inside the project, or run them in the \
+         terminal yourself.",
+        shown_path(folder),
+        shown_path(&real)
+    ))
+}
+
+/// A path as the operator would write it: on Windows without the `\\?\` that
+/// `canonicalize` puts in front, which neither they nor `cd` would.
+fn shown_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+}
+
+/// `command`, preceded by a change into `root` in the shell the terminal runs. The whole
+/// line is typed and nothing more: it still runs only when the operator presses Return, and
+/// they can see the folder it will run in before they do. None for a path the quoting
+/// cannot carry: typed wrong it would run somewhere else, and typed without it, in the
+/// home folder.
+fn terminal_line_in(root: &std::path::Path, command: &str) -> Option<String> {
+    let path = shown_path(root);
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // cmd.exe, which is what the terminal opens on Windows. `/d` changes drive as well.
+        if path.contains('"') {
+            return None;
+        }
+        Some(format!("cd /d \"{path}\" && {command}"))
+    }
+    #[cfg(not(windows))]
+    {
+        // Single quotes mean the same in sh, bash, zsh and fish as long as the path holds
+        // no quote or backslash of its own, and `&&` is understood by all four.
+        if path.contains(['\'', '\\']) {
+            return None;
+        }
+        Some(format!("cd '{path}' && {command}"))
+    }
+}
+
+/// Why a shell's own word cannot be run on its own, or None when `program` is a program.
+///
+/// An approved command is argv handed to the sandbox, never a shell, so `cd` reached bwrap
+/// as a program to execute and came back as `bwrap: execvp cd: No such file or directory`
+/// -- true, and no help to anyone. Even run through a shell it would do nothing: each
+/// approved command starts afresh, so a variable or an alias would be gone before the next
+/// one ran. A change of folder is the exception the panel handles itself, by carrying it to
+/// the lines below (see [`carried_folder`]), not by running it.
+fn shell_builtin_refusal(program: &str) -> Option<String> {
+    const BUILTINS: &[&str] = &[
+        "cd", "pushd", "popd", "export", "source", ".", "alias", "unalias", "set", "unset", "exit",
+    ];
+    if !BUILTINS.contains(&program) {
+        return None;
+    }
+    Some(format!(
+        "`{program}` is part of a shell rather than a program, so Aurora1 has nothing to run. \
+         A `cd` in a suggestion already moves the lines after it into its folder, for both \
+         buttons, so they need nothing more; anything else of this kind only means something \
+         in a shell. Use To terminal for it."
+    ))
 }
 
 /// A small shell-word reader for one-time approvals. Shell operators and expansions are
@@ -2698,6 +3809,15 @@ pub struct EngineReply {
     /// the operator needs to read, and throwing that away to return a tidy `Err` is how a
     /// panel ends up showing "it did not work" about a quarter of an hour of real output.
     pub status: i32,
+    /// Structured engine events for clients that display a detailed activity rail.
+    pub events: Vec<serde_json::Value>,
+    /// The snapshot taken before this run, when the workspace is a Git repository.
+    pub checkpoint: Option<String>,
+    pub journal_error: Option<String>,
+    /// The model the run went to, and why it was not the one the task's kind earmarked when
+    /// it was not. See `code_tasks::TaskModel`.
+    pub model: String,
+    pub model_note: Option<String>,
 }
 
 /// Hands the engine a task and lets it work, in the project folder, inside the sandbox.
@@ -2708,13 +3828,7 @@ pub struct EngineReply {
 /// this machine writes code with, and writing the exchange into that task's transcript so
 /// reopening the tab shows what the agent did.
 ///
-/// **The engine's own memory is a separate question from this transcript.** What is stored
-/// here is what the panel shows. The engine keeps its sessions in the directory
-/// `code_engine` exists to preserve, and nothing here hands it a session id: opencode mints
-/// its own and refuses one it did not mint, so every run starts the engine fresh even though
-/// the panel's record of the task is continuous. Closing that gap needs the id off
-/// `--format json`, which is the same change that would give the panel a tool-activity rail,
-/// and it is not this one.
+/// The engine's own session is captured from structured events and linked to this task.
 pub fn code_engine_run(
     engine: &LlmEngine,
     prompt: &str,
@@ -2731,24 +3845,76 @@ pub fn code_engine_run(
     let task = crate::code_tasks::resolve(engine.db(), task)?;
 
     // The coding model, chosen the same way the panel's chat chooses it, so the two never
-    // disagree about which model this machine writes code with.
+    // disagree about which model this machine writes code with -- or the one earmarked for
+    // the task's kind, when it has one and the server has that model.
     let advice = code_advice(engine);
-    if !advice.model_installed {
-        return Err(format!(
-            "No coding model is downloaded yet. {} is the one for this machine -- download \
-             it from the coding panel under The Brain, and this will use it.",
-            advice.model
-        ));
+    let endpoint = engine
+        .db()
+        .get_setting_string("llm_endpoint", "http://localhost:11434");
+    let installed = engine_server_models(&model_scanner::scan_all(), &endpoint);
+    let chosen = task_model_on(engine, &task, &installed, &advice);
+    if !chosen.from_seat && !advice.model_installed {
+        return Err(no_coding_model(&advice));
     }
 
-    let done = crate::code_engine::run(
+    let root = crate::code_workspace::root(engine.db())?;
+    let checkpoint = crate::code_checkpoint::take(&root, "before AETHER CODE engine run")?
+        .map(|saved| saved.reference);
+    crate::code_tasks::set_checkpoint(engine.db(), &task.id, checkpoint.as_deref())?;
+
+    let task_id = task.id.clone();
+    let task_session = task.session();
+    let checkpoint_for_journal = checkpoint.clone();
+    let mut recorded = std::collections::HashSet::new();
+    let mut journal_error = None;
+    let mut record = |event: &serde_json::Value| {
+        let part = &event["part"];
+        let event_id = part["id"].as_str().unwrap_or("");
+        if !event_id.is_empty() && !recorded.insert(event_id.to_string()) {
+            return;
+        }
+        let tool = part["tool"].as_str().unwrap_or("unknown");
+        let status = if part["state"]["status"] == "error" {
+            llm::ActionStatus::Failed
+        } else {
+            llm::ActionStatus::Executed
+        };
+        let args = serde_json::json!({
+            "task": task_id.as_str(),
+            "checkpoint": checkpoint_for_journal.as_deref(),
+            "title": part["state"]["title"].as_str().unwrap_or(""),
+            "target": part["target"].as_str().unwrap_or(""),
+        });
+        if let Err(error) = engine.db().log_action(
+            &format!("code_engine:{}", tool.chars().take(60).collect::<String>()),
+            &args,
+            true,
+            status,
+            Some("OpenCode structured tool event"),
+            Some(&task_session),
+        ) {
+            journal_error.get_or_insert_with(|| error.to_string());
+        }
+    };
+
+    let done = crate::code_engine::run_with_events(
         engine.db(),
-        &advice.model,
+        &chosen.model,
         prompt,
-        None,
+        task.engine_session.as_deref(),
         ENGINE_TIMEOUT,
         sink,
+        crate::code_engine::EventOptions {
+            structured: true,
+            sink: Some(&mut record),
+        },
     )?;
+
+    // Only the engine may mint this ID. A non-zero exit may still have made useful edits;
+    // keeping its session lets the operator ask it to inspect and repair that same work.
+    if let Some(session) = &done.session {
+        crate::code_tasks::set_engine_session(engine.db(), &task.id, session)?;
+    }
 
     // Written down once it has finished, the way `code_chat` does it: a run that failed
     // halfway is not history the next question should be answered against. Stored even when
@@ -2761,6 +3927,11 @@ pub fn code_engine_run(
     Ok(EngineReply {
         text,
         status: done.status,
+        events: done.events,
+        checkpoint,
+        journal_error,
+        model: chosen.model,
+        model_note: chosen.note,
     })
 }
 
@@ -2781,11 +3952,19 @@ pub fn code_chat_history(
                 } else {
                     crate::code_chat::commands_in(&message.text)
                 };
+                // A reply is stored with what its citations were beneath it; the panel gets
+                // the answer as it was shown and the sources to link, as it did live.
+                let (text, sources) = if message.sender == "user" {
+                    (message.text, serde_json::json!([]))
+                } else {
+                    crate::tools::sources::from_storage(&message.text)
+                };
                 serde_json::json!({
                     "sender": message.sender,
-                    "text": message.text,
+                    "text": text,
                     "timestamp": message.timestamp,
                     "commands": commands,
+                    "sources": sources,
                 })
             })
             .collect(),
@@ -2802,6 +3981,42 @@ pub fn code_chat_clear(engine: &LlmEngine, task: Option<&str>) -> Result<(), Str
 /// Every piece of work in AETHER CODE, ready to draw.
 pub fn code_tasks_list(engine: &LlmEngine) -> Vec<crate::code_tasks::Listed> {
     crate::code_tasks::listed(engine.db())
+}
+
+pub fn code_journal(
+    engine: &LlmEngine,
+    task: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<ActionRecord>, String> {
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    engine
+        .db()
+        .code_actions(&task.session(), limit.unwrap_or(100))
+        .map_err(|error| format!("could not read this task's action journal: {error}"))
+}
+
+pub fn code_checkpoint_preview(
+    engine: &LlmEngine,
+    reference: Option<&str>,
+) -> Result<crate::code_checkpoint::Preview, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    crate::code_checkpoint::preview(&root, reference)
+}
+
+pub fn code_checkpoint_list(
+    engine: &LlmEngine,
+) -> Result<Vec<crate::code_checkpoint::Checkpoint>, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    crate::code_checkpoint::list(&root)
+}
+
+pub fn code_checkpoint_restore(
+    engine: &LlmEngine,
+    reference: &str,
+    fingerprint: &str,
+) -> Result<String, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    crate::code_checkpoint::revert_if_unchanged(&root, reference, fingerprint)
 }
 
 /// Starts a piece of work and puts it in focus. The name may be empty: the first thing asked
@@ -2825,6 +4040,15 @@ pub fn code_task_rename(
     title: &str,
 ) -> Result<crate::code_tasks::Task, String> {
     crate::code_tasks::rename(engine.db(), id, title)
+}
+
+/// Says what kind of work a task is, which picks the model it runs on. None clears it.
+pub fn code_task_set_kind(
+    engine: &LlmEngine,
+    id: &str,
+    kind: Option<&str>,
+) -> Result<crate::code_tasks::Task, String> {
+    crate::code_tasks::set_kind(engine.db(), id, kind)
 }
 
 /// Marks a piece of work finished, or puts it back to work.
@@ -3103,11 +4327,95 @@ pub fn forget_graft_install() -> Value {
 mod tests {
     use super::*;
 
+    fn scan_of(servers: &[(u16, &[&str])]) -> model_scanner::ScanResult {
+        let local_servers = servers
+            .iter()
+            .map(|(port, models)| model_scanner::LocalServer {
+                endpoint: format!("http://localhost:{port}"),
+                port: *port,
+                api: model_scanner::LocalApi::Native,
+                provider_key: model_scanner::LocalApi::Native.provider_key(),
+                models: models.iter().map(|m| m.to_string()).collect(),
+                label: format!("Local server on port {port}"),
+            })
+            .collect();
+        model_scanner::ScanResult {
+            cloud_keys: model_scanner::CloudKeys::default(),
+            ollama: model_scanner::OllamaStatus {
+                available: false,
+                cli_installed: false,
+                endpoint: "http://localhost:11434".to_string(),
+                models: Vec::new(),
+                recommended_model: String::new(),
+            },
+            lmstudio: model_scanner::LmStudioStatus {
+                available: false,
+                endpoint: "http://localhost:1234/v1".to_string(),
+                models: Vec::new(),
+                recommended_model: String::new(),
+            },
+            local_servers,
+            has_local_provider: true,
+            has_cloud_key: false,
+        }
+    }
+
+    #[test]
+    fn the_engine_checks_seat_models_on_the_server_it_dials() {
+        let scan = scan_of(&[(11434, &["qwen-a"]), (1234, &["qwen-b"])]);
+        assert_eq!(
+            engine_server_models(&scan, "http://127.0.0.1:1234/v1"),
+            vec!["qwen-b".to_string()]
+        );
+        assert_eq!(
+            engine_server_models(&scan, "http://localhost:11434"),
+            vec!["qwen-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_endpoint_the_scan_cannot_see_has_no_models_to_offer() {
+        let scan = scan_of(&[(11434, &["qwen-a"])]);
+        assert!(engine_server_models(&scan, "http://192.168.1.9:11434").is_empty());
+        assert!(engine_server_models(&scan, "http://localhost:8080").is_empty());
+        assert!(engine_server_models(&scan, "not a url").is_empty());
+    }
+
     fn resume_engine(name: &str) -> LlmEngine {
         let path =
             std::env::temp_dir().join(format!("aether1_resume_{name}_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         LlmEngine::new(llm::MemoryDb::open(path).unwrap())
+    }
+
+    /// Clearing a conversation takes its recap with it.
+    ///
+    /// Found by review, and the shape of the fault is why it matters: conversation ids are
+    /// reused -- "default" cannot even be deleted -- so without this, somebody who cleared
+    /// a long conversation got an empty transcript on screen and a summary of everything
+    /// they had just cleared sent to the model on their next question. The one copy of the
+    /// conversation still being read back to them was the one the clear left behind.
+    #[test]
+    fn clearing_a_conversation_removes_its_recap() {
+        let engine = resume_engine("clear_recap");
+        let dir = std::env::temp_dir().join(format!("aether1_clear_recap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        engine
+            .db()
+            .set_setting(
+                "vault_path",
+                &serde_json::Value::String(dir.to_string_lossy().to_string()),
+            )
+            .unwrap();
+        let path = llm::recap_note_path(engine.db(), "default").expect("a recap path");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "---\ncovers: 4\n---\n\nWhat they said earlier.\n").unwrap();
+        engine.db().add_message("default", "user", "hello").unwrap();
+
+        clear_messages(&engine, None).expect("clear");
+
+        assert!(!path.exists(), "the recap goes with the rows it summarised");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3141,6 +4449,106 @@ mod tests {
         }
         // And the key that was fine did not go in beside a refused one.
         assert_eq!(engine.db().get_setting_string("agent_name", ""), "Rory");
+    }
+
+    /// A ledger row saying the provider has nothing left.
+    fn spent_row(engine: &LlmEngine, provider: llm::Provider) {
+        engine
+            .db()
+            .record_provider_headroom(
+                provider.key(),
+                llm::ledger::Stored {
+                    reading: llm::ledger::Reading {
+                        requests_left: Some(0),
+                        requests_reset_in: Some(3_600),
+                        ..Default::default()
+                    },
+                    seen_at: llm::ledger::now(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn is_spent(engine: &LlmEngine, provider: llm::Provider) -> bool {
+        matches!(
+            llm::ledger::standing(
+                engine.db().provider_headroom(provider.key()),
+                llm::ledger::now()
+            ),
+            llm::ledger::Standing::Spent { .. }
+        )
+    }
+
+    #[test]
+    fn a_replaced_key_does_not_inherit_the_old_keys_spent_allowance() {
+        // The case this is for: the allowance runs out, the operator pastes in a key from
+        // another account, and the row filed under "anthropic" tells Auto the fresh key
+        // has nothing left for the rest of an hour it never spent.
+        let engine = resume_engine("ledger_key_swap");
+        crate::secrets::use_settings_table_only();
+        save_settings(
+            &engine,
+            serde_json::json!({"llm_provider": "anthropic", "llm_api_key": "sk-first"}),
+        )
+        .unwrap();
+        spent_row(&engine, llm::Provider::Anthropic);
+        assert!(is_spent(&engine, llm::Provider::Anthropic));
+
+        // A save that changes nothing about the connection leaves the row alone -- the
+        // allowance is still that key's, and forgetting it on every save would make the
+        // ledger useless.
+        save_settings(&engine, serde_json::json!({"agent_name": "Rory"})).unwrap();
+        assert!(
+            is_spent(&engine, llm::Provider::Anthropic),
+            "an unrelated save must not throw the reading away"
+        );
+
+        save_settings(
+            &engine,
+            serde_json::json!({"llm_provider": "anthropic", "llm_api_key": "sk-second"}),
+        )
+        .unwrap();
+        assert!(
+            !is_spent(&engine, llm::Provider::Anthropic),
+            "the new key has its own allowance, and nothing yet known about it"
+        );
+    }
+
+    #[test]
+    fn repointing_the_gateway_forgets_what_the_last_one_had_left() {
+        // The gateway's address is half of which provider is actually answering, so a new
+        // address is as much a new connection as a new key is.
+        let engine = resume_engine("ledger_gateway_move");
+        crate::secrets::use_settings_table_only();
+        save_settings(
+            &engine,
+            serde_json::json!({"llm_gateway_url": "http://one.invalid/v1", "llm_gateway_key": "gw-1"}),
+        )
+        .unwrap();
+        spent_row(&engine, llm::Provider::Gateway);
+        save_settings(
+            &engine,
+            serde_json::json!({"llm_gateway_url": "http://two.invalid/v1"}),
+        )
+        .unwrap();
+        assert!(!is_spent(&engine, llm::Provider::Gateway));
+    }
+
+    #[test]
+    fn forgetting_an_account_forgets_what_it_had_left() {
+        let engine = resume_engine("ledger_forget_account");
+        crate::secrets::use_settings_table_only();
+        save_settings(
+            &engine,
+            serde_json::json!({"llm_provider": "openai", "llm_api_key": "sk-openai"}),
+        )
+        .unwrap();
+        spent_row(&engine, llm::Provider::OpenAi);
+        forget_provider_account(&engine, "openai").unwrap();
+        assert!(engine
+            .db()
+            .provider_headroom(llm::Provider::OpenAi.key())
+            .is_none());
     }
 
     #[test]
@@ -3362,6 +4770,384 @@ mod tests {
         );
     }
 
+    /// Logs a tool call the way `tools::run` does for an automatic one: in, then out.
+    fn finished_step(engine: &LlmEngine, session: &str, tool: &str, result: &str) -> i64 {
+        let id = engine
+            .db()
+            .log_action(
+                tool,
+                &serde_json::json!({}),
+                false,
+                llm::ActionStatus::Running,
+                None,
+                Some(session),
+            )
+            .unwrap();
+        engine
+            .db()
+            .set_action_outcome(
+                id,
+                llm::ActionStatus::Executed,
+                Some(result),
+                None,
+                Some("automatic"),
+            )
+            .unwrap();
+        id
+    }
+
+    /// The defect this exists for, driven first on the real binary: a turn stores its
+    /// question, runs a tool, and is killed before it answers. The tool's row survived
+    /// complete and the transcript held only the question, with nothing joining them.
+    #[test]
+    fn a_question_whose_tools_finished_but_was_never_answered_is_interrupted() {
+        let engine = resume_engine("interrupted");
+        engine.add_message("sess-i", "user", "How busy is this machine?");
+        finished_step(&engine, "sess-i", "telemetry_detail", "CPU 12%");
+
+        let value = interrupted_turn(&engine, Some("sess-i".to_string())).unwrap();
+        assert_eq!(value["interrupted"], true, "{value}");
+        assert_eq!(value["asked"], "How busy is this machine?");
+        assert_eq!(value["steps"][0]["tool"], "telemetry_detail");
+        assert_eq!(value["steps"][0]["status"], "executed");
+    }
+
+    #[test]
+    fn an_answered_question_is_not_interrupted() {
+        let engine = resume_engine("answered");
+        engine.add_message("sess-a", "user", "How busy?");
+        finished_step(&engine, "sess-a", "telemetry_detail", "CPU 12%");
+        engine.add_message("sess-a", "aurora", "Quiet.");
+        let value = interrupted_turn(&engine, Some("sess-a".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Nothing ran, so there is nothing recorded to carry on from -- that is just a
+    /// question, and asking it again is the way forward.
+    #[test]
+    fn a_question_no_tool_ran_for_is_not_interrupted() {
+        let engine = resume_engine("no_tools");
+        engine.add_message("sess-n", "user", "Hello?");
+        let value = interrupted_turn(&engine, Some("sess-n".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// A card still waiting on the operator is the way forward for that turn. A second
+    /// route to answering it would let one turn be answered twice.
+    #[test]
+    fn a_turn_waiting_on_a_card_is_left_to_the_card() {
+        let engine = resume_engine("card");
+        engine.add_message("sess-c", "user", "Tidy my notes");
+        finished_step(&engine, "sess-c", "search_memory", "found");
+        engine
+            .db()
+            .log_action(
+                "write_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-c"),
+            )
+            .unwrap();
+        let value = interrupted_turn(&engine, Some("sess-c".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Another conversation's tools are not this one's steps.
+    #[test]
+    fn another_conversations_tools_are_not_carried_over() {
+        let engine = resume_engine("other");
+        engine.add_message("sess-x", "user", "Question");
+        finished_step(&engine, "sess-y", "telemetry_detail", "CPU 12%");
+        let value = interrupted_turn(&engine, Some("sess-x".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Carrying a turn on answers once and stores only the answer. With no model configured
+    /// nothing can ask for a new tool, so the log gaining no row shows the replay itself
+    /// runs none -- a finished step is not paid for twice. Once answered, the turn is no
+    /// longer interrupted and cannot be carried on a second time.
+    #[test]
+    fn carrying_an_interrupted_turn_on_answers_it_once_and_reruns_no_step() {
+        let engine = resume_engine("carry");
+        engine.add_message("sess-r", "user", "How busy is this machine?");
+        finished_step(&engine, "sess-r", "telemetry_detail", "CPU 12%");
+        let before = engine.db().recent_actions(50).unwrap().len();
+
+        let mut streamed = String::new();
+        let value = resume_interrupted_turn(
+            &engine,
+            Some("sess-r".to_string()),
+            &mut |d| streamed.push_str(d),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(
+            !value["reply"].as_str().unwrap_or_default().is_empty(),
+            "{value}"
+        );
+        assert!(!streamed.is_empty(), "the answer has to reach the sink too");
+
+        assert_eq!(
+            engine.db().recent_actions(50).unwrap().len(),
+            before,
+            "carrying a turn on must not run a tool"
+        );
+        let stored = engine.db().get_messages("sess-r", 8).unwrap();
+        assert!(stored.iter().any(|m| m.sender != "user"), "{stored:?}");
+        assert!(
+            !stored.iter().any(|m| m.text.contains("[TOOL RESULTS]")),
+            "the envelope was stored as a message: {stored:?}"
+        );
+
+        assert_eq!(
+            interrupted_turn(&engine, Some("sess-r".to_string())).unwrap()["interrupted"],
+            false
+        );
+        assert!(resume_interrupted_turn(
+            &engine,
+            Some("sess-r".to_string()),
+            &mut |_| {},
+            &mut |_| {}
+        )
+        .is_err());
+    }
+
+    /// Found by Codex review: two timestamps in the same second cannot tell one turn from
+    /// the next. A question asked straight after a finished turn must not inherit that
+    /// turn's last tool result -- the model would answer one request from another's
+    /// evidence. Tied to the question by id, not by time.
+    #[test]
+    fn a_new_question_does_not_inherit_the_previous_turns_tools() {
+        let engine = resume_engine("same_second");
+        engine.add_message("sess-s", "user", "First question");
+        finished_step(&engine, "sess-s", "telemetry_detail", "CPU 12%");
+        engine.add_message("sess-s", "aurora", "Quiet.");
+        // Same second, on purpose: no sleep between them.
+        engine.add_message("sess-s", "user", "Second question");
+        let value = interrupted_turn(&engine, Some("sess-s".to_string())).unwrap();
+        assert_eq!(value["interrupted"], false, "{value}");
+    }
+
+    /// Found by Codex review: after a turn stopped on a card the operator then declined,
+    /// the declined step must come along with the earlier results, or the model is told
+    /// only what went well and asks for the same thing again.
+    #[test]
+    fn a_declined_step_is_carried_with_the_earlier_results() {
+        let engine = resume_engine("declined");
+        engine.add_message("sess-d", "user", "Tidy my notes");
+        finished_step(&engine, "sess-d", "search_memory", "found 3");
+        let id = engine
+            .db()
+            .log_action(
+                "archive_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-d"),
+            )
+            .unwrap();
+        // While the card is waiting, the card is the way forward.
+        assert_eq!(
+            interrupted_turn(&engine, Some("sess-d".to_string())).unwrap()["interrupted"],
+            false
+        );
+        engine
+            .db()
+            .set_action_outcome(
+                id,
+                llm::ActionStatus::Rejected,
+                Some("declined"),
+                None,
+                Some("operator"),
+            )
+            .unwrap();
+        let turn = engine.db().interrupted_turn("sess-d").unwrap().unwrap();
+        assert_eq!(turn.steps.len(), 2, "{turn:?}");
+        let refusal = step_outcome(&turn.steps[1]).expect_err("a declined step is not a result");
+        assert!(refusal.contains("declined"), "{refusal}");
+    }
+
+    /// Puts a question to the operator the way the tool loop does.
+    fn ask(engine: &LlmEngine, session: &str, args: serde_json::Value) -> (String, i64) {
+        let ctx = tools::ToolContext::new(engine.db()).in_session(Some(session));
+        let told = tools::run(tools::registry(), &ctx, "ask_operator", &args).unwrap();
+        let id = engine.db().pending_actions().unwrap().last().unwrap().id;
+        (told, id)
+    }
+
+    /// The whole shape: the model asks, the operator is shown a question (not an approval),
+    /// the answer is recorded as the proposal's result and handed back as a model turn
+    /// stored in the asking conversation.
+    #[test]
+    fn a_question_is_asked_answered_and_handed_back() {
+        let engine = resume_engine("ask_flow");
+        engine.add_message("sess-q", "user", "Add Rachel's birthday");
+        let (told, id) = ask(
+            &engine,
+            "sess-q",
+            serde_json::json!({"question": "Which Rachel?", "options": ["Rachel Green", "Rachel Berry"]}),
+        );
+        assert!(told.starts_with(&format!("ASKED (id {id})")), "{told}");
+        assert!(told.contains("Do not guess"), "{told}");
+        let waiting = pending_actions(&engine);
+        assert_eq!(
+            waiting[0].preview.as_deref(),
+            Some("Ask: Which Rachel? [Rachel Green / Rachel Berry]")
+        );
+        assert_eq!(waiting[0].always_allowable, Some(false));
+
+        let done = answer_question(&engine, id, "rachel berry", "the owner").unwrap();
+        assert_eq!(done["result"], "The operator answered: Rachel Berry");
+        assert_eq!(done["session_id"], "sess-q");
+        let row = engine.db().get_action(id).unwrap().unwrap();
+        assert_eq!(row.status, llm::ActionStatus::Executed);
+        assert_eq!(row.approved_by.as_deref(), Some("the owner"));
+
+        let value = resume_after_action(&engine, id, &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(
+            !value["reply"].as_str().unwrap_or_default().is_empty(),
+            "{value}"
+        );
+        assert!(engine
+            .db()
+            .get_messages("sess-q", 8)
+            .unwrap()
+            .iter()
+            .any(|m| m.sender != "user"));
+    }
+
+    /// LangGraph's point, kept: an answer that does not fit saves nothing, and the question
+    /// can be answered again.
+    #[test]
+    fn an_answer_that_does_not_fit_saves_nothing_and_leaves_the_question_open() {
+        let engine = resume_engine("ask_refused");
+        let (_, id) = ask(
+            &engine,
+            "sess-r2",
+            serde_json::json!({"question": "Which?", "options": ["a", "b"]}),
+        );
+        assert!(answer_question(&engine, id, "c", "x").is_err());
+        assert!(answer_question(&engine, id, "  ", "x").is_err());
+        let row = engine.db().get_action(id).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            llm::ActionStatus::Proposed,
+            "a refusal must not claim the card"
+        );
+        assert!(answer_question(&engine, id, "b", "x").is_ok());
+        assert!(
+            answer_question(&engine, id, "a", "x").is_err(),
+            "a second answer must not overwrite the first"
+        );
+    }
+
+    /// A question put to one conversation is that conversation's to answer -- not an
+    /// approver's, because an answer is the speaker's own words.
+    #[test]
+    fn a_question_in_somebody_elses_conversation_is_not_yours_to_answer() {
+        let engine = resume_engine("ask_theirs");
+        let (_, id) = ask(
+            &engine,
+            "@millie/sess",
+            serde_json::json!({"question": "What should I call this room?"}),
+        );
+        let refused = answer_question(&engine, id, "the den", "the owner").unwrap_err();
+        assert!(refused.contains("somebody else"), "{refused}");
+        assert_eq!(
+            engine.db().get_action(id).unwrap().unwrap().status,
+            llm::ActionStatus::Proposed
+        );
+    }
+
+    /// Only questions are answered this way: the route must not become a way to approve
+    /// anything else with a typed word.
+    #[test]
+    fn only_a_question_can_be_answered_this_way() {
+        let engine = resume_engine("ask_only");
+        let id = engine
+            .db()
+            .log_action(
+                "write_note",
+                &serde_json::json!({"note": "a.md", "content": "x"}),
+                true,
+                llm::ActionStatus::Proposed,
+                None,
+                Some("sess-o"),
+            )
+            .unwrap();
+        let refused = answer_question(&engine, id, "yes", "x").unwrap_err();
+        assert!(refused.contains("not a question"), "{refused}");
+        assert_eq!(
+            engine.db().get_action(id).unwrap().unwrap().status,
+            llm::ActionStatus::Proposed
+        );
+    }
+
+    /// A malformed question is a message back to the model, not a card in front of the
+    /// operator.
+    #[test]
+    fn a_malformed_question_never_reaches_the_operator() {
+        let engine = resume_engine("ask_malformed");
+        let ctx = tools::ToolContext::new(engine.db()).in_session(Some("sess-m2"));
+        let err = tools::run(
+            tools::registry(),
+            &ctx,
+            "ask_operator",
+            &serde_json::json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        assert!(engine.db().pending_actions().unwrap().is_empty());
+    }
+
+    /// A tool the crash caught in the middle is handed over as unknown -- not as success,
+    /// which would have the model claim work nobody saw finish, and not as absent, which
+    /// would have it do the work a second time.
+    #[test]
+    fn a_step_caught_mid_run_is_reported_as_unknown_not_as_done() {
+        let engine = resume_engine("mid_run");
+        engine.add_message("sess-m", "user", "Write the note");
+        let id = engine
+            .db()
+            .log_action(
+                "append_note",
+                &serde_json::json!({}),
+                true,
+                llm::ActionStatus::Running,
+                None,
+                Some("sess-m"),
+            )
+            .unwrap();
+        let turn = engine.db().interrupted_turn("sess-m").unwrap().unwrap();
+        assert_eq!(turn.steps[0].id, id);
+        let outcome = step_outcome(&turn.steps[0]);
+        let words = outcome.expect_err("an unfinished step has no result");
+        assert!(words.contains("not known"), "{words}");
+    }
+
+    /// An automatic call is logged as running, not proposed. Logged as proposed, a crash
+    /// in the middle of the tool left a row `pending_actions` offered as an approval card:
+    /// a question nobody asked, whose "yes" would have run the tool again.
+    #[test]
+    fn an_automatic_call_cut_off_leaves_no_approval_card() {
+        let engine = resume_engine("phantom");
+        engine
+            .db()
+            .log_action(
+                "telemetry_detail",
+                &serde_json::json!({}),
+                false,
+                llm::ActionStatus::Running,
+                None,
+                Some("sess-p"),
+            )
+            .unwrap();
+        assert!(engine.db().pending_actions().unwrap().is_empty());
+    }
+
     /// A proposal raised outside a chat (the CLI, or a build older than the column) has no
     /// conversation to resume. Refusing is the only safe answer: picking whichever session
     /// is open would drop these results into an unrelated one.
@@ -3425,6 +5211,194 @@ mod tests {
         assert!(split_approved_command("cargo test; rm -rf /").is_err());
         assert!(split_approved_command("gh pr create $(touch /tmp/x)").is_err());
         assert!(split_approved_command("cargo test 'unfinished").is_err());
+    }
+
+    /// `cd my-html-project` came back as "bwrap: execvp cd: No such file or directory".
+    #[test]
+    fn a_shell_word_is_refused_in_words_before_the_sandbox() {
+        let refusal = shell_builtin_refusal("cd").unwrap();
+        assert!(refusal.contains("To terminal"), "{refusal}");
+        assert!(shell_builtin_refusal("export").is_some());
+        assert!(shell_builtin_refusal("cargo").is_none());
+        assert!(shell_builtin_refusal("mkdir").is_none());
+    }
+
+    #[test]
+    fn a_project_name_is_one_plain_name_not_a_path() {
+        assert_eq!(
+            valid_project_name(" my-html-project "),
+            Ok("my-html-project")
+        );
+        assert!(valid_project_name("site 2").is_ok());
+        assert!(valid_project_name("../escape").is_err());
+        assert!(valid_project_name("a/b").is_err());
+        assert!(valid_project_name(".hidden").is_err());
+        assert!(valid_project_name("").is_err());
+        assert!(valid_project_name("x;rm").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_terminal_line_runs_in_the_project_folder() {
+        let root = std::path::Path::new("/home/someone/Projects/site");
+        assert_eq!(
+            terminal_line_in(root, "cd my-html-project").as_deref(),
+            Some("cd '/home/someone/Projects/site' && cd my-html-project")
+        );
+        // A path the quotes cannot carry is not typed at all: without the change of folder
+        // the command would run in the home folder.
+        let odd = std::path::Path::new("/home/someone/it's here");
+        assert_eq!(terminal_line_in(odd, "ls"), None);
+    }
+
+    fn lines(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    /// The operator's plan from 2026-12-12: the cd moves the step after it, before the
+    /// mkdir has run as well as after.
+    #[test]
+    fn a_cd_carries_to_the_lines_after_it() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let plan = lines(&["mkdir my-html-project", "cd my-html-project"]);
+        assert_eq!(
+            carried_folder(root, &plan),
+            Ok(PathBuf::from("my-html-project"))
+        );
+        // Nothing above the first line, and nothing above the cd itself.
+        assert_eq!(carried_folder(root, &[]), Ok(PathBuf::new()));
+        assert_eq!(carried_folder(root, &plan[..1]), Ok(PathBuf::new()));
+        // Quoted names, dots, a way back up and several cds in a row.
+        let plan = lines(&["cd \"my site\"", "cd ./src", "cd ..", "cd assets/img"]);
+        assert_eq!(
+            carried_folder(root, &plan),
+            Ok(PathBuf::from("my site/assets/img"))
+        );
+        // pushd and popd as a shell keeps them.
+        let plan = lines(&["pushd site", "pushd css", "popd"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::from("site")));
+        // An absolute path inside the project folder is the same folder.
+        let plan = lines(&["cd /home/someone/Projects/site/src"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::from("site/src")));
+    }
+
+    #[test]
+    fn a_cd_out_of_the_project_folder_stops_the_lines_after_it() {
+        let root = std::path::Path::new("/home/someone/Projects/site");
+        for line in [
+            "cd ..",
+            "cd ../other",
+            "cd sub/../..",
+            "cd /etc",
+            "cd",
+            "cd ~",
+            "cd -",
+            "cd -P sub",
+            "cd a b",
+            "cd $HOME",
+            "cd *",
+            "cd sub && ls",
+            "popd",
+        ] {
+            let refused = carried_folder(root, &lines(&[line]));
+            let why = refused.expect_err(line);
+            assert!(why.contains(line), "{line}: {why}");
+        }
+        // Back up to the project folder itself is fine; past it is not.
+        assert_eq!(
+            carried_folder(root, &lines(&["cd sub", "cd .."])),
+            Ok(PathBuf::new())
+        );
+        // A made-up plan longer than any answer is refused rather than walked.
+        let long: Vec<String> = (0..=MAX_BEFORE).map(|_| "ls".to_string()).collect();
+        assert!(carried_folder(root, &long).is_err());
+    }
+
+    #[test]
+    fn lines_that_are_not_a_change_of_folder_carry_nothing() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let plan = lines(&["mkdir cdrom", "echo cd elsewhere", "cdk deploy", "ls"]);
+        assert_eq!(carried_folder(root, &plan), Ok(PathBuf::new()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_terminal_line_types_the_carried_folder() {
+        let root = std::path::Path::new("/home/someone/Projects");
+        let folder = root.join(carried_folder(root, &lines(&["cd my-html-project"])).unwrap());
+        assert_eq!(
+            terminal_line_in(&folder, "xdg-open index.html").as_deref(),
+            Some("cd '/home/someone/Projects/my-html-project' && xdg-open index.html")
+        );
+    }
+
+    #[test]
+    fn a_desktop_opener_is_for_the_terminal_only() {
+        let words = |line: &str| split_approved_command(line).unwrap();
+        let refusal = desktop_opener_refusal(&words("xdg-open index.html")).unwrap();
+        assert!(refusal.contains("To terminal"), "{refusal}");
+        assert!(desktop_opener_refusal(&words("gio open index.html")).is_some());
+        assert!(desktop_opener_refusal(&words("firefox index.html")).is_some());
+        assert!(desktop_opener_refusal(&words("gio list .")).is_none());
+        assert!(desktop_opener_refusal(&words("python3 -m http.server")).is_none());
+        assert!(desktop_opener_refusal(&words("mkdir site")).is_none());
+    }
+
+    #[test]
+    fn a_file_the_step_opens_that_is_not_there_is_named() {
+        let dir = std::env::temp_dir().join(format!("aether1_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("style.css"), "body{}").unwrap();
+        let dir = Scratch(dir);
+        let words = |line: &str| split_approved_command(line).unwrap();
+        assert_eq!(
+            missing_inputs(dir.path(), &words("xdg-open index.html")),
+            vec!["index.html".to_string()]
+        );
+        assert!(missing_inputs(dir.path(), &words("cat style.css")).is_empty());
+        assert_eq!(
+            missing_inputs(dir.path(), &words("gio open page.html")),
+            vec!["page.html".to_string()]
+        );
+        // A module, a URL, an option and a program that makes its argument say nothing.
+        assert!(missing_inputs(dir.path(), &words("python3 -m http.server 8000")).is_empty());
+        assert!(missing_inputs(dir.path(), &words("xdg-open https://example.com")).is_empty());
+        assert!(missing_inputs(dir.path(), &words("mkdir new.d")).is_empty());
+        // A folder that is not there yet says nothing: the steps above have not run.
+        assert!(
+            missing_inputs(&dir.path().join("later"), &words("xdg-open index.html")).is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_carried_folder_that_links_out_of_the_project_is_refused() {
+        let base = std::env::temp_dir().join(format!("aether1_link_{}", std::process::id()));
+        let root = base.join("project");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("out")).unwrap();
+        let base = Scratch(base);
+        let root = root.canonicalize().unwrap();
+        assert!(leaves_through_a_link(&root, &root.join("inside")).is_none());
+        assert!(leaves_through_a_link(&root, &root.join("not-yet")).is_none());
+        let why = leaves_through_a_link(&root, &root.join("out")).unwrap();
+        assert!(why.contains("outside the project folder"), "{why}");
+        drop(base);
+    }
+
+    /// A folder that goes when the test ends.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -3857,4 +5831,169 @@ mod provider_account_tests {
         // `handoff` carries its own blank line, so the heading must not add a second.
         assert!(!prompt.contains("repository):\n\n\n"), "{prompt}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Child and teen accounts (`members::AgeGroup`, `moderation`). Shared by the window's
+// commands and the HTTP routes, so the two cannot drift. Every caller of these checks that
+// the person asking is the owner first; none of them asks that itself, because the window
+// has no caller to ask about.
+// ---------------------------------------------------------------------------------------
+
+/// The household, each member with their age group.
+pub fn household(engine: &LlmEngine) -> Result<Value, String> {
+    let db = engine.db();
+    let members = db.members().map_err(|e| e.to_string())?;
+    let groups = db.age_groups().map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        members
+            .into_iter()
+            .map(|member| {
+                let group = groups.get(&member.id).copied().unwrap_or_default();
+                let mut row = serde_json::json!(member);
+                row["age_group"] = serde_json::json!(group);
+                row
+            })
+            .collect(),
+    ))
+}
+
+/// Sets how old a member is.
+///
+/// A child or a teen cannot also be an admin -- an admin approves what the companion asks
+/// and can turn the sandbox off -- so marking an admin as one is refused with the step that
+/// comes first, rather than quietly taking their rung away.
+pub fn set_age_group(
+    engine: &LlmEngine,
+    id: &str,
+    group: crate::members::AgeGroup,
+) -> Result<(), String> {
+    let db = engine.db();
+    let member = db
+        .member(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is nobody in the household with that id.".to_string())?;
+    if id == crate::members::OWNER_ID {
+        return Err("The owner is the adult in charge here, so their age can't be set.".into());
+    }
+    if group.is_checked() && member.authority != crate::members::Authority::Member {
+        return Err(format!(
+            "{} is an admin. Make them a member first, then mark them as a child or a teen.",
+            member.name
+        ));
+    }
+    db.set_age_group(id, group).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Refuses raising a child or a teen above a member. Called by both doors that change a
+/// member's authority, before they change it.
+pub fn may_take_authority(
+    engine: &LlmEngine,
+    id: &str,
+    authority: crate::members::Authority,
+) -> Result<(), String> {
+    if authority != crate::members::Authority::Member && engine.db().age_group(id).is_checked() {
+        return Err("A child or a teen can't be an admin. Set them to adult first.".to_string());
+    }
+    Ok(())
+}
+
+/// The house rules and whether anything can check against them right now.
+pub fn house_rules(engine: &LlmEngine) -> Value {
+    crate::moderation::status(engine)
+}
+
+/// Saves the house rules and answers with the list as saved.
+pub fn save_house_rules(engine: &LlmEngine, rules: Vec<String>) -> Result<Value, String> {
+    crate::moderation::set_house_rules(engine.db(), &rules).map(|rules| serde_json::json!(rules))
+}
+
+/// The flags the owner has not dismissed, each with the member's name.
+pub fn household_flags(engine: &LlmEngine) -> Result<Value, String> {
+    let db = engine.db();
+    let flags = db.open_flags(200).map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        flags
+            .into_iter()
+            .map(|flag| {
+                let name = crate::spaces::Space::Member(flag.member_id.clone()).describe(db);
+                let mut row = serde_json::json!(flag);
+                row["name"] = serde_json::json!(name);
+                row
+            })
+            .collect(),
+    ))
+}
+
+/// Dismisses one flag.
+pub fn dismiss_flag(engine: &LlmEngine, id: i64) -> Result<(), String> {
+    match engine.db().dismiss_flag(id).map_err(|e| e.to_string())? {
+        true => Ok(()),
+        false => Err("There is no flag with that id.".to_string()),
+    }
+}
+
+/// A child's conversations, for the owner.
+pub fn child_sessions(engine: &LlmEngine, id: &str) -> Result<Vec<llm::SessionSummary>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    list_sessions(engine)
+}
+
+/// One of a child's conversations, for the owner.
+pub fn child_messages(
+    engine: &LlmEngine,
+    id: &str,
+    session_id: Option<String>,
+) -> Result<Vec<llm::Message>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    get_messages(engine, None, session_id)
+}
+
+/// A child's notes, for the owner.
+pub fn child_notes(
+    engine: &LlmEngine,
+    id: &str,
+) -> Result<Vec<crate::vault::reader::NoteSummary>, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    Ok(vault_notes(engine))
+}
+
+/// One of a child's notes, for the owner.
+pub fn child_note(
+    engine: &LlmEngine,
+    id: &str,
+    name: &str,
+) -> Result<crate::vault::reader::NoteView, String> {
+    let _speaking = crate::spaces::Speaking::for_child(engine.db(), id)?;
+    vault_note(engine, name)
+}
+
+/// What the band for Aurora's browser shows: whether it is open, where, and whether the
+/// operator has it.
+pub fn browser_status(engine: &LlmEngine) -> crate::browser::Status {
+    crate::browser::COMPANION.status(engine.db())
+}
+
+/// The operator takes the browser window, or hands it back. While it is theirs, every
+/// action Aurora asks for is refused.
+pub fn browser_take_over(engine: &LlmEngine, taken: bool) -> crate::browser::Status {
+    crate::browser::COMPANION.set_taken_over(taken);
+    browser_status(engine)
+}
+
+/// Closes Aurora's browser.
+pub fn browser_stop(engine: &LlmEngine) -> crate::browser::Status {
+    crate::browser::COMPANION.stop();
+    browser_status(engine)
+}
+
+/// Puts a site on the list Aurora may use without asking, or takes it off.
+pub fn browser_allow_site(
+    engine: &LlmEngine,
+    site: &str,
+    allowed: bool,
+) -> Result<crate::browser::Status, String> {
+    crate::browser::set_site_allowed(engine.db(), site, allowed)?;
+    Ok(browser_status(engine))
 }

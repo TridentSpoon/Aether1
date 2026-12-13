@@ -1,0 +1,203 @@
+/* The Ask window: a box over somebody else's application.
+ *
+ * Hand-written rather than Tailwind utilities on the markup, for the reason css/answer.css
+ * and css/face.css are: frontend/vendor/tailwind.css is a static build of the classes a
+ * scanner found, so a new utility on a new page means rebuilding a vendored file (see
+ * scripts/build_vendor_css.sh).
+ *
+ * Every colour is a theme variable from css/A1theme.css and never a fixed one -- the same
+ * rule scripts/check_theme_remap.sh holds the HUD to. It matters more here than anywhere:
+ * this window opens on top of whatever the operator was looking at, in whichever of the
+ * three modes they run, so a hard-coded near-black panel is a black rectangle dropped on a
+ * Solar desktop.
+ *
+ * Four rows, none of which scroll except the box you type in. The window is 520x300 and
+ * fixed, so there is nothing to reflow: what is here is all there is. */
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+}
+
+.ask-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    gap: 0.5rem;
+    padding: 0 0.75rem 0.7rem;
+    background: var(--bg-core);
+    color: var(--text-main);
+    font-family: 'Noto Sans', system-ui, 'Segoe UI', sans-serif;
+    font-size: 14px;
+    overflow: hidden;
+    /* The window is undecorated, so the border is the window edge. Without it the box has
+       no outline against a dark application behind it and reads as a hole. */
+    border: 1px solid var(--border-neon-bright);
+    box-sizing: border-box;
+}
+
+/* ------------------------------------------------------------------ the strip */
+
+/* Doubles as the title bar -- it carries data-tauri-drag-region, which is the only way an
+   undecorated window can be moved. */
+.ask-head {
+    flex: none;
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    margin: 0 -0.75rem;
+    padding: 0.45rem 0.75rem;
+    border-bottom: 1px solid var(--border-neon);
+    background: var(--bg-panel-solid);
+    cursor: move;
+}
+
+.ask-who {
+    font-family: 'Orbitron', 'Noto Sans', sans-serif;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-accent);
+}
+
+/* Who is going to answer. Dim because it is context rather than the question, and
+   `min-width: 0` with the ellipsis because a speciality is a sentence and the window is
+   520px wide. */
+.ask-persona {
+    flex: 1;
+    min-width: 0;
+    font-family: 'Noto Sans Mono', ui-monospace, monospace;
+    font-size: 0.66rem;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ask-dot {
+    flex: none;
+    border: 0;
+    background: none;
+    color: var(--text-dim);
+    font-size: 1rem;
+    line-height: 1;
+    padding: 0 0.15rem;
+    cursor: pointer;
+}
+.ask-dot:hover { color: var(--neon-red); }
+
+/* ------------------------------------------------------------------ the box */
+
+.ask-text {
+    flex: 1;
+    min-height: 0;
+    resize: none;
+    padding: 0.5rem 0.6rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.25rem;
+    background: var(--bg-panel);
+    color: var(--text-main);
+    font-family: 'Noto Sans Mono', ui-monospace, monospace;
+    font-size: 0.8rem;
+    line-height: 1.5;
+}
+.ask-text:focus {
+    outline: none;
+    border-color: var(--border-neon-bright);
+}
+
+/* ------------------------------------------------------------------ the verbs */
+
+.ask-verbs {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.ask-verb {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.1rem;
+    padding: 0.3rem 0.55rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.25rem;
+    background: var(--bg-panel);
+    color: var(--text-main);
+    font-family: 'Noto Sans Mono', ui-monospace, monospace;
+    font-size: 0.72rem;
+    cursor: pointer;
+}
+.ask-verb:hover,
+.ask-verb:focus-visible {
+    border-color: var(--border-neon-bright);
+    background: var(--bg-panel-hover);
+    outline: none;
+}
+
+/* The verb that asks whoever is already answering. Marked as the default because it is the
+   one Enter sends, and a keyboard default nothing points at is a keyboard default nobody
+   finds. */
+.ask-verb.is-default {
+    border-color: var(--border-neon-bright);
+    color: var(--text-accent);
+}
+
+/* The persona a verb switches to, under its label. Only drawn when pressing it is actually
+   a switch -- see the `switches` flag in ask.rs. */
+.ask-verb-who {
+    font-size: 0.6rem;
+    color: var(--text-dim);
+    letter-spacing: 0.04em;
+}
+
+/* ------------------------------------------------------------------ the foot */
+
+.ask-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.ask-note {
+    flex: 1;
+    min-width: 0;
+    font-family: 'Noto Sans Mono', ui-monospace, monospace;
+    font-size: 0.63rem;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ask-note[data-tone="bad"] { color: var(--neon-red); }
+.ask-note[data-tone="good"] { color: var(--neon-green); }
+
+.ask-btn {
+    flex: none;
+    font-family: 'Noto Sans Mono', ui-monospace, monospace;
+    font-size: 0.68rem;
+    padding: 0.3rem 0.6rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.25rem;
+    background: var(--bg-panel);
+    color: var(--text-main);
+    cursor: pointer;
+}
+.ask-btn:hover { border-color: var(--border-neon-bright); }
+
+/* Present for the label on the textarea: the box is obvious on screen and a visible label
+   would cost a row of a 300px-tall window, but a screen reader still needs one. */
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}

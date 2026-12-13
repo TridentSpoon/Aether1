@@ -699,6 +699,17 @@ impl Persona {
         const MINIMUM_TOOLS: &[&str] = &[
             "telemetry_detail",
             "search_memory",
+            // The other two ways into the operator's own notes, in every field for exactly
+            // the reason `search_memory` is: a read of their own memory is the least
+            // dangerous read there is, and a companion that must raise a card to look
+            // something up cannot look anything up. `find_memory` walks the class notation
+            // and `related_notes` follows the links between notes; both only ever return
+            // note names to read. Leaving them out is how retrieval becomes a proposal --
+            // which is what driving this found, and what the comment below records
+            // happening to `search_memory` already. A model told it can look and then told
+            // "proposed, waiting" invents the answer instead.
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             // A program explaining its own failure is not a privilege: every persona
@@ -713,12 +724,41 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
         const READS_FILES: &[&str] = &[
             "read_file",
             "list_dir",
             "telemetry_detail",
             "search_memory",
+            // The other two ways into the operator's own notes, in every field for exactly
+            // the reason `search_memory` is: a read of their own memory is the least
+            // dangerous read there is, and a companion that must raise a card to look
+            // something up cannot look anything up. `find_memory` walks the class notation
+            // and `related_notes` follows the links between notes; both only ever return
+            // note names to read. Leaving them out is how retrieval becomes a proposal --
+            // which is what driving this found, and what the comment below records
+            // happening to `search_memory` already. A model told it can look and then told
+            // "proposed, waiting" invents the answer instead.
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             "self_check",
@@ -730,6 +770,24 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
         /// What the two machine-facing personas share: the file tools, plus the two that
         /// answer "what is this machine doing" -- the process table, and the Windows event
@@ -745,6 +803,8 @@ impl Persona {
             // meant the two machine-facing personas fell *below* the minimum, which is not
             // a minimum -- and made "have I told you about this box before?" a proposal.
             "search_memory",
+            "find_memory",
+            "related_notes",
             "search_web",
             "fetch_url",
             "self_check",
@@ -756,60 +816,78 @@ impl Persona {
             times running. Reading a version is not a privilege, and the install is a
             separate tool that is proposed every time. */
             "update_status",
+            /* Looking at what the operator connected, which is reading their own list
+            and nothing about the machine. In every field for the reason `search_web` is
+            two notes above: a companion told it has connectors, which then finds that
+            looking returns "proposed, waiting", answers out of its training instead --
+            and what that produces is a confident sentence about a tool it never saw. The
+            grant that matters is `use_connector`, which is mutating, is proposed every
+            time, and can never be pre-approved as a whole. */
+            "find_connector",
+            /* The third discovery-by-call tool, and the one left out when the pattern was
+            invented. `find_skill` is the *only* way to learn that a skill is installed --
+            nothing is listed in the prompt, which is the whole point of `tools::skills` --
+            so a field without it is a field where the operator's own procedures cannot be
+            found at all. Driven against the real app with the nineteen published skills
+            planted: the model called it and got back "PROPOSED (id 1) ... find_skill is
+            outside System Diagnosis's field". The tool declares `always_allowable`, which
+            is why the registry looks fine on a read; the field is the other gate and had
+            never been told about it. */
+            "find_skill",
         ];
 
         match self {
             Persona::Default => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::SystemLogs, Root::ServiceState],
+                roots: &[Root::SystemLogs, Root::ServiceState, Root::Skills],
             },
             Persona::Alt => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::NetworkConfig, Root::ServiceState],
+                roots: &[Root::NetworkConfig, Root::ServiceState, Root::Skills],
             },
             Persona::Nexus => Domain {
                 tools: READS_FILES,
-                roots: &[Root::ProjectTree],
+                roots: &[Root::ProjectTree, Root::Skills],
             },
             Persona::ArxLocas => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::SystemLogs, Root::ServiceState],
+                roots: &[Root::SystemLogs, Root::ServiceState, Root::Skills],
             },
             Persona::ArxLegionare => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::NetworkConfig, Root::ServiceState],
+                roots: &[Root::NetworkConfig, Root::ServiceState, Root::Skills],
             },
             Persona::ArxLoregenda => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault],
+                roots: &[Root::Vault, Root::Skills],
             },
             Persona::ArxLyksaum => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree],
+                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
             },
             Persona::ArxLimes => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree],
+                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
             },
             Persona::ArxLogos => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault],
+                roots: &[Root::Vault, Root::Skills],
             },
             Persona::ArxLexico => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree],
+                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
             },
             Persona::ArxLucre => Domain {
                 tools: MINIMUM_TOOLS,
-                roots: &[Root::Vault],
+                roots: &[Root::Vault, Root::Skills],
             },
             Persona::ArxLkemi => Domain {
                 tools: READS_FILES,
-                roots: &[Root::ProjectTree],
+                roots: &[Root::ProjectTree, Root::Skills],
             },
             Persona::Halcy | Persona::Red9000 | Persona::Llm | Persona::Custom => Domain {
                 tools: MINIMUM_TOOLS,
-                roots: &[Root::Vault],
+                roots: &[Root::Vault, Root::Skills],
             },
         }
     }
@@ -870,6 +948,23 @@ pub enum Root {
     ProjectTree,
     /// The operator's notes.
     Vault,
+    /// The skills the operator installed -- `app_data_dir()/skills`, and nothing else.
+    ///
+    /// In every persona's roots, which no other root is, and the reason is that
+    /// `find_skill` is in every persona's tools. The tool returns a `SKILL.md` path and a
+    /// body truncated to a shared budget, and tells the model to read the rest; the
+    /// published skills then point from that body at a `REFERENCE.md` or a `scripts/`
+    /// folder beside it. **Driven: without this, every one of those reads raised a card** --
+    /// "outside System Diagnosis's field (system logs and service state)" -- so the tool
+    /// pointed at files nothing was allowed to open, which is the same half-gated state
+    /// that put `find_skill` outside every field in the first place.
+    ///
+    /// This is narrow in a way the other roots are not: it holds only what the operator
+    /// installed there, it is one directory rather than a tree of the machine's, and
+    /// reading a skill is reading an instruction they chose to keep. `write_file` is
+    /// untouched -- `fs_guard::runs_later` names a skill explicitly and asks every time,
+    /// always-allow or not.
+    Skills,
 }
 
 impl Root {
@@ -880,6 +975,7 @@ impl Root {
             Root::NetworkConfig => "network configuration",
             Root::ProjectTree => "the project directory",
             Root::Vault => "your notes",
+            Root::Skills => "your installed skills",
         }
     }
 }

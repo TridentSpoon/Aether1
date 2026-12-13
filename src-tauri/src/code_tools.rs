@@ -85,7 +85,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability {
         name: "create_file",
         grant: Grant::Edit,
-        line: "create_file {\"path\": \"src/new.rs\", \"content\": \"...\"} -- write a whole file in the project folder, creating it or replacing it.",
+        line: "create_file {\"path\": \"src/new.rs\", \"content\": \"...\"} -- write a whole file in the project folder, creating it or replacing it, and any folders it needs. The content is one JSON string: write its line breaks as \\n and its quotes as \\\".",
     },
     Capability {
         name: "run",
@@ -115,6 +115,14 @@ pub fn catalog(db: &MemoryDb) -> Vec<&'static str> {
         })
         .map(|cap| cap.line)
         .collect()
+}
+
+/// The name of every tool there is, granted or not: what a call written as plain text is
+/// recognised by (`code_chat::bare_calls`). A name the operator has switched off still
+/// counts, because `call` refuses it in words, and that refusal is more use to the model
+/// than its line being offered as a shell command.
+pub fn names() -> Vec<&'static str> {
+    CAPABILITIES.iter().map(|cap| cap.name).collect()
 }
 
 /// Whether anything at all is available. An empty catalog means the tool instructions are

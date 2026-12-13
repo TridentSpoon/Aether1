@@ -102,6 +102,27 @@ function apiFetch(path, options) {
         });
 }
 
+/* A clip the server synthesized, as something an `<audio>` element can play.
+ *
+ * The server hands back a path under `/api/audio`, which is behind the token like every other
+ * route. A media element cannot attach a header to the request it makes, so pointing one at
+ * that path is a 401 on any server that asks for a token -- every `--lan` server always, and
+ * loopback now too. So the clip is fetched here, through `apiFetch` and its credential, and
+ * played from a blob URL, which is this page's own origin and needs no header at all.
+ *
+ * Resolves to null when there is no clip or it could not be fetched; callers already treat
+ * a missing URL as "nothing to play". */
+async function apiAudioUrl(path) {
+    if (!path) return null;
+    try {
+        const response = await apiFetch(path);
+        if (!response.ok) return null;
+        return URL.createObjectURL(await response.blob());
+    } catch (e) {
+        return null;
+    }
+}
+
 /* The credential for the `/ws/*` routes. Not the same one: a socket is opened with a
  * single-use ticket, bought with the device token at `/api/ws-ticket`, so a handshake that
  * ends up in a log is worth nothing a minute later. It travels as a WebSocket subprotocol
@@ -117,6 +138,18 @@ function apiWsProtocols() {
 document.addEventListener('DOMContentLoaded', () => {
     const hologram = new HologramAvatar('hologram-viewport');
     const voiceEngine = new VoiceAudioEngine();
+
+    /* Plays a clip that nothing will play again -- a voice test, a voice preview -- and lets
+       go of it afterwards. A blob URL keeps its clip in memory until it is revoked, so one
+       made per test and never revoked would pile up for as long as the page is open. Clips
+       a message keeps for its replay button are not played through here. */
+    async function playOnce(url) {
+        try {
+            return await voiceEngine.playTTSAudio(url);
+        } finally {
+            if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
+        }
+    }
 
     /* Which turn's speech is allowed to reach the queue.
        A reply is spoken sentence by sentence as it streams, so at any moment some of it is
@@ -168,6 +201,13 @@ document.addEventListener('DOMContentLoaded', () => {
     let pendingChatImages = [];
     const btnSend = document.getElementById('btn-send');
     const btnMic = document.getElementById('btn-mic');
+
+    /* Put the cursor where the next thing is going to be typed.
+       `preventScroll` because the box is already on screen in both shells and scrolling the
+       panel to it moves the transcript out from under the operator for no reason. */
+    function focusChatInput() {
+        try { chatInput?.focus({ preventScroll: true }); } catch { chatInput?.focus(); }
+    }
     const btnSettings = document.getElementById('btn-settings');
     const btnClearChat = document.getElementById('btn-clear-chat');
     const btnSfxToggle = document.getElementById('btn-sfx');
@@ -1519,37 +1559,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     /* The named palettes, built from the preset list rather than from markup.
-       What a swatch *does* depends on the mode, which is the whole of the change here:
-       in Cyberpunk it is the palette, ground included; in Daylight and Midnight it is the
-       two accents, worn on the shell those modes were designed with. The two flat presets
-       are not offered as swatches -- they are what those modes already are, which is what
-       the mode buttons above and the reset button below already say. */
+       What a swatch *does* depends on where it came from:
+
+         - a palette drawn for this shell (Steampunk's brass, pewter, orichalcum, emerald)
+           brings its ground as well as its accents, because the ground is part of the
+           drawing -- pewter wants a cool charcoal and emerald a green-black, and either of
+           them on walnut is the wrong machine;
+         - a palette borrowed from Cyberpunk hands over its two accents only, worn on the
+           shell you are already in.
+
+       In Cyberpunk itself every swatch is the whole palette, which is the same rule: there
+       they are all its own. */
     function renderThemePalette(theme) {
         const grid = document.getElementById('theme-palette-grid');
         if (!grid) return;
         const accentOnly = Aether1Theme.groundIsFixed(theme.mode);
-        const list = Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk');
-        if (accentOnly) {
-            // The mode's own accents belong in the row too, or the palette it ships with is
-            // the one thing you cannot pick.
-            const own = Aether1Theme.preset(theme.mode);
-            if (own) list.unshift(own);
-        }
+        // Its own first, then the borrowable ones. A mode's own palettes are the answer to
+        // "what does this shell look like"; the rest are a question about accents.
+        const list = (accentOnly ? Aether1Theme.presetsFor(theme.mode) : [])
+            .concat(Aether1Theme.presets().filter((p) => p.mode === 'cyberpunk'));
         grid.innerHTML = '';
         list.forEach((p) => {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'theme-palette-btn';
             btn.dataset.colorTheme = p.id;
-            btn.title = accentOnly
-                ? `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`
-                : `${p.label}: the whole palette, background included`;
+            const isOwn = p.mode === theme.mode;
+            btn.title = (!accentOnly || isOwn)
+                ? `${p.label}: the whole palette, background included`
+                : `${p.label} accents, on the ${Aether1Theme.MODE_LABELS[theme.mode]} shell`;
             const bars = document.createElement('span');
             bars.className = 'theme-palette-bars';
             bars.setAttribute('aria-hidden', 'true');
             // In accent mode the ground bar is the mode's own, not the preset's, so the
             // swatch shows what pressing it would actually paint.
-            const ground = accentOnly ? theme.colours.background : p.background;
+            const ground = (!accentOnly || isOwn) ? p.background : theme.colours.background;
             [ground, p.main, p.highlight].forEach((hex) => {
                 const bar = document.createElement('span');
                 bar.className = 'theme-palette-bar';
@@ -1569,7 +1613,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.appendChild(label);
             btn.addEventListener('click', () => {
                 voiceEngine.playSFX('click');
-                paintTheme(accentOnly ? Aether1Theme.setAccents(p.id) : Aether1Theme.setPreset(p.id));
+                paintTheme((!accentOnly || isOwn) ? Aether1Theme.setPreset(p.id) : Aether1Theme.setAccents(p.id));
             });
             grid.appendChild(btn);
         });
@@ -1651,17 +1695,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const groundNote = document.getElementById('theme-ground-note');
         if (groundNote) {
-            groundNote.textContent = accentOnly
-                ? `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`
-                : '';
+            const family = accentOnly ? Aether1Theme.presetsFor(theme.mode).length : 0;
+            groundNote.textContent = !accentOnly
+                ? ''
+                : family > 1
+                    /* A shell with several drawn colourways: the ground still is not a
+                       colour you mix, but it is not one fixed colour either. */
+                    ? `${Aether1Theme.MODE_LABELS[theme.mode]} comes in ${family} colourways, each with the page it was drawn on. The accents are yours on any of them, and Depth below moves how dark that page sits.`
+                    : `${Aether1Theme.MODE_LABELS[theme.mode]} keeps the page it was designed with, so only the accents are yours here. Depth below still moves how dark that page sits.`;
         }
 
+        /* One line per mode rather than one line per "is the ground yours", which was the
+           same sentence for Daylight and Midnight when they were the only two flat shells
+           and is simply untrue of Goth, Steampunk and Retro. The text lives beside the mode
+           labels in theme.js. */
         const themeStageLede = document.getElementById('theme-stage-lede');
-        if (themeStageLede) {
-            themeStageLede.textContent = accentOnly
-                ? 'The flat window shell, light or dark, with an accent of your choosing.'
-                : 'Neon, scanlines and corner brackets, and every colour of it yours -- the ground included, because in this mode the ground is part of the look.';
-        }
+        if (themeStageLede) themeStageLede.textContent = Aether1Theme.MODE_LEDE[theme.mode] || '';
 
         renderThemePalette(theme);
 
@@ -1677,9 +1726,13 @@ document.addEventListener('DOMContentLoaded', () => {
             // palette is simply untouched, which is worth saying instead.
             themeEntryMeta.textContent = !named
                 ? 'Colours of your own'
-                : named.id === theme.mode
+                : named.id === Aether1Theme.DEFAULT_PRESET[theme.mode]
                     ? 'As it was designed'
-                    : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
+                    /* One of the shell's other drawn colourways: its name is the whole
+                       answer, because it is this shell and not a borrowing. */
+                    : named.mode === theme.mode
+                        ? named.label
+                        : (accentOnly ? `${named.label} accents` : `${named.label} palette`);
         }
         const painted = Aether1Theme.variablesFor(theme.mode, theme.colours);
         [['main', '--neon-cyan'], ['mid', '--neon-blue'], ['highlight', '--neon-purple']].forEach(([name, variable]) => {
@@ -1990,6 +2043,126 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         elAvatarModel.title = `${row.speciality}\nRunning on: ${row.running || 'the general model'}`;
         elAvatarModelRow.classList.remove('hidden');
+    }
+
+    /* Which model does which job -------------------------------------------------
+       One call fills the whole pane, so what is on screen is what the program reads.
+       Deliberately not a form with nine saved fields: each row writes on change, the
+       way the speciality dropdown above does, because a seat is one value and a Save
+       button would invite the question of what happens to the other eight.
+
+       A job set somewhere else is shown and not offered: one value, one control. The
+       backend refuses those too, so this is the pane agreeing with it rather than the
+       pane being the rule. */
+    const elTaskSeats = document.getElementById('task-seats');
+    const elTaskSeatsEmpty = document.getElementById('task-seats-empty');
+    const elTaskSeatsStatus = document.getElementById('task-seats-status');
+
+    function taskSeatsSay(message) {
+        if (!elTaskSeatsStatus) return;
+        elTaskSeatsStatus.textContent = message || '';
+        elTaskSeatsStatus.classList.toggle('hidden', !message);
+    }
+
+    async function setTaskSeat(kind, model) {
+        // An empty value is "no pick", which is a real setting and not the same as picking
+        // nothing -- it is what lets each job's own fallback apply again.
+        const args = { kind, model: model || null };
+        if (IS_TAURI) return tauriInvoke('set_task_model_rust', args);
+        const response = await apiFetch('/api/task/model', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(args),
+        });
+        if (!response.ok) throw new Error(await response.text());
+    }
+
+    async function refreshTaskSeats() {
+        if (!elTaskSeats) return;
+        let seats = [];
+        let choices = null;
+        try {
+            [seats, choices] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('task_seats_rust')
+                    : apiFetch('/api/task/models').then(r => (r.ok ? r.json() : [])),
+                // Deliberately not /api/code/models, which lists every local server that
+                // answered. These jobs run against one endpoint, and a name that exists only
+                // on some other server would be stored, offered, and then ignored at the
+                // moment it mattered.
+                (IS_TAURI
+                    ? tauriInvoke('task_seat_choices_rust')
+                    : apiFetch('/api/task/choices').then(r => (r.ok ? r.json() : null)))
+                    .catch(() => null),
+            ]);
+        } catch (e) {
+            taskSeatsSay('Could not read which model does which job.');
+            return;
+        }
+        if (!Array.isArray(seats) || seats.length === 0) return;
+
+        const names = [...new Set(((choices && choices.models) || []).filter(Boolean))].sort();
+        elTaskSeats.innerHTML = '';
+        // A dropdown with nothing in it looks broken and invites a click that cannot do
+        // anything, the same judgment the speciality row makes. The rows still draw, because
+        // what each job is on is worth reading even when nothing can be changed.
+        if (elTaskSeatsEmpty) elTaskSeatsEmpty.classList.toggle('hidden', names.length > 0);
+
+        seats.forEach(seat => {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2 flex-wrap p-2 rounded border border-cyan-500/20 bg-slate-900/60';
+
+            const label = document.createElement('div');
+            label.className = 'text-[11px] font-mono text-cyan-200 min-w-[13rem] flex-1';
+            label.textContent = seat.label;
+            const note = document.createElement('div');
+            note.className = 'text-[10px] font-mono text-slate-500 leading-snug';
+            note.textContent = seat.note;
+            label.appendChild(note);
+            row.appendChild(label);
+
+            if (seat.owned && names.length > 0) {
+                const select = document.createElement('select');
+                select.className = 'cyber-select text-[11px] py-1 px-2 max-w-[16rem]';
+                select.setAttribute('aria-label', seat.label);
+                const blank = document.createElement('option');
+                blank.value = '';
+                blank.textContent = 'whatever the turn is on';
+                select.appendChild(blank);
+                names.forEach(name => {
+                    const option = document.createElement('option');
+                    option.value = name;
+                    option.textContent = name;
+                    select.appendChild(option);
+                });
+                // A stored pick for a model this machine no longer has is shown rather than
+                // silently reset to the blank: "it is set to something missing" and "it is
+                // not set" are different things to see.
+                if (seat.model && !names.includes(seat.model)) {
+                    const gone = document.createElement('option');
+                    gone.value = seat.model;
+                    gone.textContent = `${seat.model} (not installed)`;
+                    select.appendChild(gone);
+                }
+                select.value = seat.model || '';
+                select.addEventListener('change', async () => {
+                    taskSeatsSay('');
+                    try {
+                        await setTaskSeat(seat.kind, select.value);
+                    } catch (e) {
+                        taskSeatsSay(String(e && e.message ? e.message : e));
+                    }
+                    refreshTaskSeats();
+                });
+                row.appendChild(select);
+            } else {
+                const shown = document.createElement('div');
+                shown.className = 'text-[11px] font-mono text-slate-300 text-right';
+                shown.textContent = seat.model || 'not set';
+                row.appendChild(shown);
+            }
+            elTaskSeats.appendChild(row);
+        });
     }
 
     function initSpecialityModel() {
@@ -2396,9 +2569,30 @@ document.addEventListener('DOMContentLoaded', () => {
         const capability = tokens.capability || null;
         if (capacityRow) capacityRow.classList.toggle('hidden', !capability);
         if (context) {
-            context.textContent = capability && capability.context_tokens
-                ? `${Math.round(capability.context_tokens / 1024)}k`
-                : '--';
+            /* Two numbers, because showing only the first was read as a claim about how
+               the app is running: an operator on an Intel iGPU saw "256k" beside a
+               machine at 94% memory and concluded AETHER1 had opened a quarter-million
+               token window on a laptop. It had opened 16k. The model's own figure stays
+               -- it is how you tell a 4k model from a long-context one -- but the window
+               actually asked for leads, because that is the one that is true of the
+               reply on screen. */
+            const built = capability && capability.context_tokens;
+            const inUse = capability && capability.window_tokens;
+            const k = (n) => `${Math.round(n / 1024)}k`;
+            if (inUse && built && inUse < built) {
+                context.textContent = `${k(inUse)} of ${k(built)}`;
+                context.title = `AETHER1 asks this server for ${inUse.toLocaleString()} tokens. `
+                    + `The model was built for ${built.toLocaleString()}, but a window has to fit `
+                    + `in memory beside the weights, and this machine has room for the smaller one.`;
+            } else if (inUse || built) {
+                context.textContent = k(inUse || built);
+                context.title = inUse
+                    ? `AETHER1 asks this server for ${inUse.toLocaleString()} tokens.`
+                    : '';
+            } else {
+                context.textContent = '--';
+                context.title = '';
+            }
         }
         if (size) {
             const parts = capability
@@ -2568,7 +2762,21 @@ document.addEventListener('DOMContentLoaded', () => {
         return Object.keys(AVATAR_PRESETS).find((id) => AVATAR_PRESETS[id].persona === personaKey) || null;
     }
 
-    function appendMessage(sender, text, audioUrl = null) {
+    /* SQLite writes `CURRENT_TIMESTAMP` as UTC in `YYYY-MM-DD HH:MM:SS`, with nothing in
+       the string to say so. Handed to `new Date` as it stands, most browsers read it as
+       local time, which is silently right in London and silently wrong everywhere else --
+       the worst kind of wrong, because the clock still looks plausible. Marked as UTC
+       here, and anything unparseable falls back to no stamp rather than "Invalid Date". */
+    function storedTime(stamp) {
+        if (!stamp) return null;
+        const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(stamp)
+            ? `${stamp.replace(' ', 'T')}Z`
+            : stamp;
+        const when = new Date(iso);
+        return Number.isNaN(when.getTime()) ? null : when;
+    }
+
+    function appendMessage(sender, text, audioUrl = null, stamp = null) {
         const msgDiv = document.createElement('div');
         const isUser = sender === 'user';
         msgDiv.className = `p-3 rounded my-2 text-sm leading-relaxed ${isUser ? 'msg-user self-end ml-8' : 'msg-agent self-start mr-8'}`;
@@ -2582,7 +2790,14 @@ document.addEventListener('DOMContentLoaded', () => {
         headerDiv.appendChild(senderSpan);
 
         const timeSpan = document.createElement('span');
-        timeSpan.textContent = new Date().toLocaleTimeString();
+        /* The time the message was *sent*, not the time this node was built. Restoring a
+           conversation calls this for every message in it, and with `new Date()` here the
+           whole transcript came back stamped with the moment it was reopened -- an
+           operator looking at two questions and an answer all reading 07:45:43, while the
+           clock in the title bar said 07:52, could only conclude the app had sent
+           something twice. */
+        const when = storedTime(stamp);
+        timeSpan.textContent = (when || new Date()).toLocaleTimeString();
         headerDiv.appendChild(timeSpan);
 
         const bodyDiv = document.createElement('div');
@@ -2735,6 +2950,176 @@ document.addEventListener('DOMContentLoaded', () => {
         msgDiv.appendChild(row);
     }
 
+    /* The sources an answer cites, under it, and each [n] in its text linked to the one it
+       names. The operator's rule is that an answer is never invented and always cited, and
+       the engine enforces the half it can: numbers it never handed out and links no source
+       gave are taken out before the reply gets here (see tools/sources.rs). This is the half
+       the operator sees -- a fact with a number on it can be checked with one click, and a
+       fact without one visibly has nothing behind it.
+
+       Built from nodes rather than markup, like everything else that carries model output:
+       a label is whatever a page title or a note's name said, and a URL is only ever put in
+       an href after it has been checked to be http or https. */
+    const SOURCE_KIND = {
+        live: { mark: '\u25cf', hint: 'The live readings of this machine, taken for this answer.' },
+        note: { mark: '\u25c6', hint: 'A note in your memory vault.' },
+        link: { mark: '\u2197', hint: 'A result a web search returned.' },
+        page: { mark: '\u2197', hint: 'A web page that was opened and read for this answer.' },
+        tool: { mark: '\u2699', hint: 'What a tool returned while answering this.' }
+    };
+
+    function sourceHref(source) {
+        if (!source || typeof source.url !== 'string') return null;
+        try {
+            const url = new URL(source.url);
+            return (url.protocol === 'https:' || url.protocol === 'http:') ? url.href : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function linkCitations(root, byNumber) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                // Code is left exactly as written, as the engine's audit leaves it: arr[1]
+                // is an index, not a citation.
+                return node.parentElement && node.parentElement.closest('code, pre')
+                    ? NodeFilter.FILTER_REJECT
+                    : NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        const texts = [];
+        while (walker.nextNode()) texts.push(walker.currentNode);
+        const marker = /\[(\d{1,3})\]/g;
+        texts.forEach(node => {
+            const text = node.nodeValue;
+            if (!marker.test(text)) return;
+            marker.lastIndex = 0;
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            let lastCitationEnd = -1;
+            let m;
+            while ((m = marker.exec(text)) !== null) {
+                // The engine's rule (tools/sources.rs, citation_spans): a bracket straight
+                // after a word is an index, "items[1]", and one followed by "(" is a link.
+                const before = text.charAt(m.index - 1);
+                const afterWord = before === ']'
+                    ? lastCitationEnd !== m.index
+                    : /[\p{L}\p{N}_]/u.test(before);
+                if (afterWord || text.charAt(m.index + m[0].length) === '(') continue;
+                lastCitationEnd = m.index + m[0].length;
+                const source = byNumber.get(Number(m[1]));
+                if (!source) continue;
+                frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+                const sup = document.createElement('sup');
+                const href = sourceHref(source);
+                const cite = document.createElement(href ? 'a' : 'span');
+                cite.textContent = `[${source.n}]`;
+                cite.title = source.url || source.label || '';
+                cite.className = 'text-cyan-300';
+                if (href) {
+                    cite.href = href;
+                    cite.target = '_blank';
+                    cite.rel = 'noopener noreferrer';
+                }
+                sup.appendChild(cite);
+                frag.appendChild(sup);
+                last = m.index + m[0].length;
+            }
+            if (last === 0) return;
+            frag.appendChild(document.createTextNode(text.slice(last)));
+            node.parentNode.replaceChild(frag, node);
+        });
+    }
+
+    function attachSources(msgDiv, sources) {
+        if (!Array.isArray(sources) || sources.length === 0) return;
+        const byNumber = new Map();
+        sources.forEach(source => {
+            if (source && Number.isInteger(source.n)) byNumber.set(source.n, source);
+        });
+        if (byNumber.size === 0) return;
+        if (msgDiv.bodyDiv) linkCitations(msgDiv.bodyDiv, byNumber);
+
+        const row = document.createElement('div');
+        row.className = 'mt-2 pt-1 border-t border-cyan-500/10 flex flex-wrap items-center gap-1 text-[10px] font-mono text-slate-400';
+
+        const label = document.createElement('span');
+        label.textContent = 'sources:';
+        label.className = 'text-cyan-400/60';
+        row.appendChild(label);
+
+        byNumber.forEach(source => {
+            const kind = SOURCE_KIND[source.kind] || SOURCE_KIND.tool;
+            const href = sourceHref(source);
+            const chip = document.createElement(href ? 'a' : 'span');
+            chip.className = 'border border-cyan-500/20 rounded px-1.5 py-0.5 bg-cyan-950/30 text-cyan-200/80';
+            chip.textContent = `[${source.n}] ${kind.mark} ${source.label || ''}`;
+            chip.title = href ? `${kind.hint} ${href}` : kind.hint;
+            if (href) {
+                chip.href = href;
+                chip.target = '_blank';
+                chip.rel = 'noopener noreferrer';
+            }
+            row.appendChild(chip);
+        });
+
+        msgDiv.appendChild(row);
+    }
+
+    /* What this one reply cost, on a line under it.
+       Three figures and no more, because the question it answers is narrow: was that reply
+       slow, and which half of it was slow. The split between in and out is the part that
+       does the work -- 4,806 in against 154 out says the wait was the prompt being read,
+       not the answer being written, and that is a different fault with a different fix.
+       Wall clock rather than generation time leads, because the wait the operator sat
+       through includes the model being loaded and the prompt being processed; the
+       generation time is in the tooltip where it can be compared with it.
+       Nothing is shown at all when the provider reported nothing and the numbers would be
+       this app's own character-count guess dressed up as measurements. */
+    function attachTurnStats(msgDiv, stats) {
+        if (!stats || typeof stats !== 'object') return;
+        const n = (v) => Number.isFinite(v) ? v : 0;
+        const inTok = n(stats.prompt_tokens);
+        const outTok = n(stats.completion_tokens);
+        if (!inTok && !outTok) return;
+
+        const row = document.createElement('div');
+        row.className = 'mt-2 pt-1 border-t border-cyan-500/10 flex flex-wrap items-center gap-2 '
+            + 'text-[10px] font-mono text-slate-400';
+
+        const about = stats.measured ? '' : '~';
+        const parts = [
+            [`${n(stats.wall_secs).toFixed(1)}s`,
+             stats.gen_secs != null
+                 ? `${n(stats.wall_secs).toFixed(1)}s from pressing send. `
+                   + `${n(stats.gen_secs).toFixed(1)}s of that was the model writing; the rest `
+                   + `was loading it and reading the prompt.`
+                 : 'Time from pressing send to the last word.'],
+            [`${about}${inTok.toLocaleString()} in / ${about}${outTok.toLocaleString()} out`,
+             stats.measured
+                 ? 'Tokens the server counted. "In" is the whole prompt -- persona, memory '
+                   + 'notes and tool definitions -- not just what you typed.'
+                 : 'Estimated from the text, because this provider does not report its own '
+                   + 'token counts.'],
+            [`${n(stats.tps).toFixed(1)} tok/s`,
+             stats.gen_secs != null
+                 ? 'Output tokens over the time the model spent generating, which is the '
+                   + 'honest measure of this machine.'
+                 : 'Output tokens over wall clock, because this provider does not report '
+                   + 'how long it spent generating.'],
+        ];
+        parts.forEach(([text, hint]) => {
+            const chip = document.createElement('span');
+            chip.className = 'border border-cyan-500/20 rounded px-1.5 py-0.5 bg-cyan-950/30 text-cyan-200/80';
+            chip.textContent = text;
+            chip.title = hint;
+            row.appendChild(chip);
+        });
+
+        msgDiv.appendChild(row);
+    }
+
     // A streamed reply has no single audio file to replay: it was spoken sentence by
     // sentence as it arrived. Synthesize the whole thing on demand instead, the first time
     // the operator actually asks for it.
@@ -2771,6 +3156,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const PUSH_TO_TALK_KEY = 'Space';
     let talkHeld = false;
 
+    /* A machine with no microphone has no microphone every time you ask it, and saying so
+       once per keystroke turns one fact into a transcript. The notice is worth printing --
+       a key that silently does nothing is worse -- but only while it is news, so it is said
+       once and then not again until a capture has actually succeeded, which is the only
+       event that makes the absence news again. */
+    const NO_MICROPHONE_NOTICE = '⚠️ No microphone available.';
+    let microphoneNoticeShown = false;
+
     async function startTalking() {
         if (talkHeld || isWaitingForResponse) return;
         cancelHandsFreeListen(); // a held key takes the microphone over; see listenHandsFree
@@ -2781,7 +3174,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!started) {
             talkHeld = false;
             setAvatarState('IDLE');
-            appendMessage(currentAgentName, '⚠️ No microphone available.');
+            if (!microphoneNoticeShown) {
+                microphoneNoticeShown = true;
+                appendMessage(currentAgentName, NO_MICROPHONE_NOTICE);
+            }
+        } else {
+            microphoneNoticeShown = false;
         }
     }
 
@@ -2888,9 +3286,30 @@ document.addEventListener('DOMContentLoaded', () => {
         if (wav && heardSpeech) await transcribeAndSend(wav);
     }
 
-    // Held anywhere except a text field, where space is a space.
+    /* Held anywhere except a text field, where space is a space -- and except a focused
+       control, where space is that control.
+
+       The second half was missing and it cost more than it looks. `typing` only knew about
+       INPUT and TEXTAREA, so a focused BUTTON was fair game: every GUI on every platform
+       presses a focused button when you hit space, and here that keystroke was taken for
+       the microphone and `preventDefault()`ed on the way, so the button could not be
+       pressed by keyboard at all. Found by driving the app on 2026-11-25: pressing "New
+       chat" leaves the focus ring on that button, and the first space afterwards opened a
+       brand-new conversation whose first line was an error about the microphone. Typing a
+       sentence before clicking into the box produced one of those per space character --
+       five for "What graphics card do I have?".
+
+       `isContentEditable` is in here for the same reason: a rich-text field is a text field
+       whatever its tag says. */
+    function spaceBelongsToSomethingElse() {
+        const active = document.activeElement;
+        if (!active) return false;
+        if (active.isContentEditable) return true;
+        return ['INPUT', 'TEXTAREA', 'BUTTON', 'A', 'SELECT', 'SUMMARY', 'OPTION'].includes(active.tagName);
+    }
+
     document.addEventListener('keydown', (event) => {
-        const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+        const typing = spaceBelongsToSomethingElse();
         if (event.code === PUSH_TO_TALK_KEY && !typing && !event.repeat) {
             event.preventDefault();
             startTalking();
@@ -2910,6 +3329,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // the operator answers. The card carries what will happen, in the tool's own words,
     // plus the option to stop being asked about that tool at all.
 
+    /* The sentence a card shows instead of an Approve button. `members::refusal` writes
+       the backend's, and this says the same thing about the same tool, so the notice shown
+       before trying and the 403 collected by trying anyway do not read as two different
+       rules. Deliberately not sent from Rust per tool: that would be a round trip per
+       card to say something the page already knows. */
+    function members_refusalFor(caller, tool) {
+        const what = `Approving ${tool}`;
+        return caller.kind === 'shared'
+            ? `${what} has to be done from a device that belongs to one person, and ${caller.name} is not one.`
+            : `${what} is an admin's to do; ${caller.name} can ask, and it waits for one of them.`;
+    }
+
     async function toolsApi(path, options) {
         if (IS_TAURI) return null; // callers branch; this is the browser arm only
         const resp = await apiFetch(path, options);
@@ -2917,7 +3348,124 @@ document.addEventListener('DOMContentLoaded', () => {
         return resp.status === 204 ? null : resp.json();
     }
 
+    /* A question the companion cannot answer for herself. It is a proposal underneath -- it
+       survives a restart, expires, and is answered by a route that checks who is asking --
+       but it asks for words, not permission, so it does not wear the approval card: no
+       "stop asking", no approver gate. Whoever's conversation it is answers it, and the
+       answer goes back to the model the way an approved action's result does.
+
+       With options the answer is a tap on one of them; without, a line of text. A reply the
+       backend refuses saves nothing and leaves the card answerable. */
+    function renderQuestionCard(action) {
+        const args = action.args || {};
+        const options = Array.isArray(args.options) ? args.options : [];
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/50 bg-cyan-950/20';
+        card.dataset.actionId = action.id;
+        card.dataset.question = 'true';
+
+        const header = document.createElement('div');
+        header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/30 text-xs font-mono text-cyan-300';
+        header.innerHTML = `<span>\u2753 <strong>ASKING YOU</strong></span><span>${new Date().toLocaleTimeString()}</span>`;
+        card.appendChild(header);
+
+        const question = document.createElement('div');
+        question.className = 'text-cyan-100 text-sm my-2 break-words';
+        question.textContent = args.question || action.preview || '';
+        card.appendChild(question);
+
+        const status = document.createElement('div');
+        status.className = 'text-xs font-mono text-slate-400 mt-2';
+        const controls = document.createElement('div');
+        controls.className = 'flex flex-wrap gap-2 mt-2';
+        const all = [];
+
+        const settle = (text, tone) => {
+            all.forEach((el) => { el.disabled = true; });
+            controls.classList.add('hidden');
+            status.textContent = text;
+            status.className = `text-xs font-mono mt-2 ${tone || 'text-slate-400'}`;
+        };
+
+        const send = async (text) => {
+            const typed = (text || '').trim();
+            if (!typed) return;
+            all.forEach((el) => { el.disabled = true; });
+            status.textContent = 'Sending\u2026';
+            try {
+                const data = IS_TAURI
+                    ? await tauriInvoke('answer_question_rust', { id: action.id, answer: typed })
+                    : await toolsApi(`/api/actions/${action.id}/answer`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ answer: typed })
+                    });
+                const elsewhere = data && data.session_id && data.session_id !== currentSessionId;
+                settle(`\u2714 You answered: ${typed}${elsewhere ? ' \u2014 Aurora\u2019s reply goes to that conversation' : ''}`, 'text-emerald-300');
+                if (data && data.session_id) await resumeAfterAction(action.id, { quiet: elsewhere });
+            } catch (e) {
+                // Refused answers save nothing, so the question is still there to answer.
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+
+        if (options.length) {
+            options.forEach((option) => {
+                const btn = document.createElement('button');
+                btn.className = 'text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+                btn.textContent = String(option);
+                btn.onclick = () => send(String(option));
+                controls.appendChild(btn);
+                all.push(btn);
+            });
+        } else {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.maxLength = 500;
+            input.placeholder = 'Type your answer';
+            input.className = 'flex-1 min-w-[12rem] text-xs font-mono bg-slate-900 border border-cyan-500/40 text-cyan-100 px-2 py-1 rounded';
+            const sendBtn = document.createElement('button');
+            sendBtn.className = 'text-xs font-mono border border-emerald-500/50 text-emerald-300 px-3 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/40 cursor-pointer';
+            sendBtn.textContent = '\u2714 Answer';
+            sendBtn.onclick = () => send(input.value);
+            input.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') { ev.preventDefault(); send(input.value); }
+            });
+            controls.appendChild(input);
+            controls.appendChild(sendBtn);
+            all.push(input, sendBtn);
+        }
+
+        const skip = document.createElement('button');
+        skip.className = 'text-xs font-mono border border-slate-500/50 text-slate-300 px-3 py-1 rounded bg-slate-900/40 hover:bg-slate-800/40 cursor-pointer';
+        skip.textContent = 'Skip';
+        skip.onclick = async () => {
+            all.forEach((el) => { el.disabled = true; });
+            try {
+                if (IS_TAURI) await tauriInvoke('reject_action_rust', { id: action.id });
+                else await toolsApi(`/api/actions/${action.id}/reject`, { method: 'POST' });
+                settle('Skipped', 'text-slate-400');
+            } catch (e) {
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+        controls.appendChild(skip);
+        all.push(skip);
+
+        card.appendChild(controls);
+        card.appendChild(status);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+        voiceEngine.playSFX('alert');
+        return card;
+    }
+
     function renderApprovalCard(action) {
+        if (action.tool === 'ask_operator') return renderQuestionCard(action);
         const card = document.createElement('div');
         card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-amber-500/50 bg-amber-950/20';
         card.dataset.actionId = action.id;
@@ -2970,7 +3518,13 @@ document.addEventListener('DOMContentLoaded', () => {
             always.className = 'block text-[10px] font-mono text-slate-500 mt-2';
             always.textContent = isElevation
                 ? 'There is no "stop asking" for this. What runs without asking is decided by the persona\u2019s field, in Settings.'
-                : `${action.tool} is asked about every time — approving it once would approve every command.`;
+                /* The connector door has a narrower answer than "stop asking", and saying
+                   "every command" here would point at the wrong one: ticking use_connector
+                   would allow every tool of every connector, which is why it cannot be
+                   ticked at all. The tick that exists is per tool, in Settings. */
+                : action.tool === 'use_connector'
+                    ? 'Approving this runs one tool of one connector, once. To stop being asked about this tool, tick it under Connectors in Settings — which allows that tool alone.'
+                    : `${action.tool} is asked about every time — approving it once would approve every command.`;
         }
 
         const buttons = document.createElement('div');
@@ -2979,7 +3533,7 @@ document.addEventListener('DOMContentLoaded', () => {
         approveBtn.className = 'text-xs font-mono border border-emerald-500/50 text-emerald-300 px-3 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/40 cursor-pointer';
         approveBtn.textContent = '✔ Approve';
         const rejectBtn = document.createElement('button');
-        rejectBtn.className = 'text-xs font-mono border border-rose-500/50 text-rose-300 px-3 py-1 rounded bg-rose-950/40 hover:bg-rose-900/40 cursor-pointer';
+        rejectBtn.className = 'text-xs font-mono border border-rose-500/50 text-red-400 px-3 py-1 rounded bg-rose-950/40 hover:bg-rose-900/40 cursor-pointer';
         rejectBtn.textContent = '✖ Decline';
         buttons.appendChild(approveBtn);
         buttons.appendChild(rejectBtn);
@@ -3000,6 +3554,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const data = IS_TAURI
                     ? await tauriInvoke('approve_action_rust', { id: action.id })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
+                /* Asked for in another household member's conversation. The tool ran in
+                   their space and the answer went back into their conversation, which is
+                   theirs alone, so this card says where it went rather than what it said. */
+                if (data && data.answered_in) {
+                    const whose = data.answered_in === 'the household'
+                        ? "the household's"
+                        : `${data.answered_in}'s`;
+                    settle(`✔ Done — the answer went to ${whose} conversation`, 'text-emerald-300');
+                    return;
+                }
                 settle(`✔ Done — ${data && data.result ? data.result : 'no output'}`, 'text-emerald-300');
                 /* The half that was missing. Printing the output into this card and
                    stopping is what made approving pointless: the model's own tool result
@@ -3012,7 +3576,7 @@ document.addEventListener('DOMContentLoaded', () => {
                    rather than by guessing at the one currently open. */
                 if (data && data.session_id) await resumeAfterAction(action.id);
             } catch (e) {
-                settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
             }
         };
 
@@ -3024,11 +3588,43 @@ document.addEventListener('DOMContentLoaded', () => {
                 else await toolsApi(`/api/actions/${action.id}/reject`, { method: 'POST' });
                 settle('✖ Declined', 'text-slate-400');
             } catch (e) {
-                settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
             }
         };
 
+        /* Who may answer this card.
+         *
+         * Approving is the owner's (`members::Authority::may_approve`), and until now the
+         * card offered Approve to everybody and let the backend turn them down -- a
+         * member's conversation drew the one control in the app that most looks like
+         * permission, and it was refused on the way back. Declining is *not* gated and
+         * must not be: anybody can say no to something raised in their own conversation,
+         * and a card nobody present can dismiss sits there forever.
+         *
+         * Repainted when the caller read lands, rather than guessed at while it is in
+         * flight: not known means not offered, and this is drawn from a model turn, which
+         * is long after startup in every case but a card that was already on screen. */
+        const paintWhoMayAnswer = () => {
+            if (!card.isConnected) return;
+            const allowed = mayApprove();
+            approveBtn.classList.toggle('hidden', !allowed);
+            // The promise is about a tool and belongs to whoever may approve at all, which
+            // is an admin as well as the owner.
+            always.classList.toggle('hidden', !allowed);
+            notAllowed.classList.toggle('hidden', allowed);
+            notAllowed.textContent = allowed
+                ? ''
+                : callerState
+                    ? members_refusalFor(callerState, action.tool)
+                    : 'Working out what this screen may do…';
+        };
+        const notAllowed = document.createElement('p');
+        notAllowed.className = 'text-[10px] font-mono text-slate-400 mt-2 leading-snug';
+        paintWhoMayAnswer();
+        whenCallerKnown().then(paintWhoMayAnswer);
+
         card.appendChild(buttons);
+        card.appendChild(notAllowed);
         card.appendChild(always);
         card.appendChild(status);
         chatContainer.appendChild(card);
@@ -3044,7 +3640,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const ACTION_TONES = {
         executed: 'text-emerald-300 border-emerald-500/30',
-        failed: 'text-rose-300 border-rose-500/30',
+        failed: 'text-red-400 border-rose-500/30',
         rejected: 'text-slate-400 border-slate-600/40',
         proposed: 'text-amber-300 border-amber-500/40',
         undone: 'text-cyan-300 border-cyan-500/30'
@@ -3115,7 +3711,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             for (const action of actions) list.appendChild(renderActivityRow(action));
         } catch (e) {
-            list.innerHTML = `<div class="text-rose-300">Could not load the activity log: ${escapeHtml(e.message || e)}</div>`;
+            list.innerHTML = `<div class="text-red-400">Could not load the activity log: ${escapeHtml(e.message || e)}</div>`;
         }
     }
 
@@ -3336,12 +3932,16 @@ document.addEventListener('DOMContentLoaded', () => {
     /// operator has just watched the tool run and knows what is happening. It speaks the
     /// finished reply rather than chunking it as it arrives -- a resumed answer is short,
     /// and the chunked speech chain is the send path's complication, not this one's.
-    async function resumeAfterAction(actionId) {
-        const replyDiv = appendMessage(currentAgentName, '');
-        answerBegan();
+    async function resumeAfterAction(actionId, opts = {}) {
+        // `opts.quiet`: the action belongs to a conversation that is not the one on screen.
+        // The backend still resumes it and stores the reply in its own session; drawing it
+        // here would put the answer under the wrong conversation's history.
+        const quiet = !!opts.quiet;
+        const replyDiv = quiet ? null : appendMessage(currentAgentName, '');
+        if (!quiet) answerBegan();
         let rendered = '';
         const onDelta = (delta) => {
-            if (!delta) return;
+            if (!delta || quiet) return;
             rendered += delta;
             paintReply(replyDiv, rendered);
             answerProgressed(rendered);
@@ -3356,30 +3956,40 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (event.payload && event.payload.stream_id === streamId) onDelta(event.payload.delta);
                 });
                 const unlistenReasoning = await window.__TAURI__.event.listen('chat-reasoning', (event) => {
-                    if (event.payload && event.payload.stream_id === streamId) {
+                    if (!quiet && event.payload && event.payload.stream_id === streamId) {
                         appendReasoning(replyDiv, event.payload.delta);
                     }
                 });
                 try {
-                    data = await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
+                    data = opts.turn
+                        ? await tauriInvoke('resume_interrupted_turn_rust', { sessionId: currentSessionId, streamId })
+                        : await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
                 } finally {
                     unlisten();
                     unlistenReasoning();
                 }
             } else {
-                data = await toolsApi(`/api/actions/${actionId}/resume`, { method: 'POST' });
+                data = await toolsApi(
+                    opts.turn
+                        ? `/api/turn/resume?session_id=${encodeURIComponent(currentSessionId)}`
+                        : `/api/actions/${actionId}/resume`,
+                    { method: 'POST' }
+                );
             }
         } catch (e) {
             // The tool ran and its output is on the card above; only the second answer
             // failed. Say that, rather than letting an empty bubble stand.
+            if (quiet) return;
             replyDiv.bodyDiv.innerHTML = formatMarkdown(
                 `_The result is above, but I could not answer from it: ${e.message || e}_`
             );
             return;
         }
 
+        if (quiet) return;
         const reply = (data && data.reply) || rendered;
         paintReply(replyDiv, reply);
+        attachSources(replyDiv, data && data.sources);
         answerSettled(reply);
         if (data && data.reasoning) {
             appendReasoning(replyDiv, data.reasoning);
@@ -3716,6 +4326,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 sealReasoning(replyDiv);
             }
             attachConsultedNotes(replyDiv, data.notes);
+            attachSources(replyDiv, data.sources);
+            attachTurnStats(replyDiv, data.stats);
             voiceEngine.playSFX('incoming');
 
             /* Speak whatever never reached a sentence boundary. There is almost always
@@ -3786,7 +4398,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const audioUrl = IS_TAURI
                 ? (autoSpeak ? await synthesizeSpeechUrl(data.greeting, data.voice) : null)
-                : (data.audio_url ? API_BASE + data.audio_url : null);
+                : await apiAudioUrl(data.audio_url);
             updateAgentNameDisplay(data.name);
 
             if (data.name.includes("R.E.D.")) { applyAvatar('red'); applyThemePreset('red'); }
@@ -4620,11 +5232,76 @@ document.addEventListener('DOMContentLoaded', () => {
        nothing would land in whichever was switched to last. */
     let codeTasks = [];
     let codeTaskId = null;
+    /* The kinds a task can be, each with what is earmarked for it, read from the same seat
+       listing The Brain draws. Kept here so the rail does not carry a second copy of the
+       five names that could drift from the backend's. Empty until read, and an empty list
+       draws no picker rather than a broken one. */
+    let codeTaskKinds = [];
 
     /* Set by the terminal block below. A tab's view has no layout box while it is hidden,
        so xterm measures zero there and the shell would keep that size once it is shown --
        the same reason a switched-off panel gets `aether1:panels-changed`. */
     let onTerminalTabShown = null;
+
+    /* What the strip over the conversation says, and where its words come from.
+     *
+     * Nothing here decides anything. The model, the tools and the autonomy level are
+     * settled elsewhere -- by the picker, by the tool catalogue, by the effective-
+     * permissions report -- and this reads those, so the strip and the thing it reports
+     * cannot drift apart. js/modes.js turns the facts into the four phrases; this gathers
+     * them and hands them over.
+     *
+     * Cached, and painted from the cache straight away: switching mode has to feel like
+     * switching mode, not like waiting for three requests. A stale value is replaced a
+     * moment later by refreshModeFacts, and the only values on it that change without the
+     * operator doing something are ones a repaint is already hooked to. */
+    const modeFacts = {
+        settings: null,
+        brains: null,
+        tools: null,
+        codeAdvice: null,
+        codeEffective: null,
+        companionModel: '',
+    };
+
+    function paintModeStrip() {
+        if (!window.A1Modes) return;
+        /* The picker's own trigger rather than the stored setting: it already says "Auto"
+           where Auto is deciding, which is the answer to "what is about to answer" and the
+           stored model is not. Same reason currentModelLabel reads it for the other
+           window. */
+        modeFacts.companionModel = currentModelLabel();
+        /* Already in hand, so it is read rather than fetched: the picker's payload is
+           where local-only mode is visible without a setting to read, since the
+           environment can force it on. */
+        modeFacts.brains = brainState.data || null;
+        window.A1Modes.paint(modeFacts);
+    }
+
+    /* Reads what the mode in force needs, and nothing else: asking the coding model which
+       model it is while the operator is in Chat is a request nobody asked for. */
+    async function refreshModeFacts() {
+        if (!window.A1Modes) return;
+        const mode = window.A1Modes.active();
+        try {
+            if (mode === 'conversation') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.tools = IS_TAURI
+                    ? await tauriInvoke('get_tools_rust')
+                    : await toolsApi('/api/tools');
+            } else if (mode === 'code') {
+                modeFacts.settings = await fetchStoredSettings();
+                modeFacts.codeAdvice = await fetchCodeAdvice();
+                modeFacts.codeEffective = await refreshCodeEffective();
+            }
+        } catch (e) {
+            /* The strip keeps whatever it last knew rather than blanking. A line that
+               empties itself when a request fails reads as "no tools, no permissions",
+               which is the opposite of what an unanswered question means. */
+            console.warn('[AETHER1] could not refresh what this mode brings:', e);
+        }
+        paintModeStrip();
+    }
 
     function switchChatTab(which) {
         /* A view the operator has switched off is not somewhere anything may send
@@ -4642,14 +5319,34 @@ document.addEventListener('DOMContentLoaded', () => {
             view.classList.toggle('hidden', !mine);
             view.classList.toggle('flex', mine);
         });
+        /* Which mode is in force, which is not the same question as which view is on
+           screen. Opening a shelf -- Notes, Activity, whatever the work left behind --
+           does not take you out of Code, so the mode it leaves behind stays lit and the
+           strip goes on saying what is about to answer. Only a mode changes the mode. */
+        const before = window.A1Modes ? window.A1Modes.active() : null;
+        if (window.A1Modes && window.A1Modes.isMode(which)) window.A1Modes.setActive(which);
+        const live = window.A1Modes ? window.A1Modes.active() : null;
+
         document.querySelectorAll('.chat-tab').forEach(tab => {
-            const mine = tab.getAttribute('data-chat-tab') === which;
+            const id = tab.getAttribute('data-chat-tab');
+            const mine = id === which;
             tab.setAttribute('aria-selected', mine ? 'true' : 'false');
             tab.classList.toggle('text-cyan-300', mine);
             tab.classList.toggle('border-cyan-400', mine);
             tab.classList.toggle('text-slate-400', !mine);
             tab.classList.toggle('border-transparent', !mine);
+            // Lit, but not the view you are looking at: the mode you will be back in.
+            tab.classList.toggle('mode-live', !mine && id === live);
         });
+        /* Paint from what is already known so the switch is instant, then go and check.
+           Only a change of mode is worth three requests; opening a shelf is not. */
+        paintModeStrip();
+        if (live && live !== before) refreshModeFacts();
+        /* The sidebar draws the same eight views, so it is painted from here rather than
+           left to each caller: the two that switch the view without touching it -- the
+           terminal hand-off and the code panel's own "open this in Code" -- used to leave
+           the sidebar pointing at the view you had left. */
+        paintStudioNav(which);
         if (which === 'terminal') {
             if (typeof onTerminalTabShown === 'function') onTerminalTabShown();
         }
@@ -4745,14 +5442,43 @@ document.addEventListener('DOMContentLoaded', () => {
     async function refreshCodeChatModel() {
         if (!codeChatModel) return;
         try {
-            const advice = IS_TAURI
-                ? await tauriInvoke('code_advice_rust')
-                : await (await apiFetch('/api/code/advice')).json();
+            /* Which model the next turn goes to is asked of the backend, because the turn asks
+               the same function and the strip must not name one model while the turn goes to
+               another. Asked first: a task whose kind has its earmarked model installed can be
+               answered even when no coding model is downloaded, and the strip must say so
+               rather than claim there is nothing to answer with. */
+            const task = codeTaskId;
+            const [advice, chosen] = await Promise.all([
+                IS_TAURI
+                    ? tauriInvoke('code_advice_rust')
+                    : apiFetch('/api/code/advice').then(r => r.json()),
+                IS_TAURI
+                    ? tauriInvoke('code_task_model_rust', { task })
+                    : apiFetch(`/api/code/tasks/model?task=${encodeURIComponent(task || '')}`)
+                        .then(async r => {
+                            if (!r.ok) throw new Error(await r.text());
+                            return r.json();
+                        }),
+            ]);
+            if (task !== codeTaskId) return;
+            codeChatModel.title = '';
+            if (chosen && chosen.from_seat) {
+                const kind = codeTaskKinds.find(k => k.kind === chosen.kind);
+                codeChatModel.textContent = `answering: ${chosen.model} (earmarked for ${kind ? kind.label.toLowerCase() : chosen.kind})`;
+                codeChatModel.className = 'text-slate-400 truncate';
+                return;
+            }
             if (!advice || !advice.model_installed) {
                 codeChatModel.textContent = advice && advice.model
                     ? `no coding model downloaded yet -- ${advice.model} is the one for this machine`
                     : 'no coding model downloaded yet';
                 codeChatModel.className = 'text-amber-400/80 truncate';
+                return;
+            }
+            if (chosen && chosen.note) {
+                codeChatModel.textContent = `answering: ${chosen.model} -- ${chosen.note}`;
+                codeChatModel.className = 'text-amber-400/80 truncate';
+                codeChatModel.title = chosen.note;
                 return;
             }
             codeChatModel.textContent = `answering: ${advice.model}`;
@@ -4787,15 +5513,273 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? await tauriInvoke('get_settings_rust')
                 : await (await apiFetch('/api/settings')).json();
             const s = data?.settings || {};
-            const root = typeof s.code_workspace_root === 'string' ? s.code_workspace_root.trim() : '';
+            /* The folder the panel actually works in: the one named for it, or else the
+               project picked in Graft, which is what code_workspace::root falls back to. */
+            const named = typeof s.code_workspace_root === 'string' ? s.code_workspace_root.trim() : '';
+            const grafted = typeof s.graft_selected_project === 'string' ? s.graft_selected_project.trim() : '';
+            const root = named || grafted;
             const mayAct = s.code_perm_edit === true || s.code_perm_run === true;
-            note.classList.toggle('hidden', !!root || !mayAct);
+            const choicesShown = paintCodeStartChoices(s.code_perm_edit === true, s.code_perm_run === true, root);
+            /* The choices above the conversation already say there is no folder; the strip
+               saying it as well is the same line twice. After Not now it stays quiet too,
+               because Not now promised quiet until the next start. */
+            note.classList.toggle('hidden', !!root || !mayAct || choicesShown || codeStartChoicesSetAside);
         } catch (e) {
             /* The strip already says when the model cannot be reached. A second amber line
                about settings that could not be read says the same thing twice. */
             note.classList.add('hidden');
+            document.getElementById('code-start-choices')?.classList.add('hidden');
         }
     }
+
+    /* "Not now" on the start choices, for this run of the app only. Nothing is written:
+       the next start offers them again, which is what was asked for. */
+    let codeStartChoicesSetAside = false;
+
+    /* Saves the few code settings the start choices touch, through the same save the
+       Settings page uses, so the two can never disagree about what was written. */
+    async function saveCodeStartSetting(payload) {
+        if (IS_TAURI) {
+            await tauriInvoke('save_settings_rust', { settings: payload });
+            return;
+        }
+        const response = await apiFetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!response.ok) throw new Error((await response.text()) || 'not saved');
+    }
+
+    /* The Edit switch and the project folder, offered at the start of the panel whenever
+     * either is missing. Trident: "The option should be given at start please." Until now
+     * the panel opened ready-looking and said no only when asked to change a file, and the
+     * way to say yes was a card deep in Settings.
+     *
+     * Both stay off by default. Nothing here turns anything on by itself: each change is a
+     * button the operator presses, saved through the same path as the Settings page, and
+     * the folder is still checked by code_workspace (one project, never the whole home
+     * folder) when the panel next uses it.
+     *
+     * Returns whether the choices are on screen. */
+    function paintCodeStartChoices(editOn, runOn, root) {
+        const box = document.getElementById('code-start-choices');
+        if (!box) return false;
+        const needed = !editOn || !root;
+        if (!needed || codeStartChoicesSetAside) {
+            box.classList.add('hidden');
+            box.innerHTML = '';
+            return false;
+        }
+        box.innerHTML = '';
+
+        const head = document.createElement('p');
+        head.className = 'text-amber-300 mb-1';
+        /* Run can change the project folder too, from inside its sandbox, so with Run on
+           "cannot change it" would not be true. Said as what each switch does instead. */
+        const editLine = runOn
+            ? 'Editing is off, so AETHER CODE does not write files itself. Run is on, so programs it runs can still change the project folder.'
+            : 'AETHER CODE can read your code but not change it. Editing is off.';
+        head.textContent = editOn
+            ? 'AETHER CODE may change files, but has no project folder to change them in.'
+            : root ? editLine : `${editLine} No project folder is set.`;
+        box.appendChild(head);
+
+        const row = document.createElement('div');
+        row.className = 'flex flex-wrap items-center gap-2';
+        box.appendChild(row);
+
+        const status = document.createElement('p');
+        status.className = 'hidden mt-1 text-slate-400';
+        const say = (words, warn) => {
+            status.textContent = words;
+            status.classList.toggle('text-amber-300', !!warn);
+            status.classList.remove('hidden');
+        };
+
+        if (!editOn) {
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.className = 'cyber-btn text-[10px] py-1 px-2';
+            edit.textContent = 'Let it change files';
+            edit.title = 'Turns on Edit: changes only inside the project folder you name, and nowhere else';
+            edit.addEventListener('click', async () => {
+                voiceEngine.playSFX('click');
+                edit.disabled = true;
+                try {
+                    await saveCodeStartSetting({ code_perm_edit: true });
+                    refreshCodeWorkspaceNote();
+                } catch (e) {
+                    edit.disabled = false;
+                    say(`Edit was not turned on: ${e.message || e}`, true);
+                }
+            });
+            row.appendChild(edit);
+        }
+
+        const folderLabel = document.createElement('span');
+        folderLabel.className = 'text-slate-400 truncate max-w-[16rem]';
+        folderLabel.textContent = root ? `Project folder: ${root}` : 'No project folder';
+        folderLabel.title = root || '';
+        row.appendChild(folderLabel);
+
+        const found = document.createElement('div');
+        found.className = 'hidden mt-1 max-h-48 overflow-y-auto border border-cyan-500/20 rounded bg-slate-950/90';
+
+        const choose = document.createElement('button');
+        choose.type = 'button';
+        choose.className = 'cyber-btn text-[10px] py-1 px-2';
+        choose.textContent = root ? 'Change folder...' : 'Choose folder...';
+        choose.title = 'Pick the one project AETHER CODE may work in';
+        choose.addEventListener('click', async () => {
+            voiceEngine.playSFX('click');
+            /* In a browser the projects on this machine are the server's, not the reader's
+               (see initCodeWorkspaceBrowse), so the folder is typed where Settings has it. */
+            if (!IS_TAURI) {
+                document.getElementById('btn-code-workspace')?.click();
+                return;
+            }
+            if (!found.classList.contains('hidden')) {
+                found.classList.add('hidden');
+                return;
+            }
+            found.innerHTML = '';
+            found.classList.remove('hidden');
+            const line = (words) => {
+                const p = document.createElement('p');
+                p.className = 'p-2 text-slate-400';
+                p.textContent = words;
+                found.appendChild(p);
+            };
+            line('looking for projects...');
+            let projects = [];
+            try {
+                projects = await tauriInvoke('graft_detect_projects_rust') || [];
+            } catch (e) {
+                found.innerHTML = '';
+                line(`could not look: ${e.message || e}`);
+                return;
+            }
+            found.innerHTML = '';
+            if (!projects.length) {
+                line('No git projects found under your home folder, Projects, code, src, dev or workspace. Type the path in Settings instead.');
+                return;
+            }
+            projects.forEach((project) => {
+                const pick = document.createElement('button');
+                pick.type = 'button';
+                pick.className = 'w-full text-left p-2 hover:bg-cyan-500/10';
+                const name = document.createElement('div');
+                name.className = 'text-cyan-300 truncate';
+                name.textContent = project.name;
+                const path = document.createElement('div');
+                path.className = 'text-[9px] text-slate-500 break-all';
+                path.textContent = project.path;
+                pick.appendChild(name);
+                pick.appendChild(path);
+                pick.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    try {
+                        await saveCodeStartSetting({ code_workspace_root: project.path });
+                        refreshCodeWorkspaceNote();
+                    } catch (e) {
+                        say(`The folder was not saved: ${e.message || e}`, true);
+                    }
+                });
+                found.appendChild(pick);
+            });
+        });
+        row.appendChild(choose);
+
+        if (IS_TAURI) {
+            const fresh = document.createElement('button');
+            fresh.type = 'button';
+            fresh.className = 'cyber-btn text-[10px] py-1 px-2';
+            fresh.textContent = 'New project...';
+            fresh.title = 'Make a new folder under ~/Projects and make it the project folder';
+            fresh.addEventListener('click', () => document.getElementById('btn-code-new-project')?.click());
+            row.appendChild(fresh);
+        }
+
+        const typed = document.createElement('button');
+        typed.type = 'button';
+        typed.className = 'text-slate-500 hover:text-cyan-300 text-[10px]';
+        typed.textContent = 'Settings';
+        typed.title = 'Open the AETHER CODE permissions in Settings';
+        typed.addEventListener('click', () => document.getElementById('btn-code-workspace')?.click());
+        row.appendChild(typed);
+
+        const later = document.createElement('button');
+        later.type = 'button';
+        later.className = 'text-slate-500 hover:text-cyan-300 text-[10px] ml-auto';
+        later.textContent = 'Not now';
+        later.title = 'Hide this until the app next starts. Nothing is changed.';
+        later.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            codeStartChoicesSetAside = true;
+            refreshCodeWorkspaceNote();
+        });
+        row.appendChild(later);
+
+        box.appendChild(found);
+        box.appendChild(status);
+        box.classList.remove('hidden');
+        return true;
+    }
+
+    /* New project...: Trident keeps coding projects in ~/Projects ("I like coding projects
+       to live in the ~\projects folder"), so a new one is made there by name and becomes
+       the project folder straight away. Nothing else changes: Edit stays as it was. */
+    (function initCodeNewProject() {
+        const button = document.getElementById('btn-code-new-project');
+        const panel = document.getElementById('code-new-project');
+        if (!button || !panel || !IS_TAURI) return;
+        button.classList.remove('hidden');
+        button.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            if (!panel.classList.contains('hidden')) {
+                panel.classList.add('hidden');
+                return;
+            }
+            panel.innerHTML = '';
+            const form = document.createElement('form');
+            form.className = 'flex flex-wrap items-center gap-2';
+            const label = document.createElement('span');
+            label.className = 'text-slate-400';
+            label.textContent = '~/Projects/';
+            const name = document.createElement('input');
+            name.type = 'text';
+            name.maxLength = 64;
+            name.placeholder = 'my-html-project';
+            name.className = 'flex-1 min-w-[12rem] bg-slate-950/60 border border-cyan-500/30 rounded px-2 py-1 text-cyan-100';
+            const make = document.createElement('button');
+            make.type = 'submit';
+            make.className = 'cyber-btn cyber-btn-active text-[10px] py-1 px-2';
+            make.textContent = 'Make it';
+            const note = document.createElement('p');
+            note.className = 'w-full text-slate-500';
+            note.textContent = 'Makes the folder and works there: edits, approved commands and To terminal. A folder of that name already there is used as it is.';
+            form.append(label, name, make, note);
+            form.addEventListener('submit', async (event) => {
+                event.preventDefault();
+                make.disabled = true;
+                try {
+                    const path = await tauriInvoke('code_new_project_rust', { name: name.value });
+                    note.textContent = `Project folder: ${path}`;
+                    note.classList.remove('text-amber-300');
+                    refreshCodeWorkspaceNote();
+                } catch (e) {
+                    note.textContent = `Not made: ${e.message || e}`;
+                    note.classList.add('text-amber-300');
+                } finally {
+                    make.disabled = false;
+                }
+            });
+            panel.appendChild(form);
+            panel.classList.remove('hidden');
+            name.focus();
+        });
+    })();
 
     /* Opens Settings where the folder is named, with the field focused: the point of the
        button is that nobody should have to go looking for the card. */
@@ -4887,10 +5871,22 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    /* Programs that open a window on the desktop. Commands Aurora1 runs are boxed in a
+       sandbox with no desktop, so `xdg-open index.html` could never show the page there; on
+       2026-12-12 it was offered a Run with Aurora1 button anyway. These rows get To terminal
+       only. Mirrors DESKTOP_OPENERS and opens_on_the_desktop in commands.rs. */
+    const CODE_DESKTOP_OPENER = /^\s*(?:xdg-open|gnome-open|kde-open[56]?|open|start|explorer(?:\.exe)?|firefox|chromium(?:-browser)?|google-chrome(?:-stable)?|brave(?:-browser)?|microsoft-edge|gio\s+open)(?:\s|$)/;
+
     /* One command, with the button that puts it in the terminal.
        In a browser the button is replaced by the command alone: there is no terminal
-       behind it, and a button that cannot work is worse than no button. */
-    function codeCommandRow(command) {
+       behind it, and a button that cannot work is worse than no button.
+
+       `before` is the lines above it in the same suggestion. A `cd` among them moves this
+       line into its folder for both buttons, the way it would if the block were typed into
+       one shell: on 2026-12-12 `cd my-html-project` did nothing for the line after it, and
+       `xdg-open index.html` looked one folder too high. The backend works the folder out
+       (carried_folder in commands.rs) and refuses a plan that leaves the project folder. */
+    function codeCommandRow(command, before = []) {
         const wrapper = document.createElement('div');
         wrapper.className = 'mt-1';
         const row = document.createElement('div');
@@ -4911,7 +5907,22 @@ document.addEventListener('DOMContentLoaded', () => {
         button.title = 'Types this into the terminal. It does not run until you press Return.';
         button.addEventListener('click', async () => {
             voiceEngine.playSFX('click');
-            const typed = await sendToTerminal(command);
+            /* Typed with a change into the project folder in front, the folder Run with
+               Aurora1 uses, so `cd my-html-project` after a sandboxed `mkdir` finds the
+               folder that mkdir made. On 2026-12-12 the terminal was in the home folder and
+               said it did not exist. Still only typed: Return is the operator's. */
+            const place = await codeRunFolder(command, before);
+            /* A folder whose name cannot be typed in front of the command, or a plan whose
+               cd left the project folder: typing the command alone would run it in the home
+               folder, so nothing is typed, and the reason goes under the row. */
+            if (!place.terminal_line) {
+                button.textContent = place.folder ? '⚠ folder name' : '⚠ outside project';
+                button.title = place.why || 'The folder this runs in cannot be typed safely.';
+                showCodeRowNote(wrapper, place.why || button.title, true);
+                setTimeout(() => { button.textContent = '⌨ To terminal'; }, 2500);
+                return;
+            }
+            const typed = await sendToTerminal(place.terminal_line || command);
             /* Said on the button rather than in the conversation: the operator is looking
                at the button they just pressed, and the terminal is where the answer is. */
             button.textContent = typed ? '✔ in the terminal' : '⚠ no shell';
@@ -4919,6 +5930,14 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         row.appendChild(button);
 
+        /* `cd`, `export` and the like are words a shell understands, not programs, and every
+           approved command starts afresh in the project folder, so running one alone does
+           nothing. The terminal button stays: in a terminal they mean what they say. */
+        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)
+            || CODE_DESKTOP_OPENER.test(command)) {
+            wrapper.appendChild(row);
+            return wrapper;
+        }
         const githubCommand = /^\s*gh\s+/.test(command);
         const externalWrite = /^\s*(?:gh\s+pr\s+(?:create|merge)|git\s+push)\b/.test(command);
         const approve = document.createElement('button');
@@ -4953,7 +5972,7 @@ document.addEventListener('DOMContentLoaded', () => {
             remember.className = 'cyber-btn text-[10px] py-1 px-2';
             remember.textContent = 'Allow similar & run';
             choices.appendChild(remember);
-            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices));
+            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices, before));
         }
         const cancel = document.createElement('button');
         cancel.type = 'button';
@@ -4963,21 +5982,112 @@ document.addEventListener('DOMContentLoaded', () => {
         choices.appendChild(cancel);
         approval.append(exact, explain, choices);
         wrapper.append(row, approval);
-        approve.addEventListener('click', () => approval.classList.toggle('hidden'));
-        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices));
+        approve.addEventListener('click', async () => {
+            approval.classList.toggle('hidden');
+            if (externalWrite || githubCommand || approval.classList.contains('hidden')) return;
+            /* Said on the card, so the operator knows where a file it makes will be. */
+            const place = await codeRunFolder(command, before);
+            if (!place.folder) {
+                explain.textContent = place.why && before.length
+                    ? place.why
+                    : 'No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.';
+                return;
+            }
+            const notYet = place.exists === false
+                ? ' That folder is not there yet, so run the line above that makes it first.'
+                : '';
+            const missing = Array.isArray(place.missing) && place.missing.length
+                ? ` ${codeMissingWords(place.missing, place.folder)}`
+                : '';
+            explain.textContent = `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder.${notYet}${missing} Allow once, or remember this build/test command class for this project.`;
+        });
+        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices, before));
+        wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
         return wrapper;
     }
 
-    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices) {
+    /* Wrapped so the row check below can run for To terminal-only rows too, where the
+       function above returned early. */
+    function codeCommandRowChecked(command, before) {
+        const wrapper = codeCommandRow(command, before);
+        if (IS_TAURI && !wrapper.codeCheck) wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
+        return wrapper;
+    }
+
+    function codeMissingWords(missing, folder) {
+        const names = missing.join(', ');
+        return missing.length === 1
+            ? `${names} is not in ${folder}. Ask Aurora1 to write it before this step.`
+            : `${names} are not in ${folder}. Ask Aurora1 to write them before this step.`;
+    }
+
+    /* One line under a row, replaced rather than stacked. */
+    function showCodeRowNote(wrapper, words, warn) {
+        let note = wrapper.querySelector('.code-row-note');
+        if (!words) { note?.remove(); return; }
+        if (!note) {
+            note = document.createElement('p');
+            note.className = 'code-row-note mt-1 text-[10px] font-mono';
+            const row = wrapper.firstElementChild;
+            row ? row.after(note) : wrapper.appendChild(note);
+        }
+        note.classList.toggle('text-amber-300', !!warn);
+        note.classList.toggle('text-slate-400', !warn);
+        note.textContent = words;
+    }
+
+    /* Says, before anything is pressed, the two things the 2026-12-12 session found out only
+       from an error: a plan that cd's out of the project folder, and a file the step opens
+       that nothing has written. A file is only named once its folder exists, because before
+       the steps above have run a missing file is expected rather than a fault. */
+    async function refreshCodeRowNote(wrapper, command, before) {
+        const place = await codeRunFolder(command, before);
+        if (!place.folder) {
+            showCodeRowNote(wrapper, before.length ? place.why : '', true);
+            return;
+        }
+        if (place.exists && Array.isArray(place.missing) && place.missing.length) {
+            showCodeRowNote(wrapper, codeMissingWords(place.missing, place.folder), true);
+            return;
+        }
+        showCodeRowNote(wrapper, '', false);
+    }
+
+    function refreshCodeStripNotes(strip) {
+        strip?.querySelectorAll(':scope > div').forEach(row => row.codeCheck?.());
+    }
+
+    /* Where an approved command runs, and the line To terminal should type to run it in
+       the same folder. Falls back to the bare command when the backend cannot say. */
+    async function codeRunFolder(command, before = []) {
+        if (!IS_TAURI) return { folder: null, terminal_line: command };
+        try {
+            return await tauriInvoke('code_run_folder_rust', { command, before });
+        } catch (e) {
+            /* Only the bare command when nothing above it could have moved it: with a cd
+               above, typing it alone would run it in the wrong folder. */
+            return { folder: null, terminal_line: before.length ? null : command, why: `${e.message || e}` };
+        }
+    }
+
+    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices, before = []) {
         choices.querySelectorAll('button').forEach(button => { button.disabled = true; });
-        const output = document.createElement('pre');
-        output.className = 'mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-[10px] font-mono text-slate-200';
+        /* One result per command, replaced by the next run rather than stacked under it. The
+           buttons stay live after a run, so the command can be run again on purpose, but on
+           2026-12-12 a stack of three results under one `mkdir` read as one press having run
+           it three times. The first button now says Run again once it has run. */
+        let output = approval.querySelector('pre.code-run-output');
+        if (!output) {
+            output = document.createElement('pre');
+            output.className = 'code-run-output mt-2 max-h-48 overflow-auto whitespace-pre-wrap text-[10px] font-mono text-slate-200';
+            approval.appendChild(output);
+        }
+        output.classList.remove('text-amber-300');
         output.textContent = 'Running the approved command…';
-        approval.appendChild(output);
         try {
             let result;
             if (IS_TAURI) {
-                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar });
+                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar, before });
             } else {
                 throw new Error('Run approvals are available only in the Aurora1 desktop window.');
             }
@@ -4987,11 +6097,15 @@ document.addEventListener('DOMContentLoaded', () => {
             output.classList.add('text-amber-300');
         } finally {
             choices.querySelectorAll('button').forEach(button => { button.disabled = false; });
+            const first = choices.querySelector('button');
+            if (first && !rememberSimilar) first.textContent = 'Run again';
             approval.classList.remove('hidden');
+            /* A run can make the folder or the file a later row was waiting for. */
+            refreshCodeStripNotes(approval.closest('.code-command-strip'));
         }
     }
 
-    function appendCodeMessage(sender, text, commands) {
+    function appendCodeMessage(sender, text, commands, stamp) {
         if (!codeChatMessages) return null;
         const isUser = sender === 'user';
         const msgDiv = document.createElement('div');
@@ -5003,7 +6117,11 @@ document.addEventListener('DOMContentLoaded', () => {
         who.innerHTML = isUser ? '👤 <strong>OPERATOR</strong>' : '⌨ <strong>AETHER CODE</strong>';
         header.appendChild(who);
         const when = document.createElement('span');
-        when.textContent = new Date().toLocaleTimeString();
+        /* When it was said, as the main conversation does (see storedTime). With `new Date()`
+           a reopened transcript came back with every message stamped the moment it was
+           reopened, which on 2026-12-12 read as a whole afternoon's conversation having
+           happened at 11:51:28. */
+        when.textContent = (storedTime(stamp) || new Date()).toLocaleTimeString();
         header.appendChild(when);
         msgDiv.appendChild(header);
 
@@ -5038,7 +6156,9 @@ document.addEventListener('DOMContentLoaded', () => {
             ? 'Nothing below has been run. A button types it in; your Return key runs it.'
             : 'Copy these into a terminal -- the button only exists in the desktop app.';
         strip.appendChild(label);
-        commands.forEach(command => strip.appendChild(codeCommandRow(command)));
+        strip.classList.add('code-command-strip');
+        commands.forEach((command, i) => strip.appendChild(codeCommandRowChecked(command, commands.slice(0, i))));
+        refreshCodeStripNotes(strip);
     }
 
     /* ---------------------------------------------------------------------- */
@@ -5056,6 +6176,43 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return await tauriInvoke('code_tasks_rust');
         return await (await apiFetch('/api/code/tasks')).json();
     }
+
+    async function loadCodeJournal() {
+        const panel = document.getElementById('code-journal-list');
+        if (!panel || panel.classList.contains('hidden')) return;
+        const task = codeTaskId;
+        panel.textContent = 'Loading actions...';
+        try {
+            const rows = IS_TAURI
+                ? await tauriInvoke('code_journal_rust', { task, limit: 100 })
+                : await (async () => {
+                    const response = await apiFetch(`/api/code/journal?task=${encodeURIComponent(task || '')}`);
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+            if (task !== codeTaskId) return;
+            panel.textContent = '';
+            if (!rows.length) panel.textContent = 'No engine actions recorded in this task yet.';
+            for (const row of rows) {
+                const item = document.createElement('div');
+                item.className = 'py-1 border-b border-cyan-500/10 font-mono';
+                const args = row.args || {};
+                const action = row.tool.replace(/^code_engine:/, '');
+                item.textContent = `${row.timestamp}  ${row.status}  ${action}  ${args.target || args.title || ''}`;
+                if (args.checkpoint) item.title = `Checkpoint: ${args.checkpoint}`;
+                panel.appendChild(item);
+            }
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read actions');
+        }
+    }
+
+    document.getElementById('btn-code-journal')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-journal-list');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeJournal();
+    });
 
     /* Each of these returns the task it changed, which is what the backend hands back, so
        nothing here has to guess what the list now looks like -- it reloads. */
@@ -5086,14 +6243,31 @@ document.addEventListener('DOMContentLoaded', () => {
             : codeTaskCall(null, '/api/code/tasks/pin', { id, on });
     const codeTaskDelete = (id) =>
         codeTaskCall('code_task_delete_rust', '/api/code/tasks/delete', { id });
+    /* An empty kind clears it, and the task runs on the coding model again. */
+    const codeTaskKind = (id, kind) =>
+        codeTaskCall('code_task_kind_rust', '/api/code/tasks/kind', { id, kind: kind || null });
+
+    async function loadCodeTaskKinds() {
+        try {
+            const seats = IS_TAURI
+                ? await tauriInvoke('task_seats_rust')
+                : await (await apiFetch('/api/task/models')).json();
+            codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
+        } catch (e) {
+            codeTaskKinds = [];
+        }
+    }
 
     /* One line under a task's name. The state is not repeated here: the list is grouped
        under headings that already say it, and a row reading "open" inside a group headed
        OPEN is a word the eye has to skip. What is left is the one fact the heading cannot
        carry. */
     function codeTaskSubtitle(task) {
-        if (!task.messages) return 'nothing asked yet';
-        return task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        const said = !task.messages
+            ? 'nothing asked yet'
+            : task.messages === 1 ? '1 message' : `${task.messages} messages`;
+        /* The kind first, because it is what the task is; the count is how far it has got. */
+        return task.kind_label ? `${task.kind_label} · ${said}` : said;
     }
 
     /* The list broken into its three groups, in the order they are drawn, with the empty
@@ -5269,6 +6443,34 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (next === null) return;
                     codeTaskAction(() => codeTaskRename(task.id, next));
                 });
+                /* What kind of work this is, which picks the model it runs on. A select
+                   rather than a verb, because the answer is one of five and a prompt box
+                   would invite typing a sixth. Each option names what is earmarked for it,
+                   so choosing a kind says what choosing it does. */
+                if (codeTaskKinds.length) {
+                    const pick = document.createElement('select');
+                    pick.className = 'bg-transparent text-[10px] text-slate-500 hover:text-cyan-300 max-w-[16rem]';
+                    pick.setAttribute('aria-label', 'What kind of work this is');
+                    pick.title = 'What kind of work this is. The kind picks the model it runs on.';
+                    const none = document.createElement('option');
+                    none.value = '';
+                    none.textContent = 'any kind';
+                    pick.appendChild(none);
+                    codeTaskKinds.forEach(kind => {
+                        const option = document.createElement('option');
+                        option.value = kind.kind;
+                        option.textContent = kind.model
+                            ? `${kind.label} (${kind.model})`
+                            : kind.label;
+                        pick.appendChild(option);
+                    });
+                    pick.value = task.kind || '';
+                    /* The row switches task on click; choosing from this must not. */
+                    pick.addEventListener('click', ev => ev.stopPropagation());
+                    pick.addEventListener('change', () =>
+                        codeTaskAction(() => codeTaskKind(task.id, pick.value)));
+                    tools.appendChild(pick);
+                }
                 /* `main` is the conversation AETHER CODE had before it had tasks, and the
                    backend will not remove it -- asking empties it instead. Saying so on the
                    button is better than offering a delete that quietly does something
@@ -5327,7 +6529,8 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadCodeTasks(opts) {
         const keep = opts && opts.keepTranscript;
         try {
-            codeTasks = await codeTasksFetch() || [];
+            [codeTasks] = await Promise.all([codeTasksFetch(), loadCodeTaskKinds()]);
+            codeTasks = codeTasks || [];
         } catch (e) {
             codeTasks = [];
         }
@@ -5337,6 +6540,10 @@ document.addEventListener('DOMContentLoaded', () => {
         paintCodeTaskBar();
         paintCodeTaskMenu();
         paintCodeTaskRail();
+        loadCodeJournal();
+        /* The open task's kind decides the model, so the strip is redrawn whenever the list
+           is: after a switch, and after the kind itself changed. */
+        refreshCodeChatModel();
         if (!keep || moved) await loadCodeChatMessages();
     }
 
@@ -5365,7 +6572,17 @@ document.addEventListener('DOMContentLoaded', () => {
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
-            (history || []).forEach(m => appendCodeMessage(m.sender, m.text, m.commands));
+            (history || []).forEach(m => {
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp);
+                if (msgDiv) attachSources(msgDiv, m.sources);
+            });
+            const saved = codeTasks.find(t => t.id === task)?.checkpoint;
+            if (saved) {
+                const controls = document.createElement('div');
+                controls.className = 'px-3 py-2 text-xs';
+                appendCodeCheckpoint(controls, saved);
+                codeChatMessages.appendChild(controls);
+            }
         } catch (e) {
             /* An empty tab is the right failure here: the conversation is a convenience,
                and the composer below it still works. */
@@ -5416,6 +6633,9 @@ document.addEventListener('DOMContentLoaded', () => {
                path has no deltas at all, and the command list only exists here. */
             replyDiv.bodyDiv.innerHTML = formatMarkdown(reply.text || rendered);
             renderCodeCommands(replyDiv, reply.commands);
+            /* Each [n] links to what it cites, and the list goes under the reply, as it does
+               under the companion's answers. */
+            attachSources(replyDiv, reply.sources);
         } catch (err) {
             const why = (err && (err.message || err)) || 'the coding model did not answer';
             replyDiv.bodyDiv.innerHTML = formatMarkdown(String(why));
@@ -5454,6 +6674,81 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!resp.ok) throw new Error((await resp.text()) || 'the engine did not run');
         return await resp.json();
     }
+
+    function appendCodeCheckpoint(container, reference, label) {
+        if (!reference) return;
+        const saved = document.createElement('div');
+        saved.className = 'text-[10px] font-mono mt-2';
+        saved.textContent = label || `Checkpoint saved before this task’s latest run: ${reference}`;
+        container.appendChild(saved);
+        const inspect = document.createElement('button');
+        inspect.type = 'button';
+        inspect.className = 'text-xs underline mt-1';
+        inspect.textContent = 'Review restore';
+        container.appendChild(inspect);
+        inspect.addEventListener('click', async () => {
+            inspect.disabled = true;
+            try {
+                const plan = await codeTaskCall('code_checkpoint_preview_rust', '/api/code/checkpoint/preview', { reference });
+                const panel = document.createElement('div');
+                panel.className = 'mt-2 text-xs whitespace-pre-wrap';
+                panel.textContent = `Restore ${plan.restore_files} files from ${plan.when}.\nChanged since checkpoint: ${plan.changed_files.join(', ') || 'none'}\nNew files left alone: ${plan.leave_alone.join(', ') || 'none'}`;
+                const restore = document.createElement('button');
+                restore.type = 'button';
+                restore.className = 'block underline mt-1 text-amber-300';
+                restore.textContent = 'Restore these files';
+                panel.appendChild(restore);
+                container.appendChild(panel);
+                restore.addEventListener('click', async () => {
+                    restore.disabled = true;
+                    try {
+                        const result = await codeTaskCall('code_checkpoint_restore_rust', '/api/code/checkpoint/restore', { reference, fingerprint: plan.fingerprint });
+                        panel.textContent = typeof result === 'string' ? result : result.report;
+                    } catch (err) {
+                        panel.textContent = String((err && (err.message || err)) || 'restore failed');
+                        inspect.disabled = false;
+                    }
+                });
+            } catch (err) {
+                const why = document.createElement('div');
+                why.textContent = String((err && (err.message || err)) || 'could not preview checkpoint');
+                container.appendChild(why);
+                inspect.disabled = false;
+            }
+        });
+    }
+
+    document.getElementById('btn-code-checkpoints')?.addEventListener('click', async () => {
+        const panel = document.getElementById('code-checkpoint-list');
+        if (!panel) return;
+        if (!panel.classList.contains('hidden')) {
+            panel.classList.add('hidden');
+            return;
+        }
+        panel.classList.remove('hidden');
+        panel.textContent = 'Loading checkpoints...';
+        try {
+            const rows = IS_TAURI
+                ? await tauriInvoke('code_checkpoint_list_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/checkpoints');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+            panel.textContent = '';
+            if (!rows.length) {
+                panel.textContent = 'No checkpoints in this project yet.';
+            }
+            for (const row of rows) {
+                const item = document.createElement('div');
+                item.className = 'py-1 border-b border-cyan-500/10';
+                appendCodeCheckpoint(item, row.reference, `Checkpoint from ${row.when} (${row.reference})`);
+                panel.appendChild(item);
+            }
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not list checkpoints');
+        }
+    });
 
     /* Hands the open task to the engine. Deliberately close to sendCodeChat: the operator is
        in one conversation and the two buttons under it are two things to do with what they
@@ -5494,6 +6789,13 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             const said = (reply && reply.text) || rendered;
             replyDiv.bodyDiv.textContent = said || 'the engine said nothing.';
+            appendCodeCheckpoint(replyDiv.bodyDiv, reply?.checkpoint);
+            if (reply?.journal_error) {
+                const note = document.createElement('div');
+                note.className = 'text-amber-300 text-[10px] font-mono mt-1';
+                note.textContent = `Action journal could not save: ${reply.journal_error}`;
+                replyDiv.bodyDiv.appendChild(note);
+            }
             /* A non-zero status with output is not an error to replace the output with --
                what it managed to say first is the useful part -- so it is a note under it. */
             if (reply && reply.status !== 0) {
@@ -5501,6 +6803,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 note.className = 'text-amber-300 text-[10px] font-mono mt-1';
                 note.textContent = `the engine stopped with status ${reply.status}`;
                 replyDiv.bodyDiv.appendChild(note);
+            }
+            /* Structured events come from the engine, so this list describes actions that
+               actually ran rather than actions the model said it intended to run. */
+            const actions = (reply?.events || [])
+                .filter((event) => event?.part?.type === 'tool')
+                .filter((event) => ['completed', 'error'].includes(event.part?.state?.status));
+            if (actions.length) {
+                const activity = document.createElement('details');
+                activity.className = 'mt-2 text-xs';
+                const summary = document.createElement('summary');
+                summary.textContent = `${actions.length} tool actions`;
+                activity.appendChild(summary);
+                const list = document.createElement('ol');
+                list.className = 'mt-1 pl-4 list-decimal';
+                for (const event of actions) {
+                    const item = document.createElement('li');
+                    const state = event.part.state;
+                    item.textContent = `${state.status}: ${state.title || event.part.tool || 'tool'}`;
+                    list.appendChild(item);
+                }
+                activity.appendChild(list);
+                replyDiv.bodyDiv.appendChild(activity);
             }
         } catch (err) {
             const why = (err && (err.message || err)) || 'the engine did not run';
@@ -6270,7 +7594,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!listEl) return;
         listEl.replaceChildren();
         const devices = payload.devices || [];
-        revokeAllBtn?.classList.toggle('hidden', devices.length === 0);
+        /* Whether this screen may change any of it. Read once for the whole list: the
+           answer is about the caller, not about a device, and asking per row invites the
+           two halves of a row to disagree. */
+        const mayAssign = mayWriteSettings();
+        revokeAllBtn?.classList.toggle('hidden', devices.length === 0 || !mayAssign);
 
         if (!devices.length) {
             const empty = document.createElement('p');
@@ -6299,10 +7627,37 @@ document.addEventListener('DOMContentLoaded', () => {
             const paired = new Date(device.paired_at * 1000);
             meta.textContent = `${device.id} · paired ${paired.toLocaleString()}`;
             text.append(name, meta);
+
+            /* Whose this device is. The sentence is the backend's
+               (members::describe_device_owner), which says "shared" and "nobody (that
+               member was removed)" differently on purpose: a screen marked shared is
+               working as intended, and a device whose member has been removed is a loose
+               end somebody has to tidy. The payload carried this field from the day
+               members shipped and nothing drew it. */
+            /* Said in words only where the menu beside it does not already say it. For
+               somebody who may change it, "Whose: Operator" next to a menu reading "the
+               owner (you)" is the same fact twice. The one case the menu cannot say is a
+               device whose member has been removed: that has no entry to select, so the
+               sentence is the only thing that explains the empty menu. */
+            if (device.whose && (!mayAssign || device.whose_kind === 'gone')) {
+                const whose = document.createElement('div');
+                whose.className = 'profile-device-whose';
+                whose.dataset.whoseKind = device.whose_kind || '';
+                whose.textContent = device.whose_kind === 'shared'
+                    ? 'Shared — belongs to nobody in particular, and approves nothing'
+                    : `Whose: ${device.whose}`;
+                text.appendChild(whose);
+            }
             const revoke = document.createElement('button');
             revoke.type = 'button';
             revoke.className = 'cyber-btn text-[10px] py-1 px-2 border-red-400 text-red-400 hover:bg-red-900/40';
             revoke.textContent = 'Revoke';
+            // `/api/profile/revoke` is owner-only and always has been -- `id: "all"` locks
+            // the owner out of their own machine. The button was drawn for everybody, so a
+            // member's phone offered to cut devices off and collected a 403 for it.
+            // `hidden` alone does not do it: `.cyber-btn` sets a display, which wins over
+            // the attribute. The class is what the rest of this file hides things with.
+            revoke.classList.toggle('hidden', !mayAssign);
             revoke.addEventListener('click', async () => {
                 voiceEngine.playSFX('click');
                 if (!confirm(`Take "${device.label}" off this machine? It will have to pair again.`)) return;
@@ -6315,7 +7670,64 @@ document.addEventListener('DOMContentLoaded', () => {
                     alert(`Could not revoke that device: ${e.message || e}`);
                 }
             });
-            row.append(text, revoke);
+            row.appendChild(text);
+
+            /* And the control that changes it. The owner's call made *about* a device
+               rather than *by* it: a device cannot say whose it is, which is why pairing
+               may declare itself shared (it asks for less) and nothing else. Only drawn
+               for somebody who may write settings -- a member reading this list sees whose
+               each device is and no menu. */
+            if (mayAssign) {
+                const assign = document.createElement('div');
+                assign.className = 'profile-device-assign';
+                const label = document.createElement('label');
+                label.className = 'profile-device-assign-label';
+                label.textContent = 'Belongs to';
+                const select = document.createElement('select');
+                select.className = 'profile-device-assign-select';
+                const option = (value, text) => {
+                    const o = document.createElement('option');
+                    o.value = value;
+                    o.textContent = text;
+                    select.appendChild(o);
+                };
+                option('owner', 'the owner (you)');
+                (householdMembers || []).forEach(member => {
+                    if (member.id !== 'owner') option(`member:${member.id}`, member.name);
+                });
+                option('shared', 'nobody — a shared screen');
+                select.value = device.whose_kind === 'shared'
+                    ? 'shared'
+                    : (device.whose_id ? `member:${device.whose_id}` : 'owner');
+                // A device left behind by a removed member has no value in this menu, and
+                // picking one for it silently would be deciding on the owner's behalf. It
+                // shows as unset, which is what it is.
+                if (device.whose_kind === 'gone') select.value = '';
+                select.addEventListener('change', async () => {
+                    const choice = select.value;
+                    const body = choice === 'shared'
+                        ? { device: device.id, shared: true }
+                        : choice.startsWith('member:')
+                            ? { device: device.id, member: choice.slice('member:'.length) }
+                            : { device: device.id };
+                    select.disabled = true;
+                    try {
+                        await householdPost('/api/devices/owner', 'device_owner_rust', body);
+                        await refresh();
+                    } catch (e) {
+                        select.disabled = false;
+                        alert(`Could not say whose that device is: ${e.message || e}`);
+                    }
+                });
+                label.appendChild(select);
+                assign.appendChild(label);
+                row.appendChild(assign);
+            }
+
+            // The menu goes in the row, between the device and the Revoke button. It was a
+            // line of its own underneath at first, which drew a device and then a control
+            // that looked like it belonged to the device below it.
+            row.appendChild(revoke);
             listEl.appendChild(row);
         });
     }
@@ -6339,6 +7751,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRevokeAllDevices?.addEventListener('click', () => revokeEveryDevice(refreshProfile));
 
     async function refreshProfile() {
+        // The device rows draw a menu of the household's names, so the list has to be
+        // there before they are drawn -- and what this screen may change has to be known
+        // before a control for changing it is drawn at all.
+        await whenCallerKnown();
+        await loadHouseholdMembers();
         if (!profileStatsEl) return;
         let report;
         try {
@@ -6404,6 +7821,644 @@ document.addEventListener('DOMContentLoaded', () => {
     // Settings was first opened is worse than one that takes a moment to fill.
     document.addEventListener('aether-settings-section', event => {
         if (event.detail === 'profile') refreshProfile();
+    });
+
+    /* ====================== HOUSEHOLD ====================================
+     * Who lives here, and who this screen is.
+     *
+     * #327 built the spine -- members, authority, a caller resolved from the paired device
+     * token -- and gave it HTTP routes and nothing on screen. So a household existed in
+     * the database and nowhere a person could see it, and a member's phone drew an
+     * interface written for the one operator the app used to have: Save buttons that
+     * cannot save, consent cards that cannot be answered.
+     *
+     * Two reads, kept apart on purpose. `fetchMembers` is the household, which anybody in
+     * it may see -- a list of a household is not a secret from the household. `fetchWhoami`
+     * is *this screen*, which is the only one of the two that decides what is offered.
+     * Neither is a credential: see members::new_id.
+     */
+
+    // What the machine says this page is. Null until the first read answers; every reader
+    // treats null as "assume nothing" rather than as the owner, because guessing upward on
+    // an unknown caller is how a boundary turns into a suggestion.
+    let callerState = null;
+
+    /* Settled when the first `/api/whoami` has answered, however it answered. Anything
+       that decides what to offer waits for it: before it lands the answer is "not known",
+       and not known has to mean *not offered*. The alternative -- defaulting to the owner
+       while the read is in flight -- draws exactly the dead buttons this change exists to
+       stop, for however long the round trip takes. Codex caught it on the first review. */
+    let callerKnown = null;
+    const whenCallerKnown = () => callerKnown || Promise.resolve();
+
+    /* The two permission bits, read in one place so "not known yet" and "not allowed"
+       cannot be spelled differently in two of them. Both fail closed. */
+    const mayWriteSettings = () => !!(callerState && callerState.may_write_settings);
+    const mayApprove = () => !!(callerState && callerState.may_approve);
+    /* Who lives here is the owner's alone, and it is the only thing an admin may not do.
+       Read as its own bit rather than from `mayWriteSettings`, which an admin now has: a
+       pane that drew the Household buttons from that would offer an admin four controls
+       that answer 403. Fails closed like the other two. */
+    const mayChangeHousehold = () => !!(callerState && callerState.may_change_household);
+
+    /* The household, cached, because the device list draws a menu of names for every row
+       and a read per row is a read per row. Refreshed by `loadHouseholdMembers` before
+       either pane that draws devices renders, and by every write in the Household pane. */
+    let householdMembers = [];
+
+    async function loadHouseholdMembers() {
+        try {
+            householdMembers = await fetchMembers();
+        } catch (e) {
+            // A failed read leaves the last good list rather than emptying the menus: a
+            // device whose owner cannot be named is worse than one named from a list a
+            // moment old.
+            console.debug('could not read the household:', e);
+        }
+        return householdMembers;
+    }
+
+    async function fetchWhoami() {
+        if (IS_TAURI) return tauriInvoke('whoami_rust');
+        const resp = await apiFetch('/api/whoami');
+        if (!resp.ok) throw new Error(`could not read who is asking: ${resp.status}`);
+        return resp.json();
+    }
+
+    async function fetchMembers() {
+        if (IS_TAURI) return tauriInvoke('members_list_rust');
+        const resp = await apiFetch('/api/members');
+        if (!resp.ok) throw new Error(await resp.text() || `household request failed: ${resp.status}`);
+        return resp.json();
+    }
+
+    /* Every write in this pane goes through here, which is what makes one refusal good
+       enough for all of them: the owner-only gate answers 403 with a sentence written for
+       the person who hit it (members::refusal), and this is the single place that sentence
+       can be read instead of thrown away as a status code. */
+    async function householdPost(path, tauriCommand, body) {
+        if (IS_TAURI) return tauriInvoke(tauriCommand, body || {});
+        const resp = await apiFetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {}),
+        });
+        if (!resp.ok) throw new Error(await resp.text() || `that was not done: ${resp.status}`);
+        return resp.status === 204 ? null : resp.json();
+    }
+
+    const householdListEl = document.getElementById('household-members');
+    const householdErrorEl = document.getElementById('household-error');
+    const householdWhoamiEl = document.getElementById('household-whoami');
+    const householdAddName = document.getElementById('household-add-name');
+    const btnHouseholdAdd = document.getElementById('btn-household-add');
+
+    function householdSays(text) {
+        if (!householdErrorEl) return;
+        householdErrorEl.textContent = text || '';
+        householdErrorEl.classList.toggle('hidden', !text);
+    }
+
+    /* What a member may do, in words rather than the word in the database. "member" and
+       "owner" are the two values `Authority` has, and neither is a sentence somebody
+       reading a list of their own family wants to decipher. */
+    function authorityWords(authority, isOwner) {
+        if (isOwner) return 'sets this machine up, and approves what it does';
+        // A second owner is reachable by a request and by nothing a person can tap, and the
+        // list still has to say it truthfully if a database holds one.
+        if (authority === 'owner') return 'can approve things and change settings';
+        if (authority === 'admin') return 'admin \u2014 approves what the companion asks, and can change this machine';
+        return 'talks to it, and keeps their own conversations and memories';
+    }
+
+    function renderHousehold(members) {
+        if (!householdListEl) return;
+        householdListEl.replaceChildren();
+        const mayEdit = mayChangeHousehold();
+
+        (members || []).forEach(member => {
+            const isOwner = member.id === 'owner';
+            const row = document.createElement('div');
+            row.className = 'household-member';
+            if (isOwner) row.classList.add('is-owner');
+
+            const text = document.createElement('div');
+            const name = document.createElement('div');
+            name.className = 'household-member-name';
+            name.textContent = member.name;
+            if (callerState && callerState.id === member.id) {
+                const you = document.createElement('span');
+                you.className = 'household-you';
+                you.textContent = 'you';
+                name.appendChild(you);
+            }
+            const meta = document.createElement('div');
+            meta.className = 'household-member-meta';
+            meta.textContent = authorityWords(member.authority, isOwner);
+            /* Said in the list for everybody to read, because whose messages are checked is
+               not a secret from the person being checked. */
+            if (member.age_group === 'child') meta.textContent += ' \u00b7 child: checked, and the owner can read their conversations';
+            if (member.age_group === 'teen') meta.textContent += ' \u00b7 teen: checked against the house rules, conversations private';
+            text.append(name, meta);
+            row.appendChild(text);
+
+            // The owner's row has no buttons at all. Renaming the owner is the Profile
+            // pane's "What should it call you?", which is the same name by another route,
+            // and removing the owner is refused by the database -- offering a button for
+            // either would be offering something that cannot happen.
+            if (!isOwner && mayEdit) {
+                const buttons = document.createElement('div');
+                buttons.className = 'household-member-actions';
+
+                const rename = document.createElement('button');
+                rename.type = 'button';
+                rename.className = 'cyber-btn text-[10px] py-1 px-2';
+                rename.textContent = 'Rename';
+                rename.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    const next = prompt(`What should ${member.name} be called?`, member.name);
+                    if (next === null) return;
+                    if (!next.trim()) { householdSays('A name cannot be empty.'); return; }
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/rename', 'member_rename_rust',
+                            { id: member.id, name: next });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'cyber-btn text-[10px] py-1 px-2 border-red-400 text-red-400 hover:bg-red-900/40';
+                remove.textContent = 'Remove';
+                remove.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(`Take ${member.name} out of the household? What they have written stays; their devices stop being theirs.`)) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/remove', 'member_remove_rust', { id: member.id });
+                        await refreshHousehold();
+                        // A removed member's devices now resolve to nobody, and both panes
+                        // draw that from the same payload, so both are re-read.
+                        refreshProfile();
+                        if (typeof refreshLan === 'function' && IS_TAURI) refreshLan();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+
+                /* The switch this pane did not have.
+                 *
+                 * One button with two directions rather than a menu of authorities,
+                 * because there are two values a person can be put at from here and the
+                 * third -- a second owner -- is deliberately not among them: it is also a
+                 * second person who can turn the sandbox off. See the comment on
+                 * `set_member_authority` in server.rs.
+                 *
+                 * Three labels and not two, because a second owner that a request has
+                 * made is a row this pane must be able to undo. Drawing nothing there was
+                 * the first attempt and it was a dead end: the one authority the interface
+                 * cannot create would have been the one authority it cannot take back,
+                 * and the owner would have had to send a request to fix a row they could
+                 * see. Every direction this button goes is downward or sideways; none of
+                 * them makes an owner.
+                 */
+                const AUTHORITY_SWITCH = {
+                    owner: { label: 'Make them a member again', to: 'member',
+                        ask: name => `Take ${name} back down to a member? They will stop being able to approve things, to change this machine's settings, and to decide who lives here.` },
+                    admin: { label: 'Stop them being an admin', to: 'member',
+                        ask: name => `Stop ${name} being an admin? They go back to talking to it and keeping their own conversations; anything raised in their conversation will wait for you again.` },
+                    member: { label: 'Make them an admin', to: 'admin',
+                        // Said as what it does and what it does not, both, because the
+                        // thing people fear about this button is the thing it does not do.
+                        ask: name => `Make ${name} an admin? They will be able to say yes to what the companion asks and to change this machine's settings, which includes turning the sandbox off. Who lives here stays yours alone.` },
+                };
+                const step = AUTHORITY_SWITCH[member.authority] || AUTHORITY_SWITCH.member;
+                const authority = document.createElement('button');
+                authority.type = 'button';
+                authority.className = 'cyber-btn text-[10px] py-1 px-2';
+                authority.dataset.memberAuthority = member.id;
+                authority.textContent = step.label;
+                authority.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    if (!confirm(step.ask(member.name))) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/authority', 'member_authority_rust',
+                            { id: member.id, authority: step.to });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(authority);
+
+                /* Adult, teen or child. The backend refuses a child or teen who is an
+                   admin, with the step that comes first, and that sentence is shown. */
+                const age = document.createElement('select');
+                age.className = 'cyber-btn household-age py-1 px-2';
+                age.setAttribute('aria-label', `How old ${member.name} is`);
+                [['adult', 'Adult'], ['teen', 'Teen'], ['child', 'Child']].forEach(([value, label]) => {
+                    const option = document.createElement('option');
+                    option.value = value;
+                    option.textContent = label;
+                    age.appendChild(option);
+                });
+                age.value = member.age_group || 'adult';
+                age.addEventListener('change', async () => {
+                    voiceEngine.playSFX('click');
+                    const group = age.value;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/age', 'member_age_rust', { id: member.id, group });
+                        await refreshHousehold();
+                    } catch (e) {
+                        age.value = member.age_group || 'adult';
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(age);
+
+                if (member.age_group === 'child') {
+                    const read = document.createElement('button');
+                    read.type = 'button';
+                    read.className = 'cyber-btn text-[10px] py-1 px-2';
+                    read.textContent = 'Read';
+                    read.addEventListener('click', () => {
+                        voiceEngine.playSFX('click');
+                        openChildView(member);
+                    });
+                    buttons.appendChild(read);
+                }
+
+                buttons.append(rename, remove);
+                row.appendChild(buttons);
+            }
+            householdListEl.appendChild(row);
+        });
+
+        if (!(members || []).length) {
+            const empty = document.createElement('p');
+            empty.className = 'profile-empty';
+            empty.textContent = 'Nobody is listed yet, which cannot happen — the owner is always here. Something went wrong reading the household.';
+            householdListEl.appendChild(empty);
+        }
+
+        // Somebody who may not decide who lives here cannot add or remove a member, and the
+        // honest thing is to say so where the buttons would have been rather than let them
+        // press one and collect a 403. The sentence is the backend's own. Note this now
+        // catches an *admin* too, who may change every setting on the machine and still may
+        // not add somebody to the house.
+        const canAdd = mayEdit;
+        if (householdAddName) householdAddName.disabled = !canAdd;
+        if (btnHouseholdAdd) btnHouseholdAdd.disabled = !canAdd;
+        if (canAdd) return;
+        // Two reasons the controls are gone, and they are not the same thing to read. One
+        // is a refusal, in the backend's own words. The other is that the read saying who
+        // this screen is did not come back -- which fails closed, so the pane has to say
+        // that rather than leave an owner looking at a list with no buttons and no reason.
+        householdSays(callerState
+            // An admin has no `refusal` -- nothing about *changing the machine* refuses
+            // them -- so the household refusal is worded here, where the distinction
+            // between running the machine and deciding who runs it lives.
+            ? (callerState.may_write_settings
+                ? 'Who lives here is the owner\u2019s to decide. You can change everything else about this machine.'
+                : (callerState.refusal || ''))
+            : 'Could not tell who this screen is, so nothing here can be changed from it. Reload once the machine is answering again.');
+    }
+
+    /* What this screen is, said by what it may do rather than by which of the three kinds
+       of caller it is. Those are not the same question: a member raised to `owner`
+       authority is still `kind: "member"`, and describing them by their kind told somebody
+       who can change the machine that their changes wait for the owner. Codex caught it;
+       the capability exists by request and nothing here offers it, but the sentence has to
+       be true of whoever is reading it. */
+    function renderWhoami() {
+        if (!householdWhoamiEl) return;
+        if (!callerState) { householdWhoamiEl.textContent = ''; return; }
+        const name = callerState.name || 'somebody';
+        const whose = callerState.kind === 'owner'
+            ? `This screen is yours, ${name}.`
+            : callerState.kind === 'member'
+                ? `This screen is ${name}'s.`
+                : `This screen is ${name}, which belongs to nobody in particular.`;
+        /* Ordered from the top of the ladder down, and read from the bit that is true of
+           exactly that rung. `may_write_settings` was the first branch while it meant "the
+           owner"; the moment an admin had it too, an admin's screen said "You approve what
+           the machine does", which is the owner's sentence and says nothing about the one
+           thing she is refused. Driven, not reasoned about -- it read correctly in every
+           test and wrongly on her phone. */
+        const may = callerState.may_change_household
+            ? 'You approve what the machine does.'
+            : callerState.kind === 'shared'
+                ? 'It can talk and it approves nothing — that is deliberate.'
+                : callerState.may_write_settings
+                    // An admin, told what they can do before what they cannot: the first
+                    // half is why they were given the rung.
+                    ? 'You are an admin here: you approve what the companion asks and you can change this machine. Who lives here stays with the owner.'
+                    : 'It can talk, and anything that changes the machine waits for the owner.';
+        /* A child or a teen is told on their own screen that their messages are checked,
+           before they find out from a held message. */
+        const checked = callerState.age_group === 'child'
+            ? ' Your messages are checked against the house rules on this computer, and the owner can read your conversations.'
+            : callerState.age_group === 'teen'
+                ? ' Your messages are checked against the house rules on this computer. Your conversations stay private; a message that breaks a rule tells the owner which rule, not what you said.'
+                : '';
+        householdWhoamiEl.textContent = `${whose} ${may}${checked}`;
+    }
+
+    async function refreshHousehold() {
+        try {
+            householdSays('');
+            await whenCallerKnown();
+            renderHousehold(await loadHouseholdMembers());
+        } catch (e) {
+            householdSays(`Could not read the household: ${e.message || e}`);
+        }
+        refreshYoung();
+    }
+
+    /* ---- Children and teens (src-tauri/src/moderation.rs) ---- */
+
+    const householdCheckingEl = document.getElementById('household-checking');
+    const householdFlagsEl = document.getElementById('household-flags');
+    const householdRulesEl = document.getElementById('household-rules');
+    const householdRulesErrorEl = document.getElementById('household-rules-error');
+    const btnHouseholdRulesSave = document.getElementById('btn-household-rules-save');
+    const btnHouseholdRulesDefault = document.getElementById('btn-household-rules-default');
+    const householdChildViewEl = document.getElementById('household-child-view');
+    let houseRulesDefaults = [];
+
+    function rulesSays(text) {
+        if (!householdRulesErrorEl) return;
+        householdRulesErrorEl.textContent = text || '';
+        householdRulesErrorEl.classList.toggle('hidden', !text);
+    }
+
+    async function householdGet(path, tauriCommand, args) {
+        if (IS_TAURI) return tauriInvoke(tauriCommand, args || {});
+        const resp = await apiFetch(path);
+        if (!resp.ok) throw new Error(await resp.text() || `that could not be read: ${resp.status}`);
+        return resp.json();
+    }
+
+    async function refreshYoung() {
+        if (!householdRulesEl) return;
+        const mayEdit = mayChangeHousehold();
+        householdRulesEl.readOnly = !mayEdit;
+        if (btnHouseholdRulesSave) btnHouseholdRulesSave.disabled = !mayEdit;
+        if (btnHouseholdRulesDefault) btnHouseholdRulesDefault.disabled = !mayEdit;
+        try {
+            rulesSays('');
+            const status = await householdGet('/api/household/rules', 'house_rules_rust');
+            houseRulesDefaults = status.default_rules || [];
+            if (document.activeElement !== householdRulesEl) {
+                householdRulesEl.value = (status.rules || []).join('\n');
+            }
+            if (householdCheckingEl) {
+                householdCheckingEl.textContent = status.checker
+                    ? `Checking now with ${status.checker}, on this computer.`
+                    : status.can_start
+                        ? 'No local model is running right now. One will be started the next time a child or teen sends a message.'
+                        : 'No local model is installed, so a child\u2019s or teen\u2019s messages will be held, not answered. Install Ollama or LM Studio and a model under The Brain.';
+            }
+        } catch (e) {
+            rulesSays(`Could not read the house rules: ${e.message || e}`);
+        }
+        if (!householdFlagsEl) return;
+        householdFlagsEl.replaceChildren();
+        if (!mayEdit) return;
+        try {
+            const flags = await householdGet('/api/household/flags', 'household_flags_rust');
+            (flags || []).forEach(flag => {
+                const row = document.createElement('div');
+                row.className = 'household-member';
+                const text = document.createElement('div');
+                const head = document.createElement('div');
+                head.className = 'household-member-name';
+                head.textContent = flag.kind === 'unchecked'
+                    ? `${flag.name}: messages are being held`
+                    : `${flag.name}: ${flag.rule}`;
+                const meta = document.createElement('div');
+                meta.className = 'household-member-meta';
+                meta.textContent = `${flag.at} \u00b7 ${flag.line}`;
+                text.append(head, meta);
+                const dismiss = document.createElement('button');
+                dismiss.type = 'button';
+                dismiss.className = 'cyber-btn text-[10px] py-1 px-2';
+                dismiss.textContent = 'Dismiss';
+                dismiss.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    try {
+                        await householdPost('/api/household/flags/dismiss', 'household_flag_dismiss_rust', { id: flag.id });
+                        refreshYoung();
+                    } catch (e) {
+                        rulesSays(e.message || String(e));
+                    }
+                });
+                row.append(text, dismiss);
+                householdFlagsEl.appendChild(row);
+            });
+        } catch (e) {
+            rulesSays(`Could not read the flags: ${e.message || e}`);
+        }
+    }
+
+    btnHouseholdRulesSave?.addEventListener('click', async () => {
+        voiceEngine.playSFX('click');
+        const rules = (householdRulesEl?.value || '').split('\n');
+        try {
+            rulesSays('');
+            const saved = await householdPost('/api/household/rules', 'house_rules_save_rust', { rules });
+            if (householdRulesEl && Array.isArray(saved)) householdRulesEl.value = saved.join('\n');
+            if (Array.isArray(saved) && !saved.length) {
+                rulesSays('There are no house rules now, so nothing a child or teen sends will be flagged.');
+            }
+        } catch (e) {
+            rulesSays(e.message || String(e));
+        }
+    });
+
+    btnHouseholdRulesDefault?.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        if (householdRulesEl && houseRulesDefaults.length) {
+            householdRulesEl.value = houseRulesDefaults.join('\n');
+            rulesSays('These are the starting rules. Press Save rules to use them.');
+        }
+    });
+
+    /* The owner reading a child's conversations and notes. Read-only, drawn as plain
+       text, and refused by the backend for anybody who is not a child. */
+    async function openChildView(member) {
+        if (!householdChildViewEl) return;
+        const view = householdChildViewEl;
+        view.replaceChildren();
+        view.classList.remove('hidden');
+        const head = document.createElement('div');
+        head.className = 'household-member-name';
+        head.textContent = `${member.name}\u2019s conversations and notes`;
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'cyber-btn text-[10px] py-1 px-2';
+        close.textContent = 'Close';
+        close.addEventListener('click', () => { view.classList.add('hidden'); view.replaceChildren(); });
+        head.appendChild(close);
+        view.appendChild(head);
+        const body = document.createElement('div');
+        view.appendChild(body);
+        const line = (who, words) => {
+            const label = document.createElement('div');
+            label.className = 'household-member-meta';
+            label.textContent = who;
+            const p = document.createElement('p');
+            p.textContent = words;
+            body.append(label, p);
+        };
+        try {
+            const sessions = await householdGet(
+                `/api/household/child/sessions?id=${encodeURIComponent(member.id)}`,
+                'child_sessions_rust', { id: member.id });
+            const notes = await householdGet(
+                `/api/household/child/notes?id=${encodeURIComponent(member.id)}`,
+                'child_notes_rust', { id: member.id });
+            if (!(sessions || []).length && !(notes || []).length) {
+                line('', 'Nothing here yet.');
+                return;
+            }
+            (sessions || []).forEach(session => {
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.className = 'cyber-btn text-[10px] py-1 px-2 mt-1';
+                open.textContent = session.title || session.id;
+                open.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    body.replaceChildren();
+                    try {
+                        const messages = await householdGet(
+                            `/api/household/child/messages?id=${encodeURIComponent(member.id)}&session=${encodeURIComponent(session.id)}`,
+                            'child_messages_rust', { id: member.id, session: session.id });
+                        (messages || []).forEach(m => line(m.sender || m.role || '', m.text || m.content || ''));
+                    } catch (e) {
+                        line('', e.message || String(e));
+                    }
+                });
+                body.appendChild(open);
+            });
+            (notes || []).forEach(note => {
+                const open = document.createElement('button');
+                open.type = 'button';
+                open.className = 'cyber-btn text-[10px] py-1 px-2 mt-1';
+                open.textContent = `Note: ${note.title || note.name}`;
+                open.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    body.replaceChildren();
+                    try {
+                        const opened = await householdGet(
+                            `/api/household/child/note?id=${encodeURIComponent(member.id)}&name=${encodeURIComponent(note.name)}`,
+                            'child_note_rust', { id: member.id, name: note.name });
+                        line(note.title || note.name, opened.body || opened.content || opened.text || '');
+                    } catch (e) {
+                        line('', e.message || String(e));
+                    }
+                });
+                body.appendChild(open);
+            });
+        } catch (e) {
+            line('', e.message || String(e));
+        }
+    }
+
+    btnHouseholdAdd?.addEventListener('click', async () => {
+        voiceEngine.playSFX('click');
+        const name = (householdAddName?.value || '').trim();
+        if (!name) { householdSays('Type a name first.'); return; }
+        try {
+            householdSays('');
+            await householdPost('/api/members', 'member_add_rust', { name });
+            if (householdAddName) householdAddName.value = '';
+            await refreshHousehold();
+            paintWhoHere();
+        } catch (e) {
+            householdSays(e.message || String(e));
+        }
+    });
+
+    householdAddName?.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); btnHouseholdAdd?.click(); }
+    });
+
+    /* ---- The bar on a shared screen -------------------------------------------------
+     * Tapping your name here is a label and never a credential. It is kept in this
+     * browser's own storage and never sent, so there is no request in which "who tapped
+     * the screen" could be mistaken for "who is allowed": the authority of a shared device
+     * is decided by the device record, which says nobody, and nothing on this bar can
+     * reach that decision. The alternative -- trusting whoever last tapped a name -- puts
+     * the weakest link in the house on the wall where the children can reach it.
+     */
+    const WHO_HERE_KEY = 'aether_who_here';
+    const whoHereEl = document.getElementById('who-here');
+    const whoHereNamesEl = document.getElementById('who-here-names');
+
+    function whoIsHere() {
+        try { return localStorage.getItem(WHO_HERE_KEY) || ''; } catch (e) { return ''; }
+    }
+
+    function setWhoIsHere(name) {
+        try {
+            if (name) localStorage.setItem(WHO_HERE_KEY, name);
+            else localStorage.removeItem(WHO_HERE_KEY);
+        } catch (e) { /* a browser with storage switched off still gets the bar */ }
+        paintWhoHere();
+    }
+
+    async function paintWhoHere() {
+        if (!whoHereEl || !whoHereNamesEl) return;
+        const shared = !!callerState && callerState.kind === 'shared';
+        whoHereEl.classList.toggle('hidden', !shared);
+        if (!shared) return;
+        const members = await loadHouseholdMembers();
+        const here = whoIsHere();
+        whoHereNamesEl.replaceChildren();
+        members.forEach(member => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'who-here-name';
+            button.textContent = member.name;
+            if (member.name === here) button.classList.add('is-here');
+            button.addEventListener('click', () => {
+                voiceEngine.playSFX('click');
+                // Pressing the name already lit clears it, so a screen can be handed back
+                // to nobody without a second control for it.
+                setWhoIsHere(member.name === here ? '' : member.name);
+            });
+            whoHereNamesEl.appendChild(button);
+        });
+    }
+
+    /* Read once at startup, because what the interface offers depends on it and an
+       interface that offers the wrong thing for a second has already misled somebody. The
+       answer is stamped on <html> so CSS can act on it with no second source of truth. */
+    function refreshCaller() {
+        callerKnown = (async () => {
+            try {
+                callerState = await fetchWhoami();
+            } catch (e) {
+                callerState = null;
+                console.debug('could not read who is asking:', e);
+            }
+            document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
+            renderWhoami();
+            paintWhoHere();
+        })();
+        return callerKnown;
+    }
+
+    document.addEventListener('aether-settings-section', event => {
+        if (event.detail !== 'household') return;
+        renderWhoami();
+        refreshHousehold();
     });
 
     /* ====================== NETWORK & REMOTE =============================
@@ -6511,6 +8566,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function refreshLan() {
+        await whenCallerKnown();
+        await loadHouseholdMembers();
         if (!IS_TAURI || !lanStateEl) return;
         // The phrase is shown by the press that made it and by nothing else. Leaving it on
         // screen until Settings closes would put a working credential in front of whoever
@@ -7449,7 +9506,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const resp = await apiFetch('/api/voice/test', { method: 'POST' });
                 if (!resp.ok) throw new Error(`voice test failed: ${resp.status}`);
                 report = await resp.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
             }
 
             renderVoiceAttempts(report.attempts);
@@ -7459,7 +9516,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // audible too -- a separate player would only prove that a separate player
                 // works. It supersedes any reply still being spoken rather than queueing
                 // behind it, which is what you want from a button marked "test".
-                await voiceEngine.playTTSAudio(url);
+                await playOnce(url);
                 setVoiceStatus(`It spoke, using ${report.engine}. If you heard nothing, the problem is this computer's sound rather than Aurora1 -- check the volume and which output device is selected.`, 'good');
             } else {
                 setVoiceStatus(`Nothing could speak. ${report.why || 'No engine reported a reason.'}`, 'bad');
@@ -7505,26 +9562,23 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!voice) return;
         const button = document.getElementById('btn-system-voice-preview');
         if (button) button.disabled = true;
+        /* Both lines, and that is the fix rather than an oversight. `setVoiceStatus` writes
+           to the wizard's status box at the very bottom of a long scrolling modal, so a
+           press of this button reported its outcome somewhere the operator pressing it
+           cannot see -- which on 2026-11-25 read as a dead button. `#system-voice-status`
+           is the line directly under these two buttons. */
         setVoiceStatus('Previewing selected system voice...', 'busy');
+        if (systemVoiceStatus) systemVoiceStatus.textContent = 'Speaking a line...';
         try {
-            let report, url;
-            if (IS_TAURI) {
-                report = await tauriInvoke('test_system_voice_rust', { voice });
-                if (report.path) url = window.__TAURI__.core.convertFileSrc(report.path);
-            } else {
-                const response = await apiFetch('/api/voice/test-system', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }),
-                });
-                if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
-                report = await response.json();
-                if (report.audio_url) url = API_BASE + report.audio_url;
+            const label = systemVoiceSelect.selectedOptions[0]?.textContent || voice;
+            const report = await previewOneSystemVoice(voice);
+            const said = report.ok ? `Previewed ${label}.` : report.message;
+            setVoiceStatus(said, report.ok ? 'good' : 'bad');
+            if (systemVoiceStatus) {
+                systemVoiceStatus.textContent = report.ok
+                    ? `${label} just spoke. If you heard nothing, the voice worked and the speaker did not.`
+                    : report.message;
             }
-            renderVoiceAttempts(report.attempts);
-            if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
-            await voiceEngine.playTTSAudio(url);
-            setVoiceStatus(`Previewed ${systemVoiceSelect.selectedOptions[0]?.textContent || voice}.`, 'good');
-        } catch (error) {
-            setVoiceStatus(`Preview failed: ${error.message || error}`, 'bad');
         } finally {
             if (button) button.disabled = false;
         }
@@ -7621,6 +9675,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('voice_catalogue_rust');
         const resp = await apiFetch('/api/voice/catalogue');
         if (!resp.ok) throw new Error(`voice list failed: ${resp.status}`);
+        return resp.json();
+    }
+
+    /* The voices already installed on this computer, from the operating system's own
+       speech engine. One helper rather than two call sites, because the wizard's picker
+       and the hub's list are now two views of the same list and must not drift. */
+    async function fetchSystemVoices() {
+        if (IS_TAURI) return tauriInvoke('system_voices_rust');
+        const resp = await apiFetch('/api/voice/voices');
+        if (!resp.ok) throw new Error(`system voice list failed: ${resp.status}`);
         return resp.json();
     }
 
@@ -8009,6 +10073,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const installed = soundHub.voices.filter(v => v.installed).length;
         chip(`${installed}/${soundHub.voices.length}`, 'VOICES', installed ? 'good' : 'warn');
+        const systemCount = soundHub.voices.filter(v => v.system).length;
+        if (systemCount) chip(String(systemCount), 'ON THIS PC', 'good');
 
         const named = (direction) => {
             const chosenLabel = direction === 'input'
@@ -8047,15 +10113,25 @@ document.addEventListener('DOMContentLoaded', () => {
         list.innerHTML = '';
         const voices = soundHubVisibleVoices();
 
+        /* "Offline voices" was the old title and it described the Piper catalogue. The list
+           now holds the voices this computer already has as well, which are offline in the
+           same sense but are not downloads, so the honest word for both is "Voices". */
         const title = document.getElementById('vhub-list-title');
-        if (title) title.textContent = `Offline voices (${voices.length})`;
+        if (title) title.textContent = `Voices (${voices.length})`;
 
         if (!voices.length) {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
-            empty.textContent = soundHub.loaded
-                ? 'No voice here matches that.'
-                : 'Reading the voices folder...';
+            /* An empty list has three different causes and they want three different
+               sentences: still reading, filtered to nothing, or a machine whose speech
+               engine would not answer -- which carries its own reason and is the only one
+               of the three the operator can act on. */
+            empty.textContent = !soundHub.loaded
+                ? 'Reading this computer...'
+                : (soundHub.voices.length
+                    ? 'No voice here matches that.'
+                    : (soundHub.systemNote
+                        || 'No voices on this computer yet. Install or enable the system speech engine, then press the refresh arrow.'));
             list.appendChild(empty);
             return;
         }
@@ -8081,9 +10157,11 @@ document.addEventListener('DOMContentLoaded', () => {
             name.textContent = voice.label;
             const meta = document.createElement('span');
             meta.className = 'hub-row-meta';
-            meta.textContent = voice.installed
-                ? `${voice.name} · already here`
-                : `${voice.name} · ${voice.size_hint}`;
+            meta.textContent = voice.system
+                ? `${voice.name} · on this computer`
+                : (voice.installed
+                    ? `${voice.name} · already here`
+                    : `${voice.name} · ${voice.size_hint}`);
             body.append(name, meta);
             row.appendChild(body);
 
@@ -8130,6 +10208,11 @@ document.addEventListener('DOMContentLoaded', () => {
         sub.className = 'hub-detail-sub';
         sub.textContent = voice.name;
         panel.append(name, sub);
+
+        if (voice.system) {
+            renderSystemVoiceDetail(panel, voice);
+            return;
+        }
 
         const tags = document.createElement('div');
         tags.className = 'hub-tags';
@@ -8207,6 +10290,116 @@ document.addEventListener('DOMContentLoaded', () => {
             action.appendChild(get);
         }
         panel.appendChild(action);
+    }
+
+    /* The half of the detail panel that belongs to a voice already on the machine.
+     *
+     * Deliberately the same two actions the wizard's picker has, calling the same two
+     * commands, so there is one answer to "what does previewing a voice do" rather than
+     * two implementations that will drift. Like the Piper panel above, "Use this one"
+     * fills the setting and leaves the saving to Save Changes, because this pane shares
+     * that button with every other pane. */
+    function renderSystemVoiceDetail(panel, voice) {
+        const tags = document.createElement('div');
+        tags.className = 'hub-tags';
+        const tag = (text, tone) => {
+            const el = document.createElement('span');
+            el.className = 'hub-tag';
+            if (tone) el.dataset.tone = tone;
+            el.textContent = text;
+            tags.appendChild(el);
+        };
+        tag('On this computer', 'on');
+        tag('System speech', 'pick');
+        panel.appendChild(tags);
+
+        const blurb = document.createElement('p');
+        blurb.className = 'hub-blurb';
+        blurb.textContent = 'Installed with this computer\'s own speech engine. Nothing to download, '
+            + 'and nothing said in it leaves the machine.';
+        panel.appendChild(blurb);
+
+        const action = document.createElement('div');
+        action.className = 'hub-action';
+        const note = document.createElement('span');
+        note.className = 'hub-action-size';
+        note.textContent = 'Ready to speak';
+        action.appendChild(note);
+
+        const hear = document.createElement('button');
+        hear.type = 'button';
+        hear.className = 'cyber-btn text-[11px] py-1.5 px-3';
+        hear.textContent = '▶ Preview';
+        /* The outcome is written *here*, beside the button, and only then to the hub's own
+           status box. `#vhub-status` sits under the whole voices list, several hundred
+           pixels below the fold on a 900px window -- driving this on 2026-11-30 showed a
+           press of Preview changing nothing anybody could see, because the sentence it
+           wrote was off screen. A button reports where it was pressed. */
+        const say = (text, tone) => {
+            note.textContent = text;
+            note.dataset.tone = tone || '';
+            setSoundHubStatus(text, tone);
+        };
+        hear.addEventListener('click', async () => {
+            voiceEngine.playSFX('click');
+            hear.disabled = true;
+            say(`Speaking a line in ${voice.label}...`, 'busy');
+            try {
+                const report = await previewOneSystemVoice(voice.name);
+                say(report.message, report.ok ? 'good' : 'bad');
+            } finally {
+                hear.disabled = false;
+            }
+        });
+        action.appendChild(hear);
+
+        const use = document.createElement('button');
+        use.type = 'button';
+        use.className = 'cyber-btn cyber-btn-active text-[11px] py-1.5 px-3';
+        use.textContent = '✔ Use this one';
+        use.addEventListener('click', () => {
+            voiceEngine.playSFX('click');
+            const box = document.getElementById('setting-tts-system-voice');
+            if (box) box.value = voice.name;
+            const engine = document.getElementById('setting-tts-engine');
+            if (engine) engine.value = 'os';
+            say(`${voice.label} is now the system speech voice. Press Save Changes to keep it.`,
+                'good');
+        });
+        action.appendChild(use);
+        panel.appendChild(action);
+    }
+
+    /* One named voice, spoken out loud, reporting in words what happened.
+     *
+     * Separated from previewSystemVoice because the wizard's version reads the voice out of
+     * its own select and writes its outcome to the wizard's status line. Both callers want
+     * the same attempt and a sentence back; where that sentence is *shown* is the caller's
+     * business. The sentence matters: driving the wizard on 2026-11-25 produced no visible
+     * outcome at all from a press of Preview -- the audio was synthesised, this container
+     * simply had no sound card -- and a working button that says nothing is indistinguishable
+     * from a dead one. */
+    async function previewOneSystemVoice(voice) {
+        try {
+            let report, url;
+            if (IS_TAURI) {
+                report = await tauriInvoke('test_system_voice_rust', { voice });
+                if (report.path) url = window.__TAURI__.core.convertFileSrc(report.path);
+            } else {
+                const response = await apiFetch('/api/voice/test-system', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }),
+                });
+                if (!response.ok) throw new Error(`voice preview failed: ${response.status}`);
+                report = await response.json();
+                if (report.audio_url) url = await apiAudioUrl(report.audio_url);
+            }
+            renderVoiceAttempts(report.attempts);
+            if (!report.ok || !url) throw new Error(report.why || 'The selected voice could not produce audio.');
+            await playOnce(url);
+            return { ok: true, message: `That is ${voice}. If you heard nothing, the voice worked and the speaker did not.` };
+        } catch (error) {
+            return { ok: false, message: `Preview failed: ${error.message || error}` };
+        }
     }
 
     function renderSoundHubDevices() {
@@ -8460,16 +10653,46 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    /* The voices this computer can already speak in, as hub rows.
+     *
+     * The hub used to list the Piper download catalogue and nothing else, and that
+     * catalogue has been `&[]` since the model-card and dataset licences went under review
+     * on 2026-11-07. So the browser said "0/0 VOICES", "Offline voices (0)" and "Nothing to
+     * show yet" on every machine, and its two filters -- Already downloaded, Not downloaded
+     * yet -- could never match anything. Driving it on 2026-11-25 with eSpeak NG installed
+     * and 131 voices on the box produced exactly that, including after pressing the hub's
+     * own "Look at this computer again".
+     *
+     * Meanwhile the picker that worked was in the voice *wizard*, behind a button labelled
+     * "Test & fix the voice" -- a repair tool. A browser you can find that shows nothing,
+     * and a browser that works that you cannot find, is one browser too many: these rows
+     * put the system voices in the list the operator already opened. Piper entries join
+     * them again, unchanged, if that catalogue ever comes back.
+     */
+    function systemVoiceRows(data) {
+        return ((data && data.voices) || []).map(voice => ({
+            name: voice.id,
+            label: voice.label || voice.id,
+            installed: true,
+            system: true,
+        }));
+    }
+
     async function refreshSoundHub(options = {}) {
         if (!document.getElementById('vhub-list') || soundHub.loading) return;
         soundHub.loading = true;
         try {
-            const [catalogue, devices, browser] = await Promise.all([
+            const [catalogue, system, devices, browser] = await Promise.all([
                 fetchVoiceCatalogue().catch(() => null),
+                fetchSystemVoices().catch(() => null),
                 fetchAudioDevices().catch(() => null),
                 enumerateBrowserDevices(),
             ]);
-            soundHub.voices = (catalogue && catalogue.voices) || [];
+            /* System voices first: they are the ones that can be spoken in right now, and a
+               list that opens on something you would have to download first is a list that
+               opens on the wrong thing. */
+            soundHub.voices = [...systemVoiceRows(system), ...((catalogue && catalogue.voices) || [])];
+            soundHub.systemNote = (system && !system.ok && system.why) ? system.why : '';
             if (devices && devices.devices) soundHub.system = devices.devices;
             soundHub.browser = browser;
             if (!soundHub.selected && soundHub.voices.length) {
@@ -8723,7 +10946,12 @@ document.addEventListener('DOMContentLoaded', () => {
        it would go blank the moment the network did. */
 
     const hub = {
-        tab: 'discover',
+        /* One list by default, every source in it. The three tabs it used to open on --
+           Discover, On device, Hugging Face -- are still here as filters, because a list
+           per source cannot answer "what should I run on this machine": the answer may be
+           in any of them and nothing ranks across them. Now it is one ranked list and the
+           source is a badge on the row. */
+        tab: 'all',
         search: '',
         purpose: 'all',
         fit: 'fits',
@@ -8734,6 +10962,11 @@ document.addEventListener('DOMContentLoaded', () => {
         selected: null,
         models: [],
         installed: [],
+        /* Which source the installed rows are badged with. The server reports installed
+           models as bare names, so their provenance is a property of the server rather
+           than of the row, and `setup::Source::of_local_provider` decides it where the
+           provider key is known. */
+        installedSource: 'ollama',
         localModels: [],
         endpoint: '',
         provider: '',
@@ -8848,6 +11081,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Whether it can call a tool at all, which is what decides whether the
                 // companion running it can search the web. See setup::Entry::tools.
                 tools: !!model.tools,
+                // Where the row came from, for the badge. Sent by setup::ModelChoice;
+                // defaulted here only so an older payload cannot draw an empty badge.
+                source: model.source || 'aether1',
             });
         }
 
@@ -8868,6 +11104,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // The coding list's own recommendation, which is a separate decision from
                 // the chat one -- they are different jobs and frequently different models.
                 best_for_code: !!model.recommended,
+                source: model.source || 'aether1',
             });
         }
 
@@ -8920,6 +11157,13 @@ document.addEventListener('DOMContentLoaded', () => {
             purposes: hubLooksLikeCode(name) ? ['chat', 'code'] : [],
             runs_aether1: false,
             unknown: true,
+            /* A name the catalogue does not know, so the only thing that can be said about
+               where it came from is which server is holding it. A model pulled from the
+               Hugging Face tab keeps its `hf.co/` prefix in the name, so that case is
+               recognisable and badged for what it is rather than as the server's. */
+            source: name.toLowerCase().startsWith('hf.co/')
+                ? 'hugging_face'
+                : hub.installedSource,
         });
     }
 
@@ -8946,14 +11190,30 @@ document.addEventListener('DOMContentLoaded', () => {
                         ? (quants.find(q => q.preferred) || quants[0]).label
                         : null);
                 const pull = chosen ? `hf.co/${repo.id}:${chosen}` : null;
+                /* Whether this row knows what it weighs. A Hugging Face listing carries no
+                   size: the figure arrives with the quantisation list, which is a second
+                   request made when the row is opened. Until then `needs_gb` is 0, and on
+                   the All tab, where rows from every source are ranked against each other,
+                   a 0 read as a size makes a 30B repository the smallest model in the
+                   world and puts it above everything that genuinely fits. So the row says
+                   it does not know, and the ranking gives not-knowing a band of its own. */
+                const picked = quants && quants.find(q => q.label === chosen);
+                /* A row is sized once the quantisation in play reports what it needs, not
+                   merely once one is picked: a repository that does not report its file
+                   sizes has a quant and still no figure, and calling that known put a 0 in
+                   front of the ranking all over again. When it is known, the figures are
+                   that quantisation's, so the All tab, the Smallest and Largest sorts and
+                   the fit band all read the size the picker is showing. */
+                const sized = picked && typeof picked.needs_gb === 'number' ? picked : null;
                 return {
                     name: repo.id,
                     label: repo.id.split('/').pop(),
                     blurb: hubHfBlurb(repo),
+                    source: repo.source || 'hugging_face',
                     download: '',
-                    needs_gb: 0,
+                    needs_gb: sized ? sized.needs_gb : 0,
                     needs_vram_gb: 0,
-                    fits_on_gpu: false,
+                    fits_on_gpu: !!sized && sized.fits_on_gpu === true,
                     recommended: false,
                     installed: !!pull && installed.some(have => have.toLowerCase() === pull.toLowerCase()),
                     /* What the repository is for, as `hf::purpose` read it off the
@@ -8968,7 +11228,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     purposes: hubHfPurposes(repo),
                     // Only known once a quantisation is chosen; until then the row makes no
                     // claim about fit rather than claiming it fits.
-                    fits: hubHfFits(repo),
+                    size_unknown: !sized,
+                    fits: sized && typeof sized.fits === 'boolean' ? sized.fits : hubHfFits(repo),
                     runs_aether1: repo.tools !== 'none',
                     /* Three states, not two. `repo.tools` is 'known', 'none' or 'unknown'
                        and the detail panel has always said all three -- but the row
@@ -9072,6 +11333,79 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number(parts[1]) * (parts[2] ? Number(parts[2]) : 1);
     }
 
+    /* How well a model suits this machine, as a band rather than a score.
+
+       Fit leads, because on one list across three sources it has to: a model AETHER1
+       recommends but this card cannot hold must not outrank one that actually runs here,
+       and under the old per-tab sort it did -- `recommended` was weighted four times
+       heavier than `fits`, which was the right call when every row on screen came from the
+       same catalogue and sized against the same machine.
+
+       Three bands, not two. **A size nobody knows is its own band**, between fits and does
+       not fit. A Hugging Face row is a repository holding a dozen GGUFs between half a
+       gigabyte and thirty, so until a quantisation is chosen its memory need is genuinely
+       unknown -- and `needs_gb` is 0 there, which a numeric sort would read as the smallest
+       model in the world and put at the top. Guessing a figure for it is the fault #289 was
+       written against; so it sorts as unknown and says so on the row.
+
+       Within a band the old order still applies -- the pick for this machine, then the
+       coding pick, then what is already downloaded, then smaller first -- because that is
+       the order somebody deciding reads in. */
+    function hubFitBand(model) {
+        if (model.installed) return 0;
+        if (hubSizeUnknown(model)) return 2;
+        return model.fits ? (model.fits_on_gpu ? 0 : 1) : 3;
+    }
+
+    function hubSizeUnknown(model) {
+        /* `size_unknown` is the row saying so itself, which a Hugging Face row does until
+           its quantisation list has been fetched. The second half catches a row that
+           carries neither a size nor a verdict -- `hubHfFits` answers `true` while nothing
+           has been chosen, so the flag is what actually decides a Hugging Face row. */
+        return model.size_unknown === true
+            || (!model.needs_gb && model.fits !== true && model.fits !== false);
+    }
+
+    function hubByFit(a, b) {
+        return hubFitBand(a) - hubFitBand(b)
+            || ((a.recommended ? -3 : 0) + (a.best_for_code ? -2 : 0) + (a.installed ? -1 : 0))
+             - ((b.recommended ? -3 : 0) + (b.best_for_code ? -2 : 0) + (b.installed ? -1 : 0))
+            || (a.needs_gb || 0) - (b.needs_gb || 0)
+            || String(a.label || a.name).localeCompare(String(b.label || b.name));
+    }
+
+    /* Every source in one list.
+
+       The three tabs each answered a different question -- what does Aurora1 suggest, what
+       is already here, what is on Hugging Face -- and none of them answered the one the hub
+       is opened with: *what should I run on this machine*. That answer can be in any of the
+       three, and three lists cannot rank against each other. So this is the union, sorted
+       by fit, with the provenance each tab used to carry by position moved onto the row as a
+       badge.
+
+       `hub.models` already carries the installed flag for anything the catalogue knows, so
+       only the *unknown* installed rows are added from the device list -- taking all of them
+       would duplicate every catalogue model that happens to be downloaded.
+
+       **Hugging Face rows only join once a search has been run**, and that is deliberate
+       rather than a loose end. Those rows arrive over the network, and the tab arrangement
+       meant opening the hub never reached off this machine unless somebody chose to. Firing
+       a request at huggingface.co merely because a panel opened would change that, and this
+       program's whole posture is that egress is something the operator does on purpose. So
+       the search box reaches Hugging Face; opening the hub does not. */
+    function hubUnionRows() {
+        const rows = hub.models.slice();
+        for (const row of hubDeviceRows()) {
+            if (row.unknown) rows.push(row);
+        }
+        if (hub.hfQuery !== null) {
+            for (const row of hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose)) {
+                rows.push(row);
+            }
+        }
+        return rows;
+    }
+
     function hubVisibleRows() {
         /* The purpose filter runs here too now. It did not, and the dropdown above the
            list sat there offering "To talk to" and "To write code" over a list that
@@ -9081,7 +11415,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.tab === 'hf') {
             return hubHfRows().filter(hubHfWithinScale).filter(hubHfWithinPurpose);
         }
-        let rows = hub.tab === 'device' ? hubDeviceRows() : hub.models.slice();
+        let rows = hub.tab === 'device'
+            ? hubDeviceRows()
+            : hub.tab === 'all'
+                ? hubUnionRows()
+                : hub.models.slice();
 
         const term = hub.search.trim().toLowerCase();
         if (term) {
@@ -9090,11 +11428,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 || (model.label || '').toLowerCase().includes(term)
                 || (model.blurb || '').toLowerCase().includes(term));
         }
+        /* A Hugging Face row on the All tab has already been through its own purpose and
+           size rules in `hubUnionRows`, and the generic ones below would undo them: the
+           purpose filter wants `'embedding'` in a list that an embedder from Hugging Face
+           leaves empty on purpose, so "Not for talking" hid exactly the rows it exists to
+           show, and the size filter wants a quantisation in a repository name that never
+           has one. So those rows pass the two generic filters untouched. */
         if (hub.purpose !== 'all') {
-            rows = rows.filter(model => (model.purposes || []).includes(hub.purpose));
+            rows = rows.filter(model => model.hf || (model.purposes || []).includes(hub.purpose));
         }
         if (hub.scale !== 'all') {
             rows = rows.filter(model => {
+                if (model.hf) return true;
                 const local = hub.localModels.find(choice => choice.name === model.name);
                 const metadata = local?.parameter_size || model.name;
                 const billions = Number((String(metadata).match(/(\d+(?:\.\d+)?)\s*[bB]/) || [])[1] || 0);
@@ -9113,8 +11458,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (fitting.length) rows = fitting;
         }
 
-        if (hub.sort === 'smallest') rows.sort((a, b) => a.needs_gb - b.needs_gb);
-        else if (hub.sort === 'largest') rows.sort((a, b) => b.needs_gb - a.needs_gb);
+        /* A size nobody knows goes last under both size sorts rather than reading as 0
+           GB, which put an unsized 30B repository at the top of Smallest. */
+        const bySize = (dir) => (a, b) =>
+            (hubSizeUnknown(a) ? 1 : 0) - (hubSizeUnknown(b) ? 1 : 0)
+            || dir * ((a.needs_gb || 0) - (b.needs_gb || 0));
+        if (hub.sort === 'smallest') rows.sort(bySize(1));
+        else if (hub.sort === 'largest') rows.sort(bySize(-1));
+        else if (hub.tab === 'all') rows.sort(hubByFit);
         else {
             // Recommended: the pick for this machine first, then what is downloaded, then
             // the rest by size -- the order somebody deciding actually reads in.
@@ -9161,6 +11512,31 @@ document.addEventListener('DOMContentLoaded', () => {
         if (lastTelemetry?.cpu?.cores) chip(String(lastTelemetry.cpu.cores), 'CPU');
     }
 
+    /* The source badge: a short word beside the name saying where the row came from.
+
+       A word rather than a picture. The hub's rows already carry up to three meta tags and
+       the picker next door documents that "a row cannot carry two badges" -- an icon set
+       would need a legend somewhere to be readable, and three letters need none. The tone
+       attribute is what gives each source its colour, so the stylesheet decides how loud
+       each one is rather than this function. */
+    const HUB_SOURCES = {
+        aether1: { text: 'A1', title: "On Aurora1's own list -- run here and written up" },
+        ollama: { text: 'OLLAMA', title: "From Ollama" },
+        lm_studio: { text: 'LM STUDIO', title: 'From an LM Studio server' },
+        hugging_face: { text: 'HF', title: 'A Hugging Face repository' },
+    };
+
+    function hubSourceBadge(source) {
+        const known = HUB_SOURCES[source];
+        if (!known) return null;
+        const badge = document.createElement('span');
+        badge.className = 'hub-source';
+        badge.dataset.source = source;
+        badge.textContent = known.text;
+        badge.title = known.title;
+        return badge;
+    }
+
     function hubRow(model) {
         const row = document.createElement('button');
         row.type = 'button';
@@ -9178,10 +11554,23 @@ document.addEventListener('DOMContentLoaded', () => {
         const body = document.createElement('span');
         body.className = 'hub-row-body';
 
+        /* Where this row came from. Carried on the row rather than implied by which tab is
+           open, which is the whole point of there being one list.
+
+           The badge is a sibling of the name rather than a child of it: the name truncates
+           with an ellipsis, and a badge inside it is the first thing a long name cuts off
+           -- which lost the badge on exactly the rows that need it, the `hf.co/owner/repo`
+           names long enough to overflow. */
+        const head = document.createElement('span');
+        head.className = 'hub-row-head';
+
         const name = document.createElement('span');
         name.className = 'hub-row-name';
         name.textContent = model.label || model.name;
-        body.appendChild(name);
+        head.appendChild(name);
+        const badge = hubSourceBadge(model.source);
+        if (badge) head.appendChild(badge);
+        body.appendChild(head);
 
         const meta = document.createElement('span');
         meta.className = 'hub-row-meta';
@@ -9234,7 +11623,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const rows = hubVisibleRows();
 
         if (title) {
-            title.textContent = hub.tab === 'device'
+            /* On the All tab a Hugging Face failure leaves a list that looks complete and
+               is not: the local rows are there and the search's half is missing. So the
+               heading says which half is missing rather than giving a plain count. */
+            title.textContent = hub.tab === 'all'
+                ? (hub.hfLoading
+                    ? 'Searching Hugging Face...'
+                    : hub.hfError
+                        ? `${rows.length} shown without Hugging Face, which did not answer`
+                        : `${rows.length} models, best fit first`)
+                : hub.tab === 'device'
                 ? `${rows.length} downloaded on this computer`
                 : hub.tab === 'hf'
                     /* "0 from Hugging Face" over a box explaining that Hugging Face
@@ -9253,7 +11651,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!rows.length) {
             const empty = document.createElement('div');
             empty.className = 'hub-empty';
-            empty.textContent = hub.tab === 'device'
+            empty.textContent = hub.tab === 'all'
+                ? (hub.hfError
+                    ? `Nothing here matches, and Hugging Face could not be searched (${hub.hfError.replace(/\.$/, '')}). Check this computer's internet connection, then search again.`
+                    : hub.search.trim()
+                    ? 'Nothing matches that search, here or on Hugging Face.'
+                    : 'No models to show yet. Start a model server on this computer, or '
+                      + 'search to look on Hugging Face.')
+                : hub.tab === 'device'
                 ? 'Nothing is downloaded yet, or no model server answered on this computer. '
                   + 'Pick one under Discover and press Download.'
                 : hub.tab === 'hf'
@@ -9806,6 +12211,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ]);
             hub.models = hubMergeCatalogues(setup, code);
             hub.installed = (setup && setup.installed_models) || [];
+            hub.installedSource = (setup && setup.installed_source) || 'ollama';
             hub.localModels = localModels || [];
             hub.endpoint = (setup && setup.endpoint) || '';
             hub.provider = (setup && setup.provider) || '';
@@ -9861,6 +12267,72 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const brainValue = (provider, model) => `${provider}\u001f${model || ''}`;
 
+    /* What a provider has left, as the ledger recorded it from the headers of that
+       provider's own last reply. See src-tauri/src/llm/ledger.rs.
+
+       `headroom` is null for everything the ledger cannot speak about: a local model, a key
+       that has never been used, and a provider that sends no such headers at all -- Gemini
+       sends none. Null has to read as silence here and not as a full bar, because the one
+       thing worse than not showing an allowance is showing one that was invented.
+
+       The wait is rounded up, in both of the two places it is worded, for the reason the
+       Rust side rounds it up: the badge is read as "try again then". */
+    function headroomWait(seconds) {
+        if (!Number.isFinite(seconds) || seconds <= 1) return 'A MOMENT';
+        if (seconds < 60) return `${Math.ceil(seconds)}S`;
+        const minutes = Math.ceil(seconds / 60);
+        return `${minutes}M`;
+    }
+
+    /* The same wait as a sentence would say it. The badge form is an abbreviation and reads
+       as one, so a tooltip that said "for another 4m" would be a short label wearing a
+       sentence's clothes. */
+    function headroomWaitWords(seconds) {
+        if (!Number.isFinite(seconds) || seconds <= 1) return 'a moment';
+        if (seconds < 60) return `${Math.ceil(seconds)} seconds`;
+        const minutes = Math.ceil(seconds / 60);
+        return minutes === 1 ? 'a minute' : `${minutes} minutes`;
+    }
+
+    /* The short badge, in the same slot as NO TOOLS and LOCAL-ONLY. Only two things earn
+       one: an allowance that has run out, and one thin enough to be about to. A provider
+       with most of its allowance left gets no badge, because a row that is fine should look
+       like every other row that is fine. */
+    function headroomNote(entry) {
+        const headroom = entry && entry.headroom;
+        if (!headroom) return '';
+        if (headroom.spent) {
+            return headroom.clears_in === null || headroom.clears_in === undefined
+                ? 'NO ALLOWANCE'
+                : `SPENT · ${headroomWait(headroom.clears_in)}`;
+        }
+        const left = headroom.left_percent;
+        if (typeof left === 'number' && left <= 10) return `${left}% LEFT`;
+        return '';
+    }
+
+    /* The sentence behind the badge. Longer than the badge can be and still worth having:
+       "SPENT · 4M" says what, and this says what it means for the next message -- which for
+       Auto is that the turn stays on this computer rather than failing. */
+    function headroomTitle(entry) {
+        const headroom = entry && entry.headroom;
+        if (!headroom) return '';
+        const label = (entry.label || entry.provider || 'This provider');
+        if (headroom.spent) {
+            const when = headroom.clears_in === null || headroom.clears_in === undefined
+                ? 'and did not say when it refills'
+                : `for another ${headroomWaitWords(headroom.clears_in)}`;
+            return `${label} reported no allowance left on this key ${when}. `
+                + 'Auto will keep messages on this computer until it clears; picking it '
+                + 'yourself will most likely be refused.';
+        }
+        const parts = [];
+        if (typeof headroom.requests_left === 'number') parts.push(`${headroom.requests_left} requests`);
+        if (typeof headroom.tokens_left === 'number') parts.push(`${headroom.tokens_left} tokens`);
+        if (!parts.length) return '';
+        return `${label} reported ${parts.join(' and ')} left on this key when it last answered.`;
+    }
+
     /* Draws one of the two selects. Never leaves it empty and never takes it away: a
        control that vanishes when the model server is down is indistinguishable from one
        that was removed, which is exactly the report this started from. With nothing to
@@ -9911,7 +12383,14 @@ document.addEventListener('DOMContentLoaded', () => {
             for (const entry of online) {
                 const option = document.createElement('option');
                 option.value = brainValue(entry.provider, entry.model);
-                option.textContent = entry.model ? `${entry.label} — ${entry.model}` : entry.label;
+                const name = entry.model ? `${entry.label} — ${entry.model}` : entry.label;
+                // What this key has left, where there is something worth saying about it.
+                // Shown and still selectable: an exhausted allowance is the provider's
+                // state for the next few minutes, not a reason to take the operator's own
+                // provider away from them.
+                const note = headroomNote(entry);
+                option.textContent = note ? `${name} — ${note.toLowerCase()}` : name;
+                option.title = headroomTitle(entry);
                 // Local-only mode refuses these before the request is built, so they are
                 // shown and not selectable rather than hidden: somebody who has configured
                 // Claude and cannot pick it should be able to see why.
@@ -10143,7 +12622,10 @@ document.addEventListener('DOMContentLoaded', () => {
             provider: entry.provider,
             model: entry.model,
             name: entry.model ? `${entry.label} — ${entry.model}` : entry.label,
-            note: data.local_only ? 'LOCAL-ONLY' : '',
+            // Local-only mode first where both apply: it is the one the operator can do
+            // something about, and a row cannot carry two badges.
+            note: data.local_only ? 'LOCAL-ONLY' : headroomNote(entry),
+            title: data.local_only ? '' : headroomTitle(entry),
             // Local-only mode refuses these before the request is built, so they are shown
             // and not selectable rather than hidden: somebody who has configured Claude and
             // cannot pick it should be able to see why.
@@ -10184,20 +12666,23 @@ document.addEventListener('DOMContentLoaded', () => {
     function brainTriggerLabel() {
         const name = document.getElementById('studio-model-name');
         if (!name) return;
+        name.textContent = brainTriggerWords();
+        // The strip reads this trigger, so it is repainted from here rather than from
+        // every place that could change which model is answering.
+        paintModeStrip();
+    }
+
+    function brainTriggerWords() {
         const data = brainState.data;
-        if (!data) {
-            name.textContent = 'Model — could not ask';
-            return;
-        }
+        if (!data) return 'Model — could not ask';
         if (brainAutoOn()) {
             // What is answering is a decision, not a model, and saying the model it last
             // fell back to would be the trigger quietly disagreeing with the row that is
             // lit inside the popover.
-            name.textContent = 'Auto';
-            return;
+            return 'Auto';
         }
         const current = data.current || {};
-        name.textContent = current.model || current.provider || 'Select model';
+        return current.model || current.provider || 'Select model';
     }
 
     function renderBrainPopover() {
@@ -10307,6 +12792,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const value = brainValue(row.provider, row.model);
                 item.setAttribute('aria-selected', value === brainState.current ? 'true' : 'false');
                 item.disabled = row.disabled;
+                // The sentence behind a badge, where the badge has one. A row with nothing
+                // to explain is left without a tooltip rather than given an empty one.
+                if (row.title) item.title = row.title;
                 const name = document.createElement('span');
                 name.className = 'brain-pop-item-name';
                 name.textContent = row.name;
@@ -10445,6 +12933,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!response.ok) throw new Error((await response.text()) || 'Could not save that.');
         }
         if (studio.settings) studio.settings[key] = value;
+        /* Several of these are on the mode strip -- the tool switch, the web switch, the
+           two coding grants, the project folder. A strip that still says "22 tools" after
+           the tools were turned off is worse than no strip. */
+        refreshModeFacts();
     }
 
     /* ---- the chips under the box ---------------------------------------------- */
@@ -10622,8 +13114,13 @@ document.addEventListener('DOMContentLoaded', () => {
     /* ---- the sidebar ---------------------------------------------------------- */
 
     function paintStudioNav(which) {
+        const live = window.A1Modes ? window.A1Modes.active() : null;
         document.querySelectorAll('[data-studio-nav]').forEach((btn) => {
-            btn.setAttribute('aria-current', btn.getAttribute('data-studio-nav') === which ? 'true' : 'false');
+            const id = btn.getAttribute('data-studio-nav');
+            btn.setAttribute('aria-current', id === which ? 'true' : 'false');
+            // Same rule as the tab strip: the mode you are in stays lit while you glance
+            // at a shelf, because you have not left it.
+            btn.classList.toggle('mode-live', id !== which && id === live);
         });
     }
 
@@ -11022,7 +13519,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // keystroke. Hugging Face is a request, so it waits for the typing to stop --
             // a search per keystroke is a dozen requests for one query and a rate limit
             // for the next person on the address.
-            if (hub.tab === 'hf') {
+            /* On All it is the same request, and typing in the box is the operator
+               choosing to look further afield -- which is the one thing that reaches off
+               this machine here. An empty box does not: clearing the search should not
+               fire a listing request at a site nobody asked about. */
+            if (hub.tab === 'hf' || (hub.tab === 'all' && hub.search.trim())) {
                 clearTimeout(hub.hfSearchTimer);
                 hub.hfSearchTimer = setTimeout(() => hubSearchHf(), 400);
             }
@@ -11036,7 +13537,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 hub.selected = null;
                 document.getElementById('hub-hf-tools-only')
                     ?.closest('label')
-                    ?.classList.toggle('hidden', hub.tab !== 'hf');
+                    ?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
                 renderHubList();
                 renderHubDetail();
                 // The first visit to the tab is the one that needs a request; after that
@@ -11051,7 +13552,8 @@ document.addEventListener('DOMContentLoaded', () => {
             renderHubList();
             renderHubDetail();
         });
-        toolsOnly?.closest('label')?.classList.add('hidden');
+        // All is the opening tab and can hold Hugging Face rows, so this starts shown.
+        toolsOnly?.closest('label')?.classList.toggle('hidden', hub.tab !== 'hf' && hub.tab !== 'all');
         const bind = (id, key) => {
             const el = document.getElementById(id);
             el?.addEventListener('change', () => {
@@ -11818,7 +14320,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             if (!resp.ok) throw new Error(`tts request failed: ${resp.status}`);
             const data = await resp.json();
-            return data.audio_url ? API_BASE + data.audio_url : null;
+            return apiAudioUrl(data.audio_url);
         } catch (e) {
             console.warn('TTS synthesis failed', e);
             showVoiceFailedCard(e);
@@ -13127,7 +15629,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
             avatarIntroducedAt = Date.now();
             const mic = await microphonePresent();
-            const addressed = operatorDisplayName ? `, ${operatorDisplayName}` : '';
+            /* On a shared screen the operator's name is the wrong name: the person in
+               front of it is whoever tapped their name on the bar above the conversation,
+               and nobody if none has. That tap is a label and nothing more -- it reaches
+               this line and the greeting and goes no further, least of all into a
+               request. See the bar's own note. */
+            const here = whoIsHere();
+            const addressing = (callerState && callerState.kind === 'shared')
+                ? here
+                : operatorDisplayName;
+            const addressed = addressing ? `, ${addressing}` : '';
             const spoken = mic
                 ? `${introduction} How can I help${addressed}?`
                 : introduction;
@@ -13501,6 +16012,59 @@ document.addEventListener('DOMContentLoaded', () => {
             if (windowHasIt) return;
             typeLastAnswer();
         }).catch((e) => console.warn('Could not listen for the hand-off chord', e));
+
+        /* The other direction: a question asked in the Ask window (see frontend/ask.html
+           and src-tauri/src/ask.rs). It arrives as text and is sent exactly as if it had
+           been typed into the box below -- which is the whole design of that window. The
+           same `data-solo-panel` guard applies for the same reason: an undocked panel
+           running this file must not answer it a second time.
+
+           The persona switch has already happened in Rust by the time this arrives, so all
+           that is left is to say so. It is said rather than left to be noticed, because a
+           verb pressed in a popup moving who answers is exactly the kind of change that
+           reads as the app doing something behind your back. */
+        /* The question waits for a turn that is still streaming rather than being thrown
+           away. `handleSendMessage` returns at once when `isWaitingForResponse` is set, and
+           the Ask window has already closed and cleared its box by the time this arrives --
+           so without the wait the operator's question vanishes between two windows, which is
+           the worst thing a box over your work can do. The wait is announced, because a
+           question that has gone somewhere and not yet been answered has to be visible
+           somewhere, and it is capped: five minutes is longer than any turn this app makes,
+           and past that the honest thing is to say so and leave the text in the transcript
+           where it can be copied back out. */
+        const HUD_BUSY_LIMIT_MS = 5 * 60 * 1000;
+
+        async function waitForTheCurrentTurn() {
+            if (!isWaitingForResponse) return true;
+            appendMessage(currentAgentName,
+                '⏳ Asked while I was still answering — holding that question until this reply is done.');
+            const until = Date.now() + HUD_BUSY_LIMIT_MS;
+            while (isWaitingForResponse && Date.now() < until) {
+                await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+            return !isWaitingForResponse;
+        }
+
+        events.listen('ask-submitted', async (event) => {
+            const { question, persona, switched } = event.payload || {};
+            if (!question) return;
+            try {
+                if (switched) {
+                    await loadSettings();
+                    const row = personaRows.get(persona);
+                    appendMessage(currentAgentName,
+                        `⚙️ Asked as ${row?.short_name || persona} — ${row?.speciality || 'a different speciality'}.`);
+                }
+                if (!await waitForTheCurrentTurn()) {
+                    appendMessage(currentAgentName,
+                        `⚠️ That reply is still running, so this question was never asked:\n\n${question}`);
+                    return;
+                }
+                await handleSendMessage(question);
+            } catch (e) {
+                console.warn('Could not run the question from the Ask window', e);
+            }
+        }).catch((e) => console.warn('Could not listen for the Ask window', e));
     }
 
     /* The avatar's other exit: fullscreen on a spare screen (see frontend/face.html and
@@ -13544,11 +16108,62 @@ document.addEventListener('DOMContentLoaded', () => {
                     appendMessage(currentAgentName, `Greetings Operator. **${currentAgentName}** online and ready for deployment.`);
                 }
             } else {
-                msgs.forEach(m => appendMessage(m.sender, m.text));
+                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp));
             }
         } catch (e) {
             console.warn("Could not load messages", e);
         }
+        await offerInterruptedTurn();
+    }
+
+    /* A question that was asked, had tools run for it, and was never answered: the app
+       stopped between the two. The log holds what the tools did, so this says so and offers
+       to answer from it. The notice costs nothing to find out, and "Continue" hands the finished
+       results to the model without re-running any of them.
+
+       Offered once the history is on screen, and only for the newest question: asking
+       anything new moves it on, so there is no dismiss to build and nothing to forget. */
+    async function offerInterruptedTurn() {
+        let turn;
+        try {
+            turn = IS_TAURI
+                ? await tauriInvoke('interrupted_turn_rust', { sessionId: currentSessionId })
+                : await (async () => {
+                    const resp = await apiFetch(`/api/turn/interrupted?session_id=${encodeURIComponent(currentSessionId)}`);
+                    return resp.ok ? resp.json() : null;
+                })();
+        } catch (e) {
+            console.warn('Could not check for an interrupted turn', e);
+            return;
+        }
+        if (!turn || !turn.interrupted) return;
+
+        const by = (...statuses) => turn.steps.filter((s) => statuses.includes(s.status));
+        const finished = by('executed', 'failed');
+        const parts = [];
+        if (finished.length) parts.push(`${finished.length} tool${finished.length === 1 ? '' : 's'} finished (${finished.map((s) => s.tool).join(', ')})`);
+        if (by('running').length) parts.push(`${by('running').length} was cut off partway, so what it did is not known`);
+        if (by('rejected').length) parts.push(`${by('rejected').length} was declined`);
+        if (by('undone').length) parts.push(`${by('undone').length} was undone`);
+
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/40 bg-cyan-950/20';
+        card.dataset.interruptedTurn = 'true';
+        const text = document.createElement('div');
+        text.className = 'text-xs font-mono text-cyan-100';
+        text.textContent = `This question was never answered. The app stopped after ${parts.join('; ')}. Continue answers from what is already recorded, without re-running it.`;
+        const button = document.createElement('button');
+        button.className = 'mt-2 text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+        button.textContent = '\u25B6 Continue';
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            card.remove();
+            await resumeAfterAction(null, { turn: true });
+        });
+        card.appendChild(text);
+        card.appendChild(button);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
     }
 
     /* Fetched once and reused: the catalogue depends on nothing but the build, so re-fetching
@@ -14055,7 +16670,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                if (!resp.ok) throw new Error(`settings save failed: ${resp.status}`);
+                /* The body, not the status. `/api/settings` is owner-only, and the
+                   refusal it answers with is a sentence written for whoever hit it --
+                   "Changing settings is the owner's to do; Millie can ask, and the owner
+                   approves it". Reporting that as "settings save failed: 403" told a
+                   member their machine was broken. */
+                if (!resp.ok) throw new Error(await resp.text() || `settings save failed: ${resp.status}`);
             }
             // After the settings, never before: the folder list attaches to the speciality
             // that was just saved, so sending it first would file it under the old one.
@@ -14076,6 +16696,11 @@ document.addEventListener('DOMContentLoaded', () => {
             // operator sees that there is still no folder: naming one here has to make
             // that line go away without reopening the panel.
             refreshCodeWorkspaceNote();
+            // And the strip over the conversation. This panel writes its fields straight
+            // through rather than through writeStoredSetting, so the repaint hung off
+            // that one never fires here -- and the tool switch, the two coding grants,
+            // the project folder and local-only mode are all on that line.
+            refreshModeFacts();
             // And the two brain pickers. A provider chosen here, a key pasted here or an
             // endpoint corrected here all change what they should be offering, and the
             // one in the chat row is in view the moment this panel closes.
@@ -14244,6 +16869,231 @@ document.addEventListener('DOMContentLoaded', () => {
     let noteTrail = [];
     let notesCache = [];
 
+    /* ------------------------------------------------------------------ */
+    /* Connectors: other people's MCP servers, listed and approved per tool. */
+    /*                                                                      */
+    /* The pane is deliberately plain. What a connector is allowed to do is  */
+    /* decided by the sandbox and by the tick beside each tool, so there is  */
+    /* nothing here that pretends to be a permission -- the list, what the   */
+    /* server said it offers, and one checkbox per tool.                     */
+    /* ------------------------------------------------------------------ */
+
+    const connectorsList = document.getElementById('connectors-list');
+
+    async function fetchConnectors() {
+        if (IS_TAURI) return tauriInvoke('connectors_rust');
+        const res = await apiFetch('/api/connectors');
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveConnectors(servers) {
+        if (IS_TAURI) return tauriInvoke('save_connectors_rust', { servers });
+        const res = await apiFetch('/api/connectors', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(servers),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function checkConnector(name) {
+        if (IS_TAURI) return tauriInvoke('check_connector_rust', { name });
+        const res = await apiFetch('/api/connectors/check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function allowConnectorTool(name, tool, allowed) {
+        if (IS_TAURI) return tauriInvoke('allow_connector_tool_rust', { name, tool, allowed });
+        const res = await apiFetch('/api/connectors/allow', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, tool, allowed }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    function renderConnectors(servers) {
+        if (!connectorsList) return;
+        connectorsList.textContent = '';
+        if (!servers.length) {
+            const empty = document.createElement('p');
+            empty.className = 'text-[10px] font-mono text-slate-400 leading-snug';
+            empty.textContent = 'Nothing connected yet. An MCP server is a command -- add one below, '
+                + 'then press Check to see what it offers.';
+            connectorsList.appendChild(empty);
+            return;
+        }
+        servers.forEach((server) => {
+            const card = document.createElement('div');
+            card.className = 'border border-cyan-500/40 rounded p-2 bg-slate-900';
+
+            const head = document.createElement('div');
+            head.className = 'flex items-center gap-2 flex-wrap';
+            const name = document.createElement('span');
+            name.className = 'font-mono text-xs text-cyan-200';
+            name.textContent = server.name;
+            const command = document.createElement('span');
+            command.className = 'font-mono text-[10px] text-slate-500 truncate';
+            command.textContent = [server.command].concat(server.args || []).join(' ');
+            head.append(name, command);
+
+            const check = document.createElement('button');
+            check.type = 'button';
+            check.className = 'ml-auto text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+                + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer';
+            check.textContent = 'Check';
+            check.addEventListener('click', async () => {
+                check.disabled = true;
+                check.textContent = 'Checking…';
+                try {
+                    await checkConnector(server.name);
+                } catch (err) {
+                    /* The status line carries the reason: probe writes it down even when it
+                       fails, so the next paint shows what went wrong rather than a toast
+                       that is gone before it is read. */
+                } finally {
+                    await loadConnectors();
+                }
+            });
+
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'text-[10px] font-mono text-red-400 hover:text-red-400 '
+                + 'border border-rose-500/50 rounded px-2 py-0.5 bg-rose-950/40 cursor-pointer';
+            remove.textContent = 'Remove';
+            remove.addEventListener('click', async () => {
+                const left = servers.filter((s) => s.name !== server.name);
+                try {
+                    await saveConnectors(left.map(asSaved));
+                } finally {
+                    await loadConnectors();
+                }
+            });
+            head.append(check, remove);
+            card.appendChild(head);
+
+            const status = document.createElement('div');
+            status.className = 'font-mono text-[10px] text-slate-400 mt-1 leading-snug';
+            status.textContent = server.status || 'not checked yet';
+            card.appendChild(status);
+
+            (server.tools || []).forEach((tool) => {
+                const row = document.createElement('label');
+                row.className = 'flex items-start gap-2 mt-1.5 cursor-pointer';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.className = 'mt-0.5 rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0';
+                box.checked = (server.allowed || []).includes(tool.name);
+                box.addEventListener('change', async () => {
+                    box.disabled = true;
+                    try {
+                        await allowConnectorTool(server.name, tool.name, box.checked);
+                    } finally {
+                        await loadConnectors();
+                    }
+                });
+                const text = document.createElement('span');
+                text.className = 'font-mono text-[10px] text-slate-300 leading-snug';
+                const label = document.createElement('span');
+                label.className = 'text-cyan-200';
+                label.textContent = tool.name;
+                text.append(label, document.createTextNode(
+                    ` — ${tool.description || 'the connector gave no description'}`
+                ));
+                row.append(box, text);
+                card.appendChild(row);
+            });
+
+            if ((server.tools || []).length) {
+                const note = document.createElement('p');
+                note.className = 'font-mono text-[10px] text-slate-500 leading-snug mt-1';
+                note.textContent = 'Ticked tools run without asking. The rest are put to you each time.';
+                card.appendChild(note);
+            }
+            connectorsList.appendChild(card);
+        });
+    }
+
+    /* What the server is told about a connector: the operator's own fields and nothing
+       else. The tools and the ticks are the backend's to keep -- posting them back would
+       be a page claiming a tool was already approved. */
+    function asSaved(server) {
+        return { name: server.name, command: server.command, args: server.args || [] };
+    }
+
+    async function loadConnectors() {
+        if (!connectorsList) return;
+        try {
+            renderConnectors(await fetchConnectors());
+        } catch (err) {
+            connectorsList.textContent = '';
+            const failed = document.createElement('p');
+            failed.className = 'text-[10px] font-mono text-red-400';
+            failed.textContent = `The connector list could not be read: ${err.message || err}`;
+            connectorsList.appendChild(failed);
+        }
+    }
+
+    document.getElementById('btn-connector-add')?.addEventListener('click', async () => {
+        const nameEl = document.getElementById('connector-name');
+        const commandEl = document.getElementById('connector-command');
+        const argsEl = document.getElementById('connector-args');
+        const errorEl = document.getElementById('connector-add-error');
+        if (!nameEl || !commandEl) return;
+        if (errorEl) errorEl.textContent = '';
+        const next = {
+            name: nameEl.value.trim(),
+            command: commandEl.value.trim(),
+            args: (argsEl?.value || '').split(' ').map((a) => a.trim()).filter(Boolean),
+        };
+        try {
+            const current = (await fetchConnectors()).map(asSaved);
+            await saveConnectors(current.concat([next]));
+            nameEl.value = '';
+            commandEl.value = '';
+            if (argsEl) argsEl.value = '';
+            await loadConnectors();
+        } catch (err) {
+            if (errorEl) errorEl.textContent = String(err.message || err);
+        }
+    });
+
+    /* Filled when the section is chosen rather than on load: reading the list is cheap,
+       but a pane nobody opened is a pane nobody needs painted. */
+    document.addEventListener('aether-settings-section', (event) => {
+        if (event.detail === 'connectors') loadConnectors();
+    });
+    const noteEditor = document.getElementById('note-editor');
+    const noteSaveStatus = document.getElementById('note-save-status');
+    const noteLinked = document.getElementById('note-linked');
+    const noteSeal = document.getElementById('note-seal');
+    const noteSealText = document.getElementById('note-seal-text');
+    const noteSealCopy = document.getElementById('note-seal-copy');
+    const noteSealCopyText = document.getElementById('note-seal-copy-text');
+    const btnSealAccept = document.getElementById('btn-seal-accept');
+    const btnSealRestore = document.getElementById('btn-seal-restore');
+    const btnNoteEdit = document.getElementById('btn-note-edit');
+    const btnNoteSave = document.getElementById('btn-note-save');
+    const btnNoteCancel = document.getElementById('btn-note-cancel');
+    const btnNoteUndo = document.getElementById('btn-note-undo');
+
+    /* The note on screen and the text it had when it was opened. The second is what
+       Cancel goes back to, and what tells Save there is nothing to do. */
+    let openNoteName = '';
+    let openNoteText = '';
+    let editingNote = false;
+    /* The note whose last save can still be taken back, or '' for none. One note at a
+       time, because the stash on the other side is one note at a time. */
+    let undoableNote = '';
+
     async function fetchNotes() {
         if (IS_TAURI) return tauriInvoke('vault_notes_rust');
         const res = await apiFetch('/api/vault/notes');
@@ -14255,6 +17105,64 @@ document.addEventListener('DOMContentLoaded', () => {
         if (IS_TAURI) return tauriInvoke('vault_note_rust', { name });
         const res = await apiFetch(`/api/vault/note?name=${encodeURIComponent(name)}`);
         if (!res.ok) throw new Error(res.status === 404 ? 'no such note' : `status ${res.status}`);
+        return res.json();
+    }
+
+    async function saveNote(name, content) {
+        if (IS_TAURI) return tauriInvoke('vault_save_note_rust', { name, content });
+        const res = await apiFetch('/api/vault/note', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, content }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    async function sealAction(kind, name) {
+        if (IS_TAURI) return tauriInvoke(`vault_seal_${kind}_rust`, { name });
+        const res = await apiFetch(`/api/vault/seal/${kind}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+    }
+
+    /* What the vault says about this note's text against what the app last wrote. Nothing
+       is drawn for a note that is as it was left. */
+    function renderSeal(seal) {
+        const state = seal && seal.state;
+        const who = seal && seal.author ? seal.author : 'the app';
+        const messages = {
+            changed: `This note was changed outside the app after ${who} last wrote it. Aurora is reading the sealed copy, not this text, until you choose.`,
+            removed: `This note was deleted outside the app after ${who} last wrote it. Aurora is reading the sealed copy.`,
+            new: 'This note was put here outside the app and has never been sealed, so Aurora treats it as something she did not write.',
+            unverifiable: 'The seal on this vault cannot be checked, so none of its notes can be confirmed to be what was written.',
+        };
+        const message = messages[state];
+        noteSeal.classList.toggle('hidden', !message);
+        noteSealText.textContent = message || '';
+        btnSealAccept.dataset.whole = state === 'unverifiable' ? '1' : '';
+        const actionable = state === 'changed' || state === 'removed' || state === 'new' || state === 'unverifiable';
+        btnSealAccept.classList.toggle('hidden', !actionable || state === 'removed');
+        btnSealAccept.textContent = state === 'unverifiable'
+            ? "Start a new seal from what's on disk"
+            : "Keep what's on disk";
+        btnSealRestore.classList.toggle('hidden', !(state === 'changed' || state === 'removed'));
+        const copy = seal && seal.sealed;
+        noteSealCopy.classList.toggle('hidden', !copy);
+        noteSealCopyText.textContent = copy || '';
+    }
+
+    async function undoNoteSave(name) {
+        if (IS_TAURI) return tauriInvoke('vault_restore_note_rust', { name });
+        const res = await apiFetch('/api/vault/note/undo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
     }
 
@@ -14437,10 +17345,59 @@ document.addEventListener('DOMContentLoaded', () => {
         notesBacklinks.classList.add('hidden');
     }
 
+    /* Which of the two faces the note is showing, and which buttons go with it. Kept in
+       one place because every way out of the editor -- Save, Cancel, following a link,
+       leaving the tab -- has to put all five back the same way, and five toggles spread
+       across five handlers is how one of them ends up stuck on. */
+    function setNoteEditing(on) {
+        editingNote = on;
+        notesBody.classList.toggle('hidden', on);
+        noteEditor.classList.toggle('hidden', !on);
+        btnNoteEdit.classList.toggle('hidden', on || !openNoteName);
+        btnNoteSave.classList.toggle('hidden', !on);
+        btnNoteCancel.classList.toggle('hidden', !on);
+        /* Undo belongs to a note, not to the pane: it shows only on the note whose save
+           it would take back, and never while that note is being edited again. */
+        btnNoteUndo.classList.toggle('hidden', on || !openNoteName || undoableNote !== openNoteName);
+        if (on) noteEditor.focus();
+    }
+
+    function showNoteStatus(message, tone) {
+        noteSaveStatus.textContent = message || '';
+        noteSaveStatus.className = message
+            ? `text-[10px] font-mono ${tone === 'bad' ? 'text-red-300' : 'text-emerald-300'}`
+            : 'hidden text-[10px] font-mono';
+    }
+
     async function openNote(name) {
         notesTitle.textContent = name;
         try {
             const view = await fetchNote(name);
+            openNoteName = name;
+            openNoteText = view.text;
+            /* The vault knows whether a save on this note can still be taken back, and it
+               knows across a restart; what this page happens to have done does not. */
+            undoableNote = view.undoable ? name : '';
+            /* A note too big to show in full is a note we must not let anyone save from
+               here: the textarea would hold the part we were given and Save would write
+               it over the whole file. */
+            /* A symlink the operator placed is followed like any other note, and saying
+               where it goes is the only warning they get that Save writes outside the
+               folder they are looking at. */
+            if (view.linked) {
+                noteLinked.textContent = `This note is a link to ${view.linked} — editing it writes there.`;
+                noteLinked.classList.remove('hidden');
+            } else {
+                noteLinked.textContent = '';
+                noteLinked.classList.add('hidden');
+            }
+            renderSeal(view.seal);
+            btnNoteEdit.disabled = !!view.truncated;
+            btnNoteEdit.title = view.truncated
+                ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
+                : '';
+            setNoteEditing(false);
+            showNoteStatus('');
             renderMarkdown(notesBody, view.text, (target) => {
                 /* A link the note names but nobody has written yet resolves to nothing.
                    Say so rather than opening an empty page or failing silently. */
@@ -14499,6 +17456,88 @@ document.addEventListener('DOMContentLoaded', () => {
         btnNotesBack.classList.toggle('hidden', noteTrail.length === 0);
     });
 
+    btnNoteEdit.addEventListener('click', () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        noteEditor.value = openNoteText;
+        showNoteStatus('');
+        setNoteEditing(true);
+    });
+
+    btnNoteCancel.addEventListener('click', () => {
+        voiceEngine.playSFX('click');
+        setNoteEditing(false);
+        showNoteStatus('');
+    });
+
+    btnNoteSave.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        const content = noteEditor.value;
+        /* Nothing typed is not a save. Writing the same bytes back would spend the undo
+           stash on a no-op, which is how an Undo button ends up unable to undo the edit
+           anyone actually wanted back. */
+        if (content === openNoteText) {
+            setNoteEditing(false);
+            showNoteStatus('Nothing changed.');
+            return;
+        }
+        btnNoteSave.disabled = true;
+        try {
+            await saveNote(openNoteName, content);
+            /* Re-read rather than re-render what was typed: the links and backlinks the
+               reader draws come from the note as the vault now parses it, and showing
+               the text we sent would show them as they were a moment ago. */
+            await openNote(openNoteName);
+            showNoteStatus(
+                undoableNote ? 'Saved. Undo puts back what was there.' : 'Saved.',
+            );
+            /* The list carries each note's size and age, and both just changed. */
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not save: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteSave.disabled = false;
+        }
+    });
+
+    for (const [button, kind, said] of [
+        [btnSealAccept, 'accept', 'Kept. It is sealed as yours from now on.'],
+        [btnSealRestore, 'restore', 'Put back the sealed copy.'],
+    ]) {
+        button.addEventListener('click', async () => {
+            if (!openNoteName) return;
+            voiceEngine.playSFX('click');
+            button.disabled = true;
+            try {
+                /* "*" is the whole vault: a seal that cannot be trusted is started over, not
+                   mended one note at a time. */
+                await sealAction(kind, button.dataset.whole === '1' ? '*' : openNoteName);
+                await openNote(openNoteName);
+                showNoteStatus(said);
+            } catch (err) {
+                showNoteStatus(`Could not do that: ${err.message || err}`, 'bad');
+            } finally {
+                button.disabled = false;
+            }
+        });
+    }
+
+    btnNoteUndo.addEventListener('click', async () => {
+        if (!openNoteName) return;
+        voiceEngine.playSFX('click');
+        btnNoteUndo.disabled = true;
+        try {
+            await undoNoteSave(openNoteName);
+            await openNote(openNoteName);
+            showNoteStatus('Put back.');
+            fetchNotes().then(renderNoteList).catch(() => {});
+        } catch (err) {
+            showNoteStatus(`Could not undo: ${err.message || err}`, 'bad');
+        } finally {
+            btnNoteUndo.disabled = false;
+        }
+    });
+
     /* Typing runs the same search the companion uses on the vault, so what you find here
        is what it would have found. Debounced: every keystroke scanning the folder would
        make a big vault feel broken. */
@@ -14520,6 +17559,12 @@ document.addEventListener('DOMContentLoaded', () => {
         showReaderView();
         notesSearch.value = '';
         noteTrail = [];
+        /* No note is open yet, so neither is the editor and neither are its buttons. */
+        openNoteName = '';
+        openNoteText = '';
+        setNoteEditing(false);
+        showNoteStatus('');
+        noteLinked.classList.add('hidden');
         btnNotesBack.classList.add('hidden');
         try {
             renderNoteList(await fetchNotes());
@@ -14544,8 +17589,9 @@ document.addEventListener('DOMContentLoaded', () => {
     /* vault", and answering the first by scrolling a list looking for a    */
     /* marker is how you end up not asking it.                              */
     /*                                                                      */
-    /* Read-only, like the reader: a note is changed through the tools,     */
-    /* behind the consent path, with a way back.                            */
+    /* Clicking one opens it in that reader, where it can now also be      */
+    /* edited -- these four are the notes where a stray line changes every  */
+    /* answer, so they are the ones worth being able to correct yourself.   */
     /* -------------------------------------------------------------------- */
 
     const memoriesList = document.getElementById('memories-list');
@@ -14785,6 +17831,12 @@ document.addEventListener('DOMContentLoaded', () => {
             setCurrentSession(await mintSession());
             switchChatTab('conversation');
             await loadChatHistory();
+            /* The point of a new conversation is to say something in it, so the box you say
+               it in takes the focus. Without this the focus stayed on whichever button was
+               pressed, which for an app whose own pitch is how quickly it can be reached is
+               one keystroke wasted every time -- and, before the push-to-talk fix above, the
+               next space went to the microphone instead of into the sentence. */
+            focusChatInput();
         } catch (err) {
             alert(`Could not start a new conversation: ${err.message || err}`);
         }
@@ -15644,7 +18696,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function netDomainChip(domain, kind) {
         const chip = document.createElement('span');
         const tone = kind === 'removed'
-            ? 'border-rose-500/40 text-rose-300/80 bg-rose-950/20 line-through'
+            ? 'border-red-500/40 text-red-400/80 bg-rose-950/20 line-through'
             : kind === 'added'
                 ? 'border-emerald-500/40 text-emerald-200 bg-emerald-950/20'
                 : 'border-cyan-500/30 text-cyan-200/80 bg-slate-900/60';
@@ -15778,7 +18830,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const choices = [
             ['once', '↻ Allow once', 'border-amber-500/50 text-amber-200 bg-amber-950/40 hover:bg-amber-900/40', 'Lets this attempt through and writes nothing. The next one asks again.'],
             ['project', '✔ Allow for this project', 'border-emerald-500/50 text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/40', 'Writes the domain into this project’s .aether/policy.json. Nothing asks again.'],
-            ['deny', '✖ Refuse', 'border-rose-500/50 text-rose-300 bg-rose-950/40 hover:bg-rose-900/40', 'Refuses the connection and records it in Settings.'],
+            ['deny', '✖ Refuse', 'border-rose-500/50 text-red-400 bg-rose-950/40 hover:bg-rose-900/40', 'Refuses the connection and records it in Settings.'],
         ];
         const made = choices.map(([key, label, tone, title]) => {
             const button = document.createElement('button');
@@ -15823,7 +18875,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         deny: `✖ ${ask.host} refused`,
                     }[button.dataset.decision], button.dataset.decision === 'deny' ? 'text-slate-400' : 'text-emerald-300');
                 } catch (e) {
-                    settle(`✖ Failed: ${e.message || e}`, 'text-rose-300');
+                    settle(`✖ Failed: ${e.message || e}`, 'text-red-400');
                 }
             };
         }
@@ -16219,11 +19271,20 @@ document.addEventListener('DOMContentLoaded', () => {
     initHologramFloatingNotice();
     initAvatarTapIntroduction();
     initSpecialityModel();
+    refreshTaskSeats();
     initBrainPicker();
     // After initStudio, which is where the sidebar's eight entries get their
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    // The window opens in Chat, so the strip has to say what Chat brings before anybody
+    // presses anything. Not awaited: a line over the conversation is not worth holding
+    // the rest of the start-up for.
+    refreshModeFacts();
+    /* Who this screen is, read before anything acts on it. Not awaited for the same
+       reason: a page that waits for it shows nothing, and every reader of `callerState`
+       treats "not known yet" as "assume nothing". */
+    refreshCaller();
     initFlowMode();
     initSpriteListenBridge();
     runVoiceStartupSelfTest();

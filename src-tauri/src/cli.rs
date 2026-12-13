@@ -43,6 +43,7 @@ USAGE:
     aether1 say [TEXT]             Speak text in the companion's voice
     aether1 show | toggle          Summon (or dismiss) the HUD of a running instance
     aether1 type-answer            Type the last answer into the focused text box
+    aether1 ask                    Open the Ask window on whatever you last copied
     aether1 face                   Put the avatar fullscreen on a spare screen -- just the
                                    face and what it is doing (Esc closes it)
     aether1 --serve                Run headless as an HTTP/WebSocket server, reachable
@@ -395,6 +396,11 @@ pub enum Invocation {
     /// Wayland, where an application cannot grab a chord of its own and the compositor's
     /// keybinding has to call something instead -- the same arrangement `toggle` already has.
     TypeAnswer,
+    /// `ask`: summons the Ask window -- the small box that opens with whatever you last
+    /// copied in it (see ask.rs). Here for the same reason `type-answer` is: on Wayland the
+    /// application cannot grab a chord of its own, so the compositor's keybinding calls this
+    /// instead.
+    Ask,
     /// `lan` is the opt-in from `--serve --lan`: bind every interface instead of
     /// the loopback address, so other machines can reach the HUD.
     Serve {
@@ -1062,6 +1068,10 @@ pub fn parse(argv: &[String]) -> Invocation {
             Some(extra) => Err(format!("face takes no arguments (got {extra:?})")),
             None => Ok(Invocation::Face),
         }),
+        "ask" => free_text(rest.clone()).and_then(|extra| match extra {
+            Some(extra) => Err(format!("ask takes no arguments (got {extra:?})")),
+            None => Ok(Invocation::Ask),
+        }),
         "show" | "toggle" => free_text(rest.clone()).and_then(|extra| match extra {
             Some(extra) => Err(format!("{command} takes no arguments (got {extra:?})")),
             None => Ok(Invocation::Window {
@@ -1602,6 +1612,10 @@ fn run_code_do(task: String, session: Option<String>) -> Result<String, String> 
     // Long, because this is a coding agent editing a repository rather than a shell command.
     // Still bounded: an engine that has stopped making progress should stop, not sit there.
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+    let root = crate::code_workspace::root(db)?;
+    if let Some(saved) = crate::code_checkpoint::take(&root, "before AETHER CODE engine run")? {
+        eprintln!("Checkpoint saved: {}", saved.reference);
+    }
     // Printed as it arrives: the operator is at a terminal watching, and an agent editing a
     // repository for ten minutes in silence looks like one that has hung.
     let done = crate::code_engine::run(
@@ -2953,6 +2967,10 @@ fn how_long_ago(seconds: u64) -> String {
 fn run_devices() -> Result<String, String> {
     let auth = crate::serve_auth::open_devices()?;
     let devices = auth.list_devices();
+    // Whose each device is, said plainly: an operator who has just taken somebody out of
+    // the household wants to see which machines that left behind. The engine is built for
+    // its database alone, the same way `aether1 doctor` does it.
+    let engine = crate::build_llm_engine();
     if devices.is_empty() {
         return Ok("No devices are paired with this machine.".to_string());
     }
@@ -2967,8 +2985,9 @@ fn run_devices() -> Result<String, String> {
     );
     for device in devices {
         let ago = how_long_ago(now.saturating_sub(device.paired_at));
+        let whose = crate::members::describe_device_owner(&device.owner, engine.db());
         out.push_str(&format!(
-            "\n    {}  {}  (paired {ago})",
+            "\n    {}  {}  ({whose}, paired {ago})",
             device.id, device.label
         ));
     }
@@ -3311,14 +3330,15 @@ fn render_outcome(
 }
 
 /// Runs a headless invocation and returns the process exit code. `App`, `Serve`, `Window`,
-/// `Face` and `TypeAnswer` are handled by main() and are a no-op here.
+/// `Face`, `TypeAnswer` and `Ask` are handled by main() and are a no-op here.
 pub fn run(invocation: Invocation) -> i32 {
     let result = match invocation {
         Invocation::App
         | Invocation::Serve { .. }
         | Invocation::Window { .. }
         | Invocation::Face
-        | Invocation::TypeAnswer => Ok(String::new()),
+        | Invocation::TypeAnswer
+        | Invocation::Ask => Ok(String::new()),
         Invocation::Help => Ok(usage()),
         Invocation::Version => Ok(format!(
             "{} ({})",
