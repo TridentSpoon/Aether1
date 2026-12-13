@@ -334,10 +334,23 @@ fn as_prefix(asked: &str) -> String {
 /// The reply to one `find_memory` call.
 pub fn walk(db: &MemoryDb, asked: &str, include_closed: bool) -> String {
     let (all, partial) = filed(db);
+    // Only the closed notes this request would have shown: a count taken across the whole
+    // vault invites a retry with `include_closed` that finds nothing in the class asked about.
     let closed_hidden = if include_closed {
         0
     } else {
-        all.iter().filter(|n| n.closed.is_some()).count()
+        let unfiled = asked.trim().eq_ignore_ascii_case(UNFILED);
+        let prefix = as_prefix(asked);
+        all.iter()
+            .filter(|n| n.closed.is_some())
+            .filter(|n| {
+                if unfiled {
+                    n.class == UNFILED
+                } else {
+                    n.class.starts_with(&prefix)
+                }
+            })
+            .count()
     };
     let notes: Vec<Filed> = all
         .into_iter()
@@ -894,5 +907,38 @@ mod tests {
     fn the_table_says_how_to_close_a_note() {
         assert!(class_table().contains("status: closed"));
         assert!(class_table().len() < 4 * 1024);
+    }
+
+    /// Found by review on this PR: the hidden-note count was taken over the whole vault, so a
+    /// walk of one class could offer a retry that found nothing there.
+    #[test]
+    fn the_hidden_count_is_only_for_the_class_asked_about() {
+        let dir = std::env::temp_dir().join(format!("dewey-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.md"),
+            "---\nclass: 500\nstatus: closed\n---\n# A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.md"),
+            "---\nclass: 100\nstatus: closed\n---\n# B\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("c.md"), "---\nclass: 100\n---\n# C\n").unwrap();
+        let db = MemoryDb::open(dir.join("memory.db")).unwrap();
+        db.set_setting(
+            "vault_path",
+            &serde_json::Value::String(dir.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        let five = walk(&db, "5", false);
+        assert!(five.contains("1 closed note(s) are hidden"), "{five}");
+        let two = walk(&db, "2", false);
+        assert!(!two.contains("closed note(s) are hidden"), "{two}");
+        let top = walk(&db, "", false);
+        assert!(top.contains("2 closed note(s) are hidden"), "{top}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
