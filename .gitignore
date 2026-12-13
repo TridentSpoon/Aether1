@@ -1,5 +1,6 @@
 # Runtime data — machine-specific, may contain API keys pasted into Settings
 backend/aether1_memory.db
+backend/vault-seal/
 backend/audio_cache/
 backend/engine/
 backend/serve_token.hash
