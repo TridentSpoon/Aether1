@@ -760,6 +760,10 @@
                     <button type="button" id="btn-code-new-project" class="hidden text-slate-500 hover:text-cyan-300 shrink-0" title="Make a new project folder under ~/Projects and work there">New project...</button>
                     <button type="button" id="btn-code-journal" class="text-slate-500 hover:text-cyan-300 shrink-0" title="See actions the coding engine actually ran in this task">actions</button>
                     <button type="button" id="btn-code-checkpoints" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Review saved project checkpoints">checkpoints</button>
+                    <!-- The scratch space: what one piece of work has left for the next.
+                         Published results only -- a task's own slot is its working space and
+                         nothing else's business. See src-tauri/src/code_scratch.rs. -->
+                    <button type="button" id="btn-code-scratch" class="text-slate-500 hover:text-cyan-300 shrink-0" title="See results one piece of work has handed to the others">hand-offs</button>
                     <button type="button" id="btn-code-chat-clear" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Forget what was said in this task; the task itself stays in the list">clear this task</button>
                 </div>
                 <!-- A new project in ~/Projects, the operator's chosen place for them, made the
@@ -768,6 +772,9 @@
                 <div id="code-new-project" class="hidden px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs font-mono"></div>
                 <div id="code-checkpoint-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <div id="code-journal-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodeScratch. Everything in here was written by a model
+                     inside a box, so it is shown as what it claims to be and never run. -->
+                <div id="code-scratch-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <!-- The two choices that decide whether this panel can change anything: the
                      Edit switch and the project folder. Both start off, and the operator asked
                      to be given them at the start rather than finding out by being told no

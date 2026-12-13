@@ -35,6 +35,7 @@ mod code_perms;
 mod code_policy;
 mod code_proxy;
 mod code_sandbox;
+mod code_scratch;
 mod code_setup;
 mod code_tasks;
 mod code_tools;
@@ -2085,6 +2086,42 @@ fn code_task_pin_rust(
 #[tauri::command(async)]
 fn code_task_delete_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
     commands::code_task_delete(&engine, &id)
+}
+
+/// The drop box: what one piece of work has left for the next. See `code_scratch`.
+#[tauri::command(async)]
+fn code_scratch_list_rust(
+    engine: tauri::State<LlmEngine>,
+) -> Result<Vec<code_scratch::Result_>, String> {
+    commands::code_scratch_list(&engine)
+}
+
+/// One result's content. Untrusted: a model inside a box wrote it.
+#[tauri::command(async)]
+fn code_scratch_read_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<String, String> {
+    commands::code_scratch_read(&engine, &id)
+}
+
+#[tauri::command(async)]
+fn code_scratch_publish_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+    name: String,
+    shape: String,
+    title: Option<String>,
+) -> Result<code_scratch::Result_, String> {
+    commands::code_scratch_publish(
+        &engine,
+        task.as_deref(),
+        &name,
+        &shape,
+        title.as_deref().unwrap_or_default(),
+    )
+}
+
+#[tauri::command(async)]
+fn code_scratch_clear_rust(engine: tauri::State<LlmEngine>) -> Result<usize, String> {
+    commands::code_scratch_clear(&engine)
 }
 
 /// What only the running desktop process can answer about itself, gathered in one place so
@@ -4325,6 +4362,10 @@ fn main() {
             code_task_done_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_scratch_list_rust,
+            code_scratch_read_rust,
+            code_scratch_publish_rust,
+            code_scratch_clear_rust,
             code_conventions_rust,
             test_speech_rust,
             list_personas_rust,

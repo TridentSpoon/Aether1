@@ -442,6 +442,12 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route(
+            "/api/code/scratch",
+            get(code_scratch_list).post(code_scratch_publish),
+        )
+        .route("/api/code/scratch/read", get(code_scratch_read))
+        .route("/api/code/scratch/clear", post(code_scratch_clear))
         .route("/api/agents", get(get_agents))
         .route("/api/agents/selection", post(set_agent_selection))
         .route("/api/agents/run", post(run_agents))
@@ -2297,6 +2303,76 @@ async fn code_task_delete(
         .map_err(internal_error)?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// What one piece of work is handing to the next: the drop box, newest last.
+async fn code_scratch_list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::code_scratch::Result_>>, (StatusCode, String)> {
+    let all = tokio::task::spawn_blocking(move || commands::code_scratch_list(&state.engine))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(all))
+}
+
+/// One result's content. Untrusted: whatever a model wrote inside a box.
+async fn code_scratch_read(
+    State(state): State<AppState>,
+    Query(query): Query<ScratchReadQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let text =
+        tokio::task::spawn_blocking(move || commands::code_scratch_read(&state.engine, &query.id))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "text": text })))
+}
+
+async fn code_scratch_publish(
+    State(state): State<AppState>,
+    Json(req): Json<ScratchPublishRequest>,
+) -> Result<Json<crate::code_scratch::Result_>, (StatusCode, String)> {
+    let published = tokio::task::spawn_blocking(move || {
+        commands::code_scratch_publish(
+            &state.engine,
+            req.task.as_deref(),
+            &req.name,
+            &req.shape,
+            &req.title,
+        )
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(published))
+}
+
+async fn code_scratch_clear(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cleared = tokio::task::spawn_blocking(move || commands::code_scratch_clear(&state.engine))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "cleared": cleared })))
+}
+
+/// One result, named in a query string.
+#[derive(Deserialize)]
+struct ScratchReadQuery {
+    id: String,
+}
+
+/// A file in a task's own slot, and what it is. `task` left out means the one in focus.
+#[derive(Deserialize)]
+struct ScratchPublishRequest {
+    #[serde(default)]
+    task: Option<String>,
+    name: String,
+    shape: String,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]

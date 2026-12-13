@@ -602,6 +602,9 @@ fn run_inner(db: &MemoryDb, args: &Value, approved_once: bool) -> Result<String,
         // command the operator or the companion starts, and nothing it does should outlive
         // the box. See `code_engine`.
         engine_state: None,
+        // And no scratch space, by the same rule: a hand-off belongs to a piece of work,
+        // and this is one command the operator typed, which is not one. See `code_scratch`.
+        scratch: None,
     };
     let cwd = match args.get("cwd").and_then(Value::as_str) {
         None | Some("") => root.clone(),

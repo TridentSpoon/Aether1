@@ -81,7 +81,10 @@ pub fn state_dir(db: &MemoryDb, root: &Path) -> Result<PathBuf, String> {
 }
 
 /// One project folder's directory name: something readable, then something unambiguous.
-fn key_for(root: &Path) -> String {
+///
+/// Public because the scratch space keys its run directories the same way, and two
+/// functions naming the same project differently would be two projects.
+pub fn key_for(root: &Path) -> String {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
     let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
@@ -140,6 +143,14 @@ pub struct Done {
 pub struct EventOptions<'a> {
     pub structured: bool,
     pub sink: Option<&'a mut dyn FnMut(&serde_json::Value)>,
+    /// Which piece of work this run belongs to, when it belongs to one.
+    ///
+    /// Set, the box is given the scratch space: its own slot to write a result into and the
+    /// drop box to read the other tasks' results from. Not set, it gets neither, which is
+    /// the right answer for a run that is nobody's task -- there would be no honest name to
+    /// file its results under. This is a `code_tasks` id and not the prompt; `task` below
+    /// is the operator's text. See `code_scratch`.
+    pub for_task: Option<&'a str>,
 }
 
 /// Writes the engine's configuration into its own directory, pointing it at the model socket.
@@ -226,6 +237,7 @@ pub fn run(
         EventOptions {
             structured: false,
             sink: None,
+            for_task: None,
         },
     )
 }
@@ -295,6 +307,17 @@ pub fn run_with_events(
     // without a shell, so nothing in it is ever parsed as syntax.
     args.push(task.to_string());
 
+    // The scratch space, for a run that is a piece of work. Both directories are made here
+    // rather than inside the box, because a `bwrap` mount whose destination does not exist
+    // fails the whole box -- the lesson from #326's data-directory mount.
+    let scratch = match events.for_task {
+        Some(task_id) => Some(crate::code_sandbox::Scratch {
+            slot: crate::code_scratch::slot(db, &root, task_id)?,
+            drop: crate::code_scratch::drop_box(db, &root)?,
+        }),
+        None => None,
+    };
+
     let level = crate::code_policy::level(&root);
     let child = crate::code_sandbox::command(
         &sandbox,
@@ -314,6 +337,7 @@ pub fn run_with_events(
             // `Access::system_only` for the box that leaves them out.
             system_only: false,
             engine_state: Some(state),
+            scratch,
         },
     )
     .stdin(std::process::Stdio::null())
@@ -739,6 +763,7 @@ mod tests {
                     extra: Vec::new(),
                     system_only: false,
                     engine_state,
+                    scratch: None,
                 },
             )
             .output()

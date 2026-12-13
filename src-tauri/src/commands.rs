@@ -3704,6 +3704,9 @@ pub fn code_engine_run(
         crate::code_engine::EventOptions {
             structured: true,
             sink: Some(&mut record),
+            // This run *is* a piece of work, so it gets the scratch space: its own slot and
+            // the drop box the other tasks publish into. See `code_scratch`.
+            for_task: Some(&task_id),
         },
     )?;
 
@@ -3874,6 +3877,56 @@ pub fn code_task_set_pinned(
 /// Deletes a piece of work and everything said in it.
 pub fn code_task_delete(engine: &LlmEngine, id: &str) -> Result<(), String> {
     crate::code_tasks::delete(engine.db(), id)
+}
+
+/// Every result in this project's drop box, newest last.
+///
+/// The list is what makes a hand-off usable: a task that wants an input has to be able to
+/// see what there is, and each row says which piece of work produced it. See `code_scratch`.
+pub fn code_scratch_list(engine: &LlmEngine) -> Result<Vec<crate::code_scratch::Result_>, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    Ok(crate::code_scratch::results(engine.db(), &root))
+}
+
+/// One result's content.
+///
+/// **Untrusted.** It was written by a model inside a box, and a caller putting it in front
+/// of another model owes it what a web page gets.
+pub fn code_scratch_read(engine: &LlmEngine, id: &str) -> Result<String, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    crate::code_scratch::read(engine.db(), &root, id)
+}
+
+/// Publishes a file a piece of work left in its own slot into the drop box.
+///
+/// AETHER1 runs this, never the box: that is what lets a published result say truthfully
+/// which task produced it. `task` defaults to the one in focus.
+pub fn code_scratch_publish(
+    engine: &LlmEngine,
+    task: Option<&str>,
+    name: &str,
+    shape: &str,
+    title: &str,
+) -> Result<crate::code_scratch::Result_, String> {
+    let shape = crate::code_scratch::Shape::from_key(shape).ok_or_else(|| {
+        format!(
+            "{shape:?} is not a kind of result; the kinds are {}",
+            crate::code_scratch::Shape::all()
+                .iter()
+                .map(|s| s.key())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let root = crate::code_workspace::root(engine.db())?;
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    crate::code_scratch::publish(engine.db(), &root, &task.id, name, shape, title)
+}
+
+/// Empties the drop box, leaving each task's own slot alone.
+pub fn code_scratch_clear(engine: &LlmEngine) -> Result<usize, String> {
+    let root = crate::code_workspace::root(engine.db())?;
+    crate::code_scratch::clear(engine.db(), &root)
 }
 
 /// The sentence the voice test speaks. Short enough to be quick, long enough that a voice
