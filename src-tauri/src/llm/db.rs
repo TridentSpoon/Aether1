@@ -305,6 +305,13 @@ impl MemoryDb {
                 -- thinking keeps somebody waiting longer than one that writes
                 -- twenty-five.
                 wall_seconds REAL NOT NULL DEFAULT 0,
+                -- How many of `samples` contributed to `wall_seconds`. Not the same
+                -- number: a database that predates the column has replies counted in
+                -- `samples` whose wait was never taken, and dividing the one usable
+                -- reading by all of them would report a wait several times shorter than
+                -- anything that happened -- straight to the top of a board ordered by
+                -- how quickly a model answers.
+                timed_samples INTEGER NOT NULL DEFAULT 0,
                 best_tps REAL NOT NULL DEFAULT 0,
                 last_tps REAL NOT NULL DEFAULT 0,
                 last_used DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -396,6 +403,12 @@ impl MemoryDb {
         if !benchmark_columns.iter().any(|c| c == "wall_seconds") {
             conn.execute(
                 "ALTER TABLE model_benchmarks ADD COLUMN wall_seconds REAL NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !benchmark_columns.iter().any(|c| c == "timed_samples") {
+            conn.execute(
+                "ALTER TABLE model_benchmarks ADD COLUMN timed_samples INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -1394,19 +1407,29 @@ impl MemoryDb {
         } else {
             0.0
         };
+        let timed = u64::from(wall > 0.0);
         self.connect()?.execute(
             "INSERT INTO model_benchmarks
-                 (provider, model, samples, completion_tokens, generation_seconds, wall_seconds, best_tps, last_tps, last_used)
-             VALUES (?1, ?2, 1, ?3, ?4, ?6, ?5, ?5, CURRENT_TIMESTAMP)
+                 (provider, model, samples, completion_tokens, generation_seconds, wall_seconds, timed_samples, best_tps, last_tps, last_used)
+             VALUES (?1, ?2, 1, ?3, ?4, ?6, ?7, ?5, ?5, CURRENT_TIMESTAMP)
              ON CONFLICT(provider, model) DO UPDATE SET
                  samples = samples + 1,
                  completion_tokens = completion_tokens + ?3,
                  generation_seconds = generation_seconds + ?4,
                  wall_seconds = wall_seconds + ?6,
+                 timed_samples = timed_samples + ?7,
                  best_tps = MAX(best_tps, ?5),
                  last_tps = ?5,
                  last_used = CURRENT_TIMESTAMP",
-            params![provider, model, completion_tokens, generation_seconds, tps, wall],
+            params![
+                provider,
+                model,
+                completion_tokens,
+                generation_seconds,
+                tps,
+                wall,
+                timed
+            ],
         )?;
         Ok(())
     }
@@ -1580,10 +1603,10 @@ impl MemoryDb {
     pub fn benchmarks(&self) -> rusqlite::Result<Vec<ModelBenchmark>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT provider, model, samples, completion_tokens, generation_seconds, best_tps, last_tps, last_used, wall_seconds \
+            "SELECT provider, model, samples, completion_tokens, generation_seconds, best_tps, last_tps, last_used, wall_seconds, timed_samples \
              FROM model_benchmarks WHERE generation_seconds > 0 \
-             ORDER BY CASE WHEN wall_seconds > 0 THEN 0 ELSE 1 END, \
-                      CASE WHEN wall_seconds > 0 THEN wall_seconds / samples END ASC, \
+             ORDER BY CASE WHEN timed_samples > 0 THEN 0 ELSE 1 END, \
+                      CASE WHEN timed_samples > 0 THEN wall_seconds / timed_samples END ASC, \
                       (completion_tokens / generation_seconds) DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1591,6 +1614,9 @@ impl MemoryDb {
             let generation_seconds: f64 = row.get(4)?;
             let samples: u64 = row.get(2)?;
             let wall_seconds: f64 = row.get(8)?;
+            // Only the replies whose wait was actually taken. See the column's comment:
+            // `samples` can be larger, and dividing by it would invent a shorter wait.
+            let timed_samples: u64 = row.get(9)?;
             let round = |v: f64| (v * 10.0).round() / 10.0;
             Ok(ModelBenchmark {
                 provider: row.get(0)?,
@@ -1598,8 +1624,8 @@ impl MemoryDb {
                 samples,
                 completion_tokens,
                 average_tps: round(completion_tokens as f64 / generation_seconds),
-                average_wall_secs: (wall_seconds > 0.0 && samples > 0)
-                    .then(|| round(wall_seconds / samples as f64)),
+                average_wall_secs: (timed_samples > 0)
+                    .then(|| round(wall_seconds / timed_samples as f64)),
                 tokens_per_reply: if samples > 0 {
                     (completion_tokens as f64 / samples as f64).round()
                 } else {
@@ -2078,6 +2104,37 @@ mod tests {
         assert_eq!(
             board[1].average_tps, 10.0,
             "the rate is still a true reading of the card"
+        );
+    }
+
+    /// Codex caught this on #366: an install that has been used before the column
+    /// existed has replies counted in `samples` whose wait was never taken. Dividing one
+    /// real reading by all of them reported a fraction of the true wait and sent the row
+    /// to the top of the board -- the exact failure the zero guard was meant to stop,
+    /// arriving by the mixed case instead of the empty one.
+    #[test]
+    fn a_wait_is_averaged_over_the_replies_that_were_actually_timed() {
+        let db = temp_db("bench_mixed");
+        // Fifty replies from before the column: counted, never timed.
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO model_benchmarks
+                 (provider, model, samples, completion_tokens, generation_seconds, wall_seconds, timed_samples, best_tps, last_tps)
+             VALUES ('Ollama', 'old', 50, 5000, 500.0, 0, 0, 10.0, 10.0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        db.record_benchmark("Ollama", "old", 100, 10.0, 12.0)
+            .unwrap();
+
+        let row = &db.benchmarks().unwrap()[0];
+        assert_eq!(row.samples, 51);
+        assert_eq!(
+            row.average_wall_secs,
+            Some(12.0),
+            "one reading over one timed reply, not over fifty-one"
         );
     }
 
