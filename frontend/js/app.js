@@ -3400,8 +3400,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ answer: typed })
                     });
-                settle(`\u2714 You answered: ${typed}`, 'text-emerald-300');
-                if (data && data.session_id) await resumeAfterAction(action.id);
+                const elsewhere = data && data.session_id && data.session_id !== currentSessionId;
+                settle(`\u2714 You answered: ${typed}${elsewhere ? ' \u2014 Aurora\u2019s reply goes to that conversation' : ''}`, 'text-emerald-300');
+                if (data && data.session_id) await resumeAfterAction(action.id, { quiet: elsewhere });
             } catch (e) {
                 // Refused answers save nothing, so the question is still there to answer.
                 all.forEach((el) => { el.disabled = false; });
@@ -3932,11 +3933,15 @@ document.addEventListener('DOMContentLoaded', () => {
     /// finished reply rather than chunking it as it arrives -- a resumed answer is short,
     /// and the chunked speech chain is the send path's complication, not this one's.
     async function resumeAfterAction(actionId, opts = {}) {
-        const replyDiv = appendMessage(currentAgentName, '');
-        answerBegan();
+        // `opts.quiet`: the action belongs to a conversation that is not the one on screen.
+        // The backend still resumes it and stores the reply in its own session; drawing it
+        // here would put the answer under the wrong conversation's history.
+        const quiet = !!opts.quiet;
+        const replyDiv = quiet ? null : appendMessage(currentAgentName, '');
+        if (!quiet) answerBegan();
         let rendered = '';
         const onDelta = (delta) => {
-            if (!delta) return;
+            if (!delta || quiet) return;
             rendered += delta;
             paintReply(replyDiv, rendered);
             answerProgressed(rendered);
@@ -3951,7 +3956,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (event.payload && event.payload.stream_id === streamId) onDelta(event.payload.delta);
                 });
                 const unlistenReasoning = await window.__TAURI__.event.listen('chat-reasoning', (event) => {
-                    if (event.payload && event.payload.stream_id === streamId) {
+                    if (!quiet && event.payload && event.payload.stream_id === streamId) {
                         appendReasoning(replyDiv, event.payload.delta);
                     }
                 });
@@ -3974,12 +3979,14 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {
             // The tool ran and its output is on the card above; only the second answer
             // failed. Say that, rather than letting an empty bubble stand.
+            if (quiet) return;
             replyDiv.bodyDiv.innerHTML = formatMarkdown(
                 `_The result is above, but I could not answer from it: ${e.message || e}_`
             );
             return;
         }
 
+        if (quiet) return;
         const reply = (data && data.reply) || rendered;
         paintReply(replyDiv, reply);
         attachSources(replyDiv, data && data.sources);
