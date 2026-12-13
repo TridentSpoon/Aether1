@@ -16962,8 +16962,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const message = messages[state];
         noteSeal.classList.toggle('hidden', !message);
         noteSealText.textContent = message || '';
-        const actionable = state === 'changed' || state === 'removed' || state === 'new';
+        btnSealAccept.dataset.whole = state === 'unverifiable' ? '1' : '';
+        const actionable = state === 'changed' || state === 'removed' || state === 'new' || state === 'unverifiable';
         btnSealAccept.classList.toggle('hidden', !actionable || state === 'removed');
+        btnSealAccept.textContent = state === 'unverifiable'
+            ? "Start a new seal from what's on disk"
+            : "Keep what's on disk";
         btnSealRestore.classList.toggle('hidden', !(state === 'changed' || state === 'removed'));
         const copy = seal && seal.sealed;
         noteSealCopy.classList.toggle('hidden', !copy);
@@ -17324,7 +17328,9 @@ document.addEventListener('DOMContentLoaded', () => {
             voiceEngine.playSFX('click');
             button.disabled = true;
             try {
-                await sealAction(kind, openNoteName);
+                /* "*" is the whole vault: a seal that cannot be trusted is started over, not
+                   mended one note at a time. */
+                await sealAction(kind, button.dataset.whole === '1' ? '*' : openNoteName);
                 await openNote(openNoteName);
                 showNoteStatus(said);
             } catch (err) {

@@ -118,14 +118,18 @@ impl Tool for ReadFile {
         A note nobody touched comes through exactly as before. */
         let (shown, notice): (std::borrow::Cow<str>, Option<String>) = match note.as_deref() {
             Some(note) => match crate::vault::seal::for_prompt(ctx.db, note) {
-                Some((sealed, Some(notice)))
-                    if matches!(
-                        crate::vault::seal::check(ctx.db, note),
-                        crate::vault::seal::State::Changed | crate::vault::seal::State::Removed
-                    ) =>
+                // Whatever the seal returns stands in for the file, including nothing at all
+                // for a note planted from outside: the text is withheld, not warned about.
+                Some((sealed, notice))
+                    if notice.is_some()
+                        && !matches!(
+                            crate::vault::seal::check(ctx.db, note),
+                            crate::vault::seal::State::Unverifiable
+                        ) =>
                 {
-                    (std::borrow::Cow::Owned(sealed), Some(notice))
+                    (std::borrow::Cow::Owned(sealed), notice)
                 }
+                // As before, size cap and all, for a note that is as it was left.
                 Some((_, notice)) => (std::borrow::Cow::Borrowed(text), notice),
                 None => (std::borrow::Cow::Borrowed(text), None),
             },
