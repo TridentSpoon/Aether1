@@ -565,7 +565,13 @@ fn run_now(
             name,
             args,
             tool.mutating(),
-            ActionStatus::Proposed,
+            // `Running`, not `Proposed`: this call needs nobody's say-so, it is already
+            // under way. Logged as `Proposed` a crash in the middle of the tool left a row
+            // that `pending_actions` offers as an approval card -- a question nobody asked,
+            // whose "yes" would run the tool again -- and left no way to tell it from a
+            // real one. `Running` is the status whose own doc says "started and never
+            // finished", which is exactly what this is.
+            ActionStatus::Running,
             None,
             // Which conversation asked, so that what one has read is not counted as
             // another's -- see `web_guard`.
