@@ -1906,10 +1906,25 @@ pub fn save_connectors(
                 } else {
                     "not checked yet".to_string()
                 };
+                // What the server said about itself belongs to the program it said it
+                // about, and so does the revision it was found speaking: a page cannot set
+                // either, and a different program starts again from not knowing.
+                if same_program {
+                    incoming.protocol = old.protocol.clone();
+                    incoming.reported_name = old.reported_name.clone();
+                    incoming.reported_version = old.reported_version.clone();
+                } else {
+                    incoming.protocol = String::new();
+                    incoming.reported_name = String::new();
+                    incoming.reported_version = String::new();
+                }
             } else {
                 incoming.tools = Vec::new();
                 incoming.allowed = Vec::new();
                 incoming.status = "not checked yet".to_string();
+                incoming.protocol = String::new();
+                incoming.reported_name = String::new();
+                incoming.reported_version = String::new();
             }
             incoming
         })

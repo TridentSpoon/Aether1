@@ -91,6 +91,18 @@ pub struct Server {
     /// or why it could not be reached.
     #[serde(default)]
     pub status: String,
+    /// Which revision of the protocol the last probe found this server speaking, so that a
+    /// call does not have to ask again. `2026-07-28` is the revision without a handshake; any
+    /// other value, or none, is the older way. Written only by `probe`.
+    #[serde(default)]
+    pub protocol: String,
+    /// What the server called itself and which version it said it was, the last time it was
+    /// asked. Empty if it never said. Shown beside the status, because "14 tools offered"
+    /// says nothing about whether this is last month's server or one from two years ago.
+    #[serde(default)]
+    pub reported_name: String,
+    #[serde(default)]
+    pub reported_version: String,
 }
 
 /// One tool, as a server described it.
@@ -154,6 +166,9 @@ pub fn save(db: &MemoryDb, servers: &[Server]) -> Result<(), String> {
         if server.command.trim().is_empty() {
             return Err(format!("{} has no command to run", server.name));
         }
+        // Refused where it is typed, not only where it is started: an operator who names
+        // their whole home folder should be told so in the pane they typed it in.
+        operator_named_paths(server)?;
     }
     let mut seen = std::collections::BTreeSet::new();
     for server in servers {
@@ -191,6 +206,22 @@ pub fn root(name: &str) -> Result<PathBuf, String> {
 /// second one of this module's own -- "run things on this machine unconfined" is a decision
 /// the operator should make once, in one place, with one sentence attached.
 pub fn open(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
+    let mut session = launch(db, server)?;
+    if server.protocol == client::MODERN_VERSION {
+        // No handshake in this revision: the first request says everything the handshake
+        // used to. A server that has since stopped speaking it answers with an error that
+        // says to check the connector again, which is what refreshes this record.
+        session.set_modern(true);
+    } else {
+        session
+            .initialize()
+            .map_err(|why| explain_start(&session, why))?;
+    }
+    Ok(session)
+}
+
+/// Starts the connector's process in its box and wraps it, without speaking to it.
+fn launch(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
     let sandbox = crate::code_sandbox::detect();
     if !sandbox.confines() && !crate::code_sandbox::unconfined_allowed(db) {
         return Err(format!(
@@ -203,7 +234,7 @@ pub fn open(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
     }
     let root = root(&server.name)?;
     let mut access = crate::code_sandbox::Access::system_only(true);
-    access.extra = operator_named_paths(server);
+    access.extra = operator_named_paths(server)?;
     let child = crate::code_sandbox::command(
         &sandbox,
         &server.command,
@@ -221,10 +252,12 @@ pub fn open(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
     )
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    // The server's own logging, which is not protocol and is not read. Kept off the
-    // protocol pipe rather than inherited, so a chatty server cannot write into AETHER1's
-    // own output either.
-    .stderr(Stdio::null())
+    // Captured, not discarded: a server's standard error is where it says why it will not
+    // start, and the 2026-07-28 revision names it as where logging goes. `client::Session`
+    // keeps the tail and puts it in the failure, so an operator is told "No module named
+    // 'mcp'" rather than "the connector closed without answering". It is never read as
+    // protocol, and a chatty server still cannot write into AETHER1's own output.
+    .stderr(Stdio::piped())
     .spawn()
     .map_err(|e| format!("{} could not be started: {e}", server.command))?;
 
@@ -232,9 +265,20 @@ pub fn open(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
     if child.stdin.is_none() {
         return Err("the connector was started without a writable input".to_string());
     }
-    let mut session = client::Session::new(child)?;
-    session.initialize()?;
-    Ok(session)
+    client::Session::new(child)
+}
+
+/// A failure to start, with what the program said on its error output if it said anything.
+fn explain_start(session: &client::Session, why: String) -> String {
+    if why.contains("on its error output") {
+        return why;
+    }
+    let err = session.stderr_tail();
+    if err.is_empty() {
+        why
+    } else {
+        format!("{why}. The connector said on its error output: {err}")
+    }
 }
 
 /// The paths the operator themselves named in a connector's command line, bound read-only
@@ -249,22 +293,87 @@ pub fn open(db: &MemoryDb, server: &Server) -> Result<client::Session, String> {
 /// there, read-only, and only when it exists. Nothing widens this at runtime: the model
 /// does not get to add an argument, because the command line is the record's and not the
 /// call's.
-fn operator_named_paths(server: &Server) -> Vec<crate::code_policy::Mount> {
+fn operator_named_paths(server: &Server) -> Result<Vec<crate::code_policy::Mount>, String> {
+    let home = crate::paths::home_dir();
+    let data = crate::paths::app_data_dir();
     let mut mounts = Vec::new();
-    let mut add = |raw: &str| {
+    let mut named = Vec::new();
+    named.push(server.command.as_str());
+    named.extend(server.args.iter().map(String::as_str));
+    for raw in named {
         let path = std::path::Path::new(raw);
-        if path.is_absolute() && path.exists() {
-            mounts.push(crate::code_policy::Mount {
-                path: path.to_path_buf(),
-                write: false,
-            });
+        if !(path.is_absolute() && path.exists()) {
+            continue;
         }
-    };
-    add(&server.command);
-    for arg in &server.args {
-        add(arg);
+        // Compared as the disk has it, so a link cannot name a folder under a harmless
+        // spelling.
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(why) = too_broad(&real, home.as_deref(), data.as_deref()) {
+            return Err(format!(
+                "{}: {raw} cannot be given to a connector -- {why}. Name the one folder it \
+                 needs instead.",
+                server.name
+            ));
+        }
+        mounts.push(crate::code_policy::Mount {
+            path: path.to_path_buf(),
+            write: false,
+        });
     }
-    mounts
+    Ok(mounts)
+}
+
+/// Why a path is too much to hand to somebody else's program, or `None` if it is fine.
+///
+/// The box a connector runs in was narrowed to the system directories because a stub could
+/// read `/home/<operator>/secret.txt`; naming a path in the command line puts back exactly
+/// as much as the name covers. The reference filesystem server is started with the folders
+/// it may touch as its arguments, and the obvious thing to type there is the home folder --
+/// which holds AETHER1's own data directory, and in it the stored GitHub token and the LAN
+/// key. So the line is drawn at what a path *contains*: the root, the home folder, the
+/// data directory, and anything above any of them are refused, as are the credential
+/// folders of other tools. A folder inside the home that holds none of that is fine.
+///
+/// Docker's gateway draws the same line for the same reason: host binds "cannot target known
+/// sensitive system or credential paths".
+fn too_broad(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+    data: Option<&std::path::Path>,
+) -> Option<String> {
+    if path.parent().is_none() {
+        return Some("it is the whole disk".to_string());
+    }
+    if let Some(data) = data {
+        let connectors = data.join(DIR_NAME);
+        // A script that lives in a connector's own folder is the one thing in the data
+        // directory a connector may be pointed at.
+        if path.starts_with(&connectors) {
+            return None;
+        }
+        if data.starts_with(path) {
+            return Some(
+                "it contains AETHER1's own data directory, where its stored keys are kept"
+                    .to_string(),
+            );
+        }
+        if path.starts_with(data) {
+            return Some("it is inside AETHER1's own data directory".to_string());
+        }
+    }
+    if let Some(home) = home {
+        if home.starts_with(path) {
+            return Some("it is, or contains, the home folder".to_string());
+        }
+        for sensitive in [".ssh", ".gnupg", ".aws", ".kube", ".config/gcloud"] {
+            if path.starts_with(home.join(sensitive)) {
+                return Some(format!(
+                    "it is inside ~/{sensitive}, which holds credentials"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Asks a connector what it is and what it offers, and remembers the answer.
@@ -274,15 +383,33 @@ fn operator_named_paths(server: &Server) -> Vec<crate::code_policy::Mount> {
 /// operator did not ask for anything.
 pub fn probe(db: &MemoryDb, name: &str) -> Result<Server, String> {
     let mut server = get(db, name).ok_or_else(|| format!("no connector called {name}"))?;
-    let outcome = (|| -> Result<(Vec<client::RemoteTool>, client::ServerInfo), String> {
-        let mut session = open(db, &server)?;
-        let info = client::ServerInfo::default();
-        let tools = session.list_tools()?;
-        Ok((tools, info))
+    let outcome = (|| -> Result<(Vec<client::RemoteTool>, client::ServerInfo, bool), String> {
+        let mut session = launch(db, &server)?;
+        // Which era the server is in is asked first, with `server/discover`, which the
+        // 2026-07-28 revision names as the probe for a stdio server. A server of the older
+        // era answers it with an error or says nothing at all, and the answer to *that* is a
+        // fresh process and the handshake -- fresh, because a server that was handed a
+        // method it does not know is not a process worth trusting to be in a good state.
+        let (info, modern) = match session.discover() {
+            Ok(info) => (info, true),
+            Err(_) => {
+                drop(session);
+                session = launch(db, &server)?;
+                let info = session
+                    .initialize()
+                    .map_err(|why| explain_start(&session, why))?;
+                (info, false)
+            }
+        };
+        session.set_modern(modern);
+        let tools = session
+            .list_tools()
+            .map_err(|why| explain_start(&session, why))?;
+        Ok((tools, info, modern))
     })();
 
     match outcome {
-        Ok((tools, _)) => {
+        Ok((tools, info, modern)) => {
             server.tools = tools
                 .into_iter()
                 .map(|t| CachedTool {
@@ -296,11 +423,14 @@ pub fn probe(db: &MemoryDb, name: &str) -> Result<Server, String> {
             // itself to a different tool that later takes the name back.
             let offered: Vec<String> = server.tools.iter().map(|t| t.name.clone()).collect();
             server.allowed.retain(|t| offered.contains(t));
-            server.status = format!(
-                "{} tool{} offered",
-                server.tools.len(),
-                if server.tools.len() == 1 { "" } else { "s" }
-            );
+            server.protocol = if modern {
+                client::MODERN_VERSION.to_string()
+            } else {
+                info.protocol_version.clone()
+            };
+            server.reported_name = info.name.clone();
+            server.reported_version = info.version.clone();
+            server.status = status_line(&server);
         }
         Err(why) => {
             server.status = why.clone();
@@ -319,6 +449,24 @@ pub fn probe(db: &MemoryDb, name: &str) -> Result<Server, String> {
     }
     save(db, &servers)?;
     Ok(server)
+}
+
+/// What the settings pane says about a checked connector: how many tools, who the server
+/// says it is, and which revision it speaks.
+fn status_line(server: &Server) -> String {
+    let mut line = format!(
+        "{} tool{} offered",
+        server.tools.len(),
+        if server.tools.len() == 1 { "" } else { "s" }
+    );
+    let who = format!("{} {}", server.reported_name, server.reported_version);
+    if !who.trim().is_empty() {
+        line.push_str(&format!(" \u{b7} {}", who.trim()));
+    }
+    if !server.protocol.is_empty() {
+        line.push_str(&format!(" \u{b7} protocol {}", server.protocol));
+    }
+    line
 }
 
 /// Runs one tool of one connector.
@@ -348,7 +496,44 @@ pub fn call(db: &MemoryDb, name: &str, tool: &str, arguments: &Value) -> Result<
         ));
     }
     let mut session = open(db, &server)?;
-    session.call_tool(tool, arguments)
+    session
+        .call_tool(tool, arguments)
+        .map_err(|why| with_network_note(&why))
+}
+
+/// Says why a connector cannot reach the outside, when that is what its failure is about.
+///
+/// A connector's box has no network -- on purpose, see the note at the top of this module --
+/// and a server that tries one reports it in its own words, "a connection issue" or
+/// `getaddrinfo ENOTFOUND`. Relayed as they are, those read as the other site being down or
+/// this computer being offline, and nobody looks for the cause that is actually in force.
+/// The words are matched loosely and the note says "likely", because this is a reading of
+/// the server's message and not something the sandbox reported.
+fn with_network_note(why: &str) -> String {
+    let lower = why.to_ascii_lowercase();
+    let looks_like_the_network = [
+        "connection",
+        "network",
+        "getaddrinfo",
+        "enotfound",
+        "eai_again",
+        "econnrefused",
+        "name resolution",
+        "could not resolve",
+        "unreachable",
+        "fetch failed",
+        "dns",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    if looks_like_the_network {
+        format!(
+            "{why}\n(AETHER1 starts every connector with no network access, so this is likely \
+             why. A connector that has to reach a service cannot do it yet.)"
+        )
+    } else {
+        why.to_string()
+    }
 }
 
 /// One connector tool that matched a search.
@@ -504,5 +689,103 @@ mod tests {
             .map(|i| server(&format!("c{i}")))
             .collect();
         assert!(save(&db, &many).is_err());
+    }
+
+    #[test]
+    fn the_whole_disk_and_the_home_folder_are_too_much_to_hand_over() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        let data = Path::new("/home/me/.local/share/aether1");
+        assert!(too_broad(Path::new("/"), Some(home), Some(data)).is_some());
+        assert!(too_broad(Path::new("/home/me"), Some(home), Some(data)).is_some());
+        // Above the home folder is above everything in it.
+        assert!(too_broad(Path::new("/home"), Some(home), Some(data)).is_some());
+    }
+
+    #[test]
+    fn the_data_directory_and_everything_in_it_is_refused() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        let data = Path::new("/home/me/.local/share/aether1");
+        for refused in [
+            "/home/me/.local",
+            "/home/me/.local/share",
+            "/home/me/.local/share/aether1",
+            "/home/me/.local/share/aether1/github_token",
+        ] {
+            assert!(
+                too_broad(Path::new(refused), Some(home), Some(data)).is_some(),
+                "{refused} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_folders_of_other_tools_are_refused() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        for refused in [
+            "/home/me/.ssh",
+            "/home/me/.aws/credentials",
+            "/home/me/.gnupg",
+        ] {
+            assert!(
+                too_broad(Path::new(refused), Some(home), None).is_some(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_folder_and_a_connectors_own_folder_are_fine() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        let data = Path::new("/home/me/.local/share/aether1");
+        for fine in [
+            "/home/me/projects/site",
+            "/tmp/scratch",
+            "/usr/bin/python3",
+            "/home/me/.local/share/aether1/connectors/weather/server.py",
+        ] {
+            assert_eq!(
+                too_broad(Path::new(fine), Some(home), Some(data)),
+                None,
+                "{fine}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connector_naming_the_whole_disk_is_refused_where_it_is_saved() {
+        let db = db();
+        let mut s = server("files");
+        s.command = "mcp-server-filesystem".to_string();
+        s.args = vec!["/".to_string()];
+        let why = save(&db, &[s]).expect_err("the root is not a folder to hand over");
+        assert!(why.contains("whole disk"), "{why}");
+    }
+
+    #[test]
+    fn a_failure_to_reach_the_network_says_the_box_has_none() {
+        let said = with_network_note(
+            "Failed to fetch robots.txt https://example.com/robots.txt due to a connection issue",
+        );
+        assert!(said.contains("no network access"), "{said}");
+        // Anything else is left as the server said it.
+        assert_eq!(with_network_note("no such file"), "no such file");
+    }
+
+    #[test]
+    fn the_status_line_says_who_the_server_is_and_which_revision() {
+        let mut s = server("time");
+        s.tools = vec![CachedTool::default(), CachedTool::default()];
+        s.reported_name = "mcp-time".to_string();
+        s.reported_version = "1.0.0".to_string();
+        s.protocol = "2025-06-18".to_string();
+        assert_eq!(
+            status_line(&s),
+            "2 tools offered \u{b7} mcp-time 1.0.0 \u{b7} protocol 2025-06-18"
+        );
+        assert_eq!(status_line(&server("bare")), "0 tools offered");
     }
 }
