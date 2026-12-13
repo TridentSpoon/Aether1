@@ -149,6 +149,24 @@ pub struct Access {
     /// and it is somewhere else entirely -- see `code_engine`. `None` for every command the
     /// operator or the companion starts, which is what keeps that true.
     pub engine_state: Option<PathBuf>,
+    /// The scratch space, when the caller wants this command to be able to leave a result
+    /// another piece of work can pick up. `None` for everything else, which is what keeps
+    /// a hand-off something a caller asks for rather than a door every box has.
+    pub scratch: Option<Scratch>,
+}
+
+/// The two directories a box sees of the scratch space, as paths on this machine.
+///
+/// Two rather than one, and with different permissions, because that difference is the
+/// design: a command writes its own slot and reads the drop box. A box that could write
+/// the drop box could overwrite another task's result or plant one under its name, and
+/// then a hand-off would no longer say where the thing came from. See `code_scratch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scratch {
+    /// This piece of work's own slot, writable.
+    pub slot: PathBuf,
+    /// The published results, read-only.
+    pub drop: PathBuf,
 }
 
 impl Access {
@@ -159,6 +177,7 @@ impl Access {
             extra: Vec::new(),
             system_only: false,
             engine_state: None,
+            scratch: None,
         }
     }
 
@@ -170,6 +189,7 @@ impl Access {
             extra: Vec::new(),
             system_only: true,
             engine_state: None,
+            scratch: None,
         }
     }
 }
@@ -621,6 +641,17 @@ pub fn command(
                     }
                 }
             }
+            // Where the scratch space is, as the box sees it. Set only when it was bound in,
+            // for the same reason: a variable naming a directory that is not there sends a
+            // command to write somewhere nothing will read.
+            if access.scratch.is_some() {
+                let home = std::env::var("HOME").unwrap_or_default();
+                if !home.is_empty() {
+                    for (key, value) in crate::code_scratch::env_in_sandbox(&home) {
+                        cmd.env(key, value);
+                    }
+                }
+            }
             cmd.current_dir(cwd);
             cmd
         }
@@ -775,6 +806,32 @@ pub fn bwrap_args(
             "--bind",
             &state.to_string_lossy(),
             &format!("{home}/{}", crate::code_engine::DIR_NAME),
+        ]);
+    }
+
+    // The scratch space, after the engine's directory and before the workspace, for the
+    // same reason: the workspace still wins, and nothing above may hide this. Its own slot
+    // writable, the drop box read-only -- see `code_scratch` for why those are not the same
+    // permission. Both under `$HOME`, so the host's own paths need not be reachable in the
+    // box for a hand-off to work.
+    if let (Some(scratch), false) = (&access.scratch, home.is_empty()) {
+        push(&[
+            "--bind",
+            &scratch.slot.to_string_lossy(),
+            &format!(
+                "{home}/{}/{}",
+                crate::code_scratch::DIR_NAME,
+                crate::code_scratch::MINE
+            ),
+        ]);
+        push(&[
+            "--ro-bind",
+            &scratch.drop.to_string_lossy(),
+            &format!(
+                "{home}/{}/{}",
+                crate::code_scratch::DIR_NAME,
+                crate::code_scratch::SHARED
+            ),
         ]);
     }
 
