@@ -37,3 +37,4 @@ backend/serve_local_open.html
 /graft/
 # and the .ignore graft writes beside it, which re-admits that cache to ripgrep.
 /.ignore
+backend/vault-seal/
