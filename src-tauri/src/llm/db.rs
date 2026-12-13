@@ -26,6 +26,17 @@ pub struct Message {
     pub timestamp: String,
 }
 
+/// A question that was asked, had tools run for it, and was never answered. See
+/// `MemoryDb::interrupted_turn`.
+#[derive(Debug, Clone)]
+pub struct InterruptedTurn {
+    pub asked: String,
+    pub asked_at: String,
+    /// What the log holds for it, oldest first: finished, failed, or started and never
+    /// finished -- that last one is a tool the crash caught in the middle.
+    pub steps: Vec<ActionRecord>,
+}
+
 /// One conversation, as the history list sees it. The list is derived from the messages
 /// table rather than kept as its own bookkeeping, so a session that exists only because
 /// something was said in it -- including the original hard-coded "default" -- shows up
@@ -330,6 +341,14 @@ impl MemoryDb {
         // is simply nothing to resume.
         if !columns.iter().any(|c| c == "session_id") {
             conn.execute("ALTER TABLE action_log ADD COLUMN session_id TEXT", [])?;
+        }
+        // The question this call was made for: the id of the conversation's newest user
+        // message when the call was logged. It is what lets an interrupted turn be told from
+        // the one before it exactly -- two timestamps in the same second cannot, and a
+        // stale result handed to a different question is worse than none. Rows written
+        // before the column have none, and are simply not recoverable.
+        if !columns.iter().any(|c| c == "turn") {
+            conn.execute("ALTER TABLE action_log ADD COLUMN turn INTEGER", [])?;
         }
 
         // How old each member is, for child and teen accounts (`members::AgeGroup`).
@@ -1078,8 +1097,9 @@ impl MemoryDb {
     ) -> rusqlite::Result<i64> {
         let conn = self.connect()?;
         conn.execute(
-            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO action_log (tool, args_json, mutating, status, reason, session_id, turn) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, \
+                     (SELECT MAX(id) FROM messages WHERE session_id = ?6 AND sender = 'user'))",
             params![
                 tool,
                 args.to_string(),
@@ -1206,6 +1226,63 @@ impl MemoryDb {
                 action_from_row,
             )
             .optional()
+    }
+
+    /// The turn this conversation was in the middle of when the app stopped, if it was.
+    ///
+    /// A turn stores its question first and its answer last, so a conversation whose newest
+    /// message is the operator's has a question nobody answered. When tools ran for that
+    /// question the log still holds what they did -- written as they finished, which is the
+    /// only reason this can be answered at all. The steps are the log's rows for this
+    /// conversation made for that question; nothing about a turn is kept
+    /// anywhere else, so none of it can be stale against the transcript.
+    ///
+    /// A step belongs to the turn by the `turn` column -- the id of the question it was made
+    /// for -- not by when it happened, so a question asked in the same second as the last
+    /// turn's final tool cannot inherit that tool's result.
+    ///
+    /// `None` when there is nothing to carry on: the last word was an answer, no tool ran,
+    /// or something is still waiting on the operator (that card is the way forward, and a
+    /// second route would let a turn be answered twice).
+    pub fn interrupted_turn(&self, session_key: &str) -> rusqlite::Result<Option<InterruptedTurn>> {
+        let conn = self.connect()?;
+        let last: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT id, sender, text, timestamp FROM messages \
+                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((question, sender, asked, asked_at)) = last else {
+            return Ok(None);
+        };
+        if sender != "user" {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+             session_id \
+             FROM action_log WHERE session_id = ?1 AND turn = ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<ActionRecord> = stmt
+            .query_map(params![session_key, question], action_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.iter().any(|r| r.status == ActionStatus::Proposed) {
+            return Ok(None);
+        }
+        // Every row of the turn that is no longer waiting. A declined or reversed step is
+        // part of what happened -- left out, the model would be told only the earlier
+        // results and would ask for the declined thing again.
+        let steps: Vec<ActionRecord> = rows;
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InterruptedTurn {
+            asked,
+            asked_at,
+            steps,
+        }))
     }
 
     /// Most recent first -- the order an operator reading back what happened wants.
