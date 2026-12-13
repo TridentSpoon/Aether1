@@ -6109,8 +6109,12 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         panel.textContent = '';
+        panel.appendChild(codeScratchPublishForm());
         if (!rows.length) {
-            panel.textContent = 'Nothing has been handed over yet. A piece of work leaves a file in its own space, and publishing it here is what lets another one read it.';
+            const empty = document.createElement('div');
+            empty.className = 'py-1 text-slate-500';
+            empty.textContent = 'Nothing has been handed over yet. A piece of work leaves a file in its own space, and publishing it is what lets another one read it.';
+            panel.appendChild(empty);
             return;
         }
         for (const row of rows) {
@@ -6167,6 +6171,81 @@ document.addEventListener('DOMContentLoaded', () => {
             loadCodeScratch();
         });
         panel.appendChild(clear);
+    }
+
+    /* Publishing is AETHER1's and not the box's -- that is what lets a published result say
+       truthfully which piece of work produced it -- so this is the operator's way to do it:
+       a file the task in focus left in its own space, and what kind of value it is.
+
+       The kinds are written out here rather than fetched. They are a closed list in
+       src-tauri/src/code_scratch.rs (Shape::all), and the backend refuses anything outside
+       it by name, so a list that drifts says so rather than failing quietly. */
+    function codeScratchPublishForm() {
+        const form = document.createElement('div');
+        form.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+
+        const name = document.createElement('input');
+        name.type = 'text';
+        name.placeholder = 'file this task left, e.g. spoken.txt';
+        name.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+
+        const shape = document.createElement('select');
+        shape.className = 'bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 font-mono';
+        for (const kind of ['text', 'json', 'markdown', 'patch', 'path']) {
+            const option = document.createElement('option');
+            option.value = kind;
+            option.textContent = kind;
+            shape.appendChild(option);
+        }
+
+        const title = document.createElement('input');
+        title.type = 'text';
+        title.placeholder = 'what it is';
+        title.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'cyber-btn px-2 py-1 text-xs rounded shrink-0';
+        go.textContent = 'Publish';
+
+        const said = document.createElement('div');
+        said.className = 'hidden text-amber-400';
+
+        go.addEventListener('click', async () => {
+            said.classList.add('hidden');
+            const args = { task: codeTaskId || null, name: name.value, shape: shape.value, title: title.value };
+            try {
+                if (IS_TAURI) await tauriInvoke('code_scratch_publish_rust', args);
+                else {
+                    const response = await apiFetch('/api/code/scratch', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(args),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                said.textContent = String((err && (err.message || err)) || 'that could not be published');
+                said.classList.remove('hidden');
+                return;
+            }
+            name.value = '';
+            title.value = '';
+            loadCodeScratch();
+        });
+
+        const row = document.createElement('div');
+        row.className = 'flex-1 min-w-0';
+        const line = document.createElement('div');
+        line.className = 'flex items-center gap-2';
+        line.appendChild(name);
+        line.appendChild(shape);
+        line.appendChild(title);
+        line.appendChild(go);
+        row.appendChild(line);
+        row.appendChild(said);
+        form.appendChild(row);
+        return form;
     }
 
     document.getElementById('btn-code-scratch')?.addEventListener('click', () => {

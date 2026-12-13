@@ -225,8 +225,20 @@ pub fn publish(
         ));
     }
     let from = slot.join(name);
-    let found =
-        std::fs::metadata(&from).map_err(|_| format!("{name:?} is not there to publish"))?;
+    // `symlink_metadata` rather than `metadata`, and this is the whole of why: the slot is
+    // the one directory the box can write, and a box that cannot read a file can still
+    // write a *name* that points at one. `leak -> /root/.ssh/id_ed25519` in the slot, asked
+    // for by name, would have AETHER1 -- which is not in the box and can read it -- follow
+    // the link and copy the key into a drop box every other task reads. The same shape as
+    // #326's data directory: the thing doing the confining was the thing being used.
+    let found = std::fs::symlink_metadata(&from)
+        .map_err(|_| format!("{name:?} is not there to publish"))?;
+    if found.file_type().is_symlink() {
+        return Err(format!(
+            "{name:?} is a link rather than a file. A result has to be a value this piece of \
+             work produced, and a link is a way to point at one it could not reach."
+        ));
+    }
     if !found.is_file() {
         return Err(format!("{name:?} is not a file"));
     }
@@ -252,7 +264,23 @@ pub fn publish(
     // could overwrite.
     let id = format!("{task}-{at}-{}", all.len() + 1);
     let to = drop_box(db, root)?.join(&id);
-    std::fs::copy(&from, &to).map_err(|e| format!("{name:?} could not be published: {e}"))?;
+    // Read rather than copied, and through `code_openat`, because the check above is a
+    // judgement about a name and the copy would be a second walk of that same name: the box
+    // owns this directory and can swap the file for a link in the gap. `code_openat` opens
+    // downwards from the slot with `O_NOFOLLOW` on every step, so there is no second walk to
+    // lose the argument. On Windows it falls back to `std::fs` and the window stays open --
+    // `code_openat::confines()` is where that is stated rather than hidden.
+    let body = crate::code_openat::read(&slot, &from)
+        .map_err(|e| format!("{name:?} could not be published: {e}"))?;
+    // Checked again after reading, because the size above was true when it was taken and the
+    // box may have written more since.
+    let bytes = body.len() as u64;
+    if bytes > MAX_BYTES {
+        return Err(format!(
+            "{name:?} grew past {MAX_BYTES} bytes while it was being published"
+        ));
+    }
+    std::fs::write(&to, &body).map_err(|e| format!("{name:?} could not be published: {e}"))?;
 
     let title = title.trim();
     let published = Result_ {
@@ -264,7 +292,7 @@ pub fn publish(
         } else {
             title.chars().take(200).collect()
         },
-        bytes: found.len(),
+        bytes,
         at,
     };
     all.push(published.clone());
@@ -528,6 +556,65 @@ mod tests {
             1,
             "and the index still says one result, written by AETHER1: {said}"
         );
+    }
+
+    /// Codex's P1 on #356, reproduced and then closed: the slot is the one directory the box
+    /// can write, and a box that cannot read a file can still write a name that points at
+    /// one. AETHER1 runs `publish` and is not in the box, so following that link would copy
+    /// a key the box could never open into a drop box every other task reads.
+    ///
+    /// The secret is written outside the scratch space on purpose: the point is the file the
+    /// box has no other way to reach.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_pointing_out_of_the_slot_is_not_a_result() {
+        let (db, root) = db_and_root("symlink");
+        let secret = root.parent().unwrap().join("id_ed25519");
+        std::fs::write(&secret, "PRIVATE-KEY-MATERIAL").unwrap();
+
+        let mine = slot(&db, &root, "nosy").unwrap();
+        std::os::unix::fs::symlink(&secret, mine.join("leak")).unwrap();
+
+        let refused = publish(&db, &root, "nosy", "leak", Shape::Text, "notes").unwrap_err();
+        assert!(
+            refused.contains("is a link"),
+            "a link was published as a result: {refused}"
+        );
+        assert!(
+            results(&db, &root).is_empty(),
+            "and nothing reached the drop box"
+        );
+        assert!(
+            !drop_box(&db, &root)
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .any(|e| std::fs::read_to_string(e.path())
+                    .unwrap_or_default()
+                    .contains("PRIVATE-KEY-MATERIAL")),
+            "the key is not sitting in the drop box under some other name"
+        );
+    }
+
+    /// The other half of the same hole: a file that passes the check and becomes a link
+    /// before it is read. Not a race here but the same walk, which is why the read goes
+    /// through `code_openat` rather than `std::fs::copy`.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_is_read_without_following_a_link_put_there_afterwards() {
+        let (db, root) = db_and_root("swapped");
+        let secret = root.parent().unwrap().join("id_rsa");
+        std::fs::write(&secret, "PRIVATE-KEY-MATERIAL").unwrap();
+        let mine = slot(&db, &root, "nosy").unwrap();
+        std::fs::write(mine.join("notes.txt"), "ordinary").unwrap();
+        // What the gap between the check and the read would hand over.
+        std::fs::remove_file(mine.join("notes.txt")).unwrap();
+        std::os::unix::fs::symlink(&secret, mine.join("notes.txt")).unwrap();
+
+        let refused = publish(&db, &root, "nosy", "notes.txt", Shape::Text, "").unwrap_err();
+        assert!(!refused.contains("PRIVATE-KEY-MATERIAL"), "{refused}");
+        assert!(results(&db, &root).is_empty());
     }
 
     /// Keys are stable, because they are stored and sent over HTTP.
