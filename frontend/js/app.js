@@ -2477,9 +2477,17 @@ document.addEventListener('DOMContentLoaded', () => {
         updateCostView(tokens);
     }
 
-    /* The scoreboard: every model this machine has been timed running, fastest first.
+    /* The scoreboard: every model this machine has been timed running, quickest to
+       answer first.
        Rebuilt from the snapshot on each tick rather than diffed, because it is at most a
-       handful of rows and a diff would be more code than the thing it saves. */
+       handful of rows and a diff would be more code than the thing it saves.
+
+       The bar is the wait, not the rate. Those disagree, and when they do the rate is the
+       misleading one: a model generating at 116 tok/s that writes two thousand tokens of
+       reasoning before answering takes seventeen seconds, and one generating at 43 that
+       writes twenty-five takes one. A board ordered by rate put the first on top with a
+       bar four times longer and the caption "Higher is faster". The rate is still here --
+       it is a true reading of the card -- but it is on the row, not the ranking. */
     function updateSpeedView(tokens) {
         const board = document.getElementById('speed-board');
         const current = document.getElementById('speed-current');
@@ -2502,11 +2510,16 @@ document.addEventListener('DOMContentLoaded', () => {
         /* Bars are scaled against the fastest model on the board, not against a fixed
            ceiling. The question is which of these is quicker than which, and a fixed scale
            answers that worse the further the machine is from whatever number was picked. */
+        const timed = rows.filter(row => row.average_wall_secs != null);
+        const longest = timed.reduce((max, row) => Math.max(max, row.average_wall_secs), 0);
         const fastest = rows.reduce((max, row) => Math.max(max, row.average_tps || 0), 0);
         rows.forEach(row => {
             const line = document.createElement('div');
             line.className = 'speed-row';
-            line.title = `${row.samples} ${row.samples === 1 ? 'reply' : 'replies'} measured · best ${row.best_tps} tok/s · last used ${row.last_used}`;
+            line.title = `${row.samples} ${row.samples === 1 ? 'reply' : 'replies'} measured`
+                + ` · ${row.average_tps} tok/s average, best ${row.best_tps}`
+                + ` · ${Math.round(row.tokens_per_reply).toLocaleString()} tokens a reply`
+                + ` · last used ${row.last_used}`;
 
             const name = document.createElement('span');
             name.className = 'speed-row-name';
@@ -2517,13 +2530,20 @@ document.addEventListener('DOMContentLoaded', () => {
             track.className = 'speed-row-track';
             const fill = document.createElement('span');
             fill.className = 'speed-row-fill';
-            fill.style.width = `${fastest > 0 ? Math.max(4, (row.average_tps / fastest) * 100) : 0}%`;
+            /* Longest wait fills the track. A model with no wall clock recorded -- every
+               row written before the column existed -- draws nothing rather than a bar
+               derived from a figure that was never taken. */
+            fill.style.width = row.average_wall_secs != null && longest > 0
+                ? `${Math.max(4, (row.average_wall_secs / longest) * 100)}%`
+                : '0%';
             if (tokens.model && row.model === tokens.model) fill.classList.add('speed-row-fill-current');
             track.appendChild(fill);
 
             const value = document.createElement('span');
             value.className = 'speed-row-value';
-            value.textContent = `${row.average_tps}`;
+            value.textContent = row.average_wall_secs != null
+                ? `${row.average_wall_secs.toFixed(1)}s`
+                : `${row.average_tps} tok/s`;
 
             line.append(name, track, value);
             board.appendChild(line);
@@ -2532,7 +2552,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (note) {
             if (rows.length) {
                 const total = rows.reduce((sum, row) => sum + row.samples, 0);
-                let text = `Tokens per second, averaged over ${total} ${total === 1 ? 'reply' : 'replies'} the model timed itself. Higher is faster.`;
+                let text = timed.length
+                    ? `Seconds from your question to a finished answer, averaged over ${total} ${total === 1 ? 'reply' : 'replies'}. Shorter is better — hover a row for its rate and how many tokens it spends a reply.`
+                    : `Tokens per second, averaged over ${total} ${total === 1 ? 'reply' : 'replies'} the model timed itself. No reply has had its wait recorded yet.`;
                 /* The board is a record of this machine, so it keeps showing models measured
                    earlier even once the configured model has changed. Without this clause a
                    cloud model would sit above a board of local ones with nothing saying why
