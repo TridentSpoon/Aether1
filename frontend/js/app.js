@@ -6512,10 +6512,14 @@ document.addEventListener('DOMContentLoaded', () => {
             top.appendChild(title);
             top.appendChild(kind);
 
+            /* The brief exactly as the task will carry it, composed by the backend rather
+               than re-assembled here. A preview that rendered the parts itself left out the
+               hand-offs line, which is the one part the operator most needs to see before
+               approving: a job that starts from another task's result is a dependency, and
+               approving one unseen is not approving it. See `code_foreman::Brief::text`. */
             const body = document.createElement('pre');
             body.className = 'mt-1 whitespace-pre-wrap text-slate-300 font-mono';
-            body.textContent = [brief.work, brief.done_when ? `Done when: ${brief.done_when}` : '']
-                .filter(Boolean).join('\n');
+            body.textContent = brief.text || brief.work;
 
             row.appendChild(top);
             row.appendChild(body);
@@ -6541,6 +6545,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             } catch (err) {
                 codePlanSay(panel, String((err && (err.message || err)) || 'they could not be put on the board'));
+                /* The board is reloaded even though nothing should have reached it: `mint`
+                   checks every job before it creates any, so a refusal leaves the list safe
+                   to press again -- and if the write itself failed part way, the error says
+                   how many were made and this is what puts them on screen. */
+                await loadCodeTasks({ keepTranscript: true });
                 return;
             }
             codePlanBriefs = [];

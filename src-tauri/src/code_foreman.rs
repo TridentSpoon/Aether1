@@ -72,14 +72,28 @@ pub struct Brief {
     /// Results in the drop box this job should start from, by id. Only ids that are really
     /// there survive `read_plan`.
     pub inputs: Vec<String>,
+    /// The brief as the task will carry it, composed once by `read_plan`.
+    ///
+    /// Here rather than only in the panel because the operator approves what the worker will
+    /// be given: a preview that renders the parts itself can drift from what is stored, and
+    /// the hand-offs line is exactly the part that would go missing -- a dependency approved
+    /// without being seen. `mint` stores this same string, so what is shown is what is kept.
+    /// Empty for a request written by hand, which `text` then composes.
+    #[serde(default)]
+    pub text: String,
 }
 
 impl Brief {
     /// The brief as the operator reads it and as the composer would send it.
     ///
     /// One string rather than three fields on the task, because what a worker needs is the
-    /// whole instruction and what the panel shows is the whole instruction.
+    /// whole instruction and what the panel shows is the whole instruction. Composed once in
+    /// `read_plan` and kept in `text`; this recomposes it for a request that arrived without
+    /// one, and is the only place the shape of a brief is decided.
     pub fn text(&self) -> String {
+        if !self.text.trim().is_empty() {
+            return self.text.clone();
+        }
         let mut out = self.work.trim().to_string();
         let done = self.done_when.trim();
         if !done.is_empty() {
@@ -257,7 +271,7 @@ pub fn read_plan(goal: &str, model: &str, answer: &Value, known_results: &[Strin
             }
         }
 
-        briefs.push(Brief {
+        let mut brief = Brief {
             title,
             kind,
             work,
@@ -267,7 +281,10 @@ pub fn read_plan(goal: &str, model: &str, answer: &Value, known_results: &[Strin
                 .trim()
                 .to_string(),
             inputs,
-        });
+            text: String::new(),
+        };
+        brief.text = brief.text();
+        briefs.push(brief);
     }
 
     Plan {
@@ -365,11 +382,21 @@ pub fn mint(db: &MemoryDb, briefs: &[Brief]) -> Result<Vec<crate::code_tasks::Ta
     if briefs.len() > MAX_BRIEFS {
         return Err(format!("a plan is at most {MAX_BRIEFS} jobs"));
     }
+    // Every job is checked before any of them is created, because they are created one at a
+    // time and a plan that stopped half way would leave the operator a list they cannot press
+    // again: the jobs already on the board would be made a second time. Both ways a job can
+    // be refused are knowable before anything is written -- a title too long for the rail, and
+    // no room left on the board -- so they are asked here.
+    for brief in briefs {
+        crate::code_tasks::check_title(&brief.title)?;
+    }
+    crate::code_tasks::room_for(db, briefs.len())?;
+
     let mut made = Vec::new();
     for brief in briefs {
-        // Made one at a time, and a failure stops rather than carries on: half a plan on the
-        // board is confusing, and the ones already made are named in the error so the
-        // operator can see what is there.
+        // Past the checks above, the only thing left that can fail is the write itself. The
+        // count is in the message so that an operator who hits that knows what is on the
+        // board before they press anything again.
         let task = crate::code_tasks::create(db, &brief.title).map_err(|why| {
             format!(
                 "{} of {} jobs were put on the board; {:?} could not be: {why}",
@@ -533,6 +560,40 @@ mod tests {
             plan.briefs[0].title.chars().count(),
             crate::code_tasks::MAX_TITLE
         );
+    }
+
+    /// Codex's P2 on #367: the panel shows `text`, so anything `text` leaves out is a
+    /// thing the operator approves without seeing. The hand-offs line is the one that
+    /// matters -- a job starting from another task's result is a dependency.
+    #[test]
+    fn the_brief_a_job_carries_names_the_hand_offs_it_starts_from() {
+        let plan = read_plan(
+            "summarise it",
+            "m",
+            &answer(json!([{
+                "title": "Write the summary",
+                "work": "Summarise the transcription.",
+                "done_when": "One paragraph exists.",
+                "inputs": ["t1-100-1"]
+            }])),
+            &["t1-100-1".to_string()],
+        );
+        let brief = &plan.briefs[0];
+        assert!(brief.text.contains("t1-100-1"), "{}", brief.text);
+        assert!(brief.text.contains("Done when: One paragraph exists."));
+        // What the panel draws and what the task is given are the same string, which is the
+        // whole reason this is a field rather than something the panel assembles.
+        assert_eq!(brief.text, brief.text());
+    }
+
+    /// A plan is refused whole or taken whole. Creating them one at a time and stopping half
+    /// way would leave a list the operator cannot press again without duplicating the jobs
+    /// already on the board.
+    #[test]
+    fn a_title_too_long_is_refused_before_anything_is_created() {
+        let long = "x".repeat(crate::code_tasks::MAX_TITLE + 1);
+        assert!(crate::code_tasks::check_title(&long).is_err());
+        assert!(crate::code_tasks::check_title("a sensible name").is_ok());
     }
 
     /// What the foreman is told, and what it is not. The negative half is the point: a

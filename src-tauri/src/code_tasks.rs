@@ -282,6 +282,29 @@ pub fn create(db: &MemoryDb, title: &str) -> Result<Task, String> {
     Ok(task)
 }
 
+/// Whether a title would be accepted, without creating anything.
+///
+/// Split out so a caller making several tasks at once can ask before it writes any of them:
+/// `code_foreman::mint` creates one task per job, and a refusal half way would leave a list
+/// the operator cannot press again without duplicating what is already there.
+pub fn check_title(title: &str) -> Result<(), String> {
+    checked_title(title).map(|_| ())
+}
+
+/// Whether there is room on the board for `more` tasks, without creating anything. Same
+/// reason as `check_title`.
+pub fn room_for(db: &MemoryDb, more: usize) -> Result<(), String> {
+    let have = all(db).len();
+    if have + more > MAX_TASKS {
+        return Err(format!(
+            "there is room for {} more tasks and this would add {more} -- finish or delete \
+             some first",
+            MAX_TASKS.saturating_sub(have)
+        ));
+    }
+    Ok(())
+}
+
 /// A title that is safe to store and to draw. Newlines go because a task name is one line in
 /// a list, and a pasted paragraph that keeps its line breaks makes a row the height of the
 /// panel.
