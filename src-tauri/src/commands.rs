@@ -4080,6 +4080,15 @@ pub fn code_task_set_kind(
     crate::code_tasks::set_kind(engine.db(), id, kind)
 }
 
+/// Writes down what a task is for, or clears it. None clears.
+pub fn code_task_set_brief(
+    engine: &LlmEngine,
+    id: &str,
+    brief: Option<&str>,
+) -> Result<crate::code_tasks::Task, String> {
+    crate::code_tasks::set_brief(engine.db(), id, brief)
+}
+
 /// Marks a piece of work finished, or puts it back to work.
 pub fn code_task_set_done(
     engine: &LlmEngine,
@@ -4106,6 +4115,22 @@ pub fn code_task_set_pinned(
 /// Deletes a piece of work and everything said in it.
 pub fn code_task_delete(engine: &LlmEngine, id: &str) -> Result<(), String> {
     crate::code_tasks::delete(engine.db(), id)
+}
+
+/// Breaks a goal into jobs, and creates nothing.
+///
+/// Two calls rather than one, on purpose: the operator reads the plan before anything
+/// reaches the board. See `code_foreman`.
+pub fn code_plan(engine: &LlmEngine, goal: &str) -> Result<crate::code_foreman::Plan, String> {
+    crate::code_foreman::plan(engine.db(), goal)
+}
+
+/// Puts the jobs the operator kept on the board. Starts none of them.
+pub fn code_plan_mint(
+    engine: &LlmEngine,
+    briefs: &[crate::code_foreman::Brief],
+) -> Result<Vec<crate::code_tasks::Task>, String> {
+    crate::code_foreman::mint(engine.db(), briefs)
 }
 
 /// Every result in this project's drop box, newest last.

@@ -6400,6 +6400,165 @@ document.addEventListener('DOMContentLoaded', () => {
         return form;
     }
 
+    /* The foreman, as the operator meets it: a goal in, a list of jobs back, and nothing on
+       the board until they press the button.
+
+       Two steps rather than one, and that is the design rather than a convenience. A plan is
+       a model's output, so it is read before it counts -- titles can be edited, a job can be
+       unticked, and the notes say what was dropped on the way in. See
+       src-tauri/src/code_foreman.rs. */
+    let codePlanBriefs = [];
+
+    function codePlanSay(panel, text) {
+        const line = document.createElement('div');
+        line.className = 'py-1 text-amber-400';
+        line.textContent = text;
+        panel.appendChild(line);
+    }
+
+    async function askCodePlan(goal, panel) {
+        panel.innerHTML = '';
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        waiting.textContent = 'Asking the model earmarked for planning...';
+        panel.appendChild(waiting);
+        let plan;
+        try {
+            plan = IS_TAURI
+                ? await tauriInvoke('code_plan_rust', { goal })
+                : await (async () => {
+                    const response = await apiFetch('/api/code/plan', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ goal }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.innerHTML = '';
+            paintCodePlanGoal(panel, goal);
+            codePlanSay(panel, String((err && (err.message || err)) || 'no plan could be written'));
+            return;
+        }
+        codePlanBriefs = plan.briefs || [];
+        paintCodePlan(panel, plan);
+    }
+
+    function paintCodePlanGoal(panel, goal) {
+        const row = document.createElement('div');
+        row.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        const box = document.createElement('input');
+        box.type = 'text';
+        box.value = goal || '';
+        box.placeholder = 'what you want done, in a sentence';
+        box.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'cyber-btn px-2 py-1 text-xs rounded shrink-0';
+        go.textContent = 'Break it up';
+        const ask = () => { if (box.value.trim()) askCodePlan(box.value.trim(), panel); };
+        go.addEventListener('click', ask);
+        box.addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
+        row.appendChild(box);
+        row.appendChild(go);
+        panel.appendChild(row);
+        return box;
+    }
+
+    function paintCodePlan(panel, plan) {
+        panel.innerHTML = '';
+        const box = paintCodePlanGoal(panel, plan.goal);
+        box.blur();
+
+        const by = document.createElement('div');
+        by.className = 'py-1 text-[10px] tracking-widest text-slate-500';
+        by.textContent = `WRITTEN BY ${plan.model}`;
+        panel.appendChild(by);
+
+        /* Said rather than hidden: a plan quietly edited on the way in is a plan the
+           operator cannot judge. */
+        (plan.notes || []).forEach(note => codePlanSay(panel, note));
+
+        if (!codePlanBriefs.length) {
+            const empty = document.createElement('div');
+            empty.className = 'py-1 text-slate-500';
+            empty.textContent = 'No jobs came back. A smaller goal, or a larger model earmarked for planning, usually helps.';
+            panel.appendChild(empty);
+            return;
+        }
+
+        const kept = codePlanBriefs.map(() => true);
+        codePlanBriefs.forEach((brief, at) => {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10';
+
+            const top = document.createElement('div');
+            top.className = 'flex items-center gap-2';
+            const tick = document.createElement('input');
+            tick.type = 'checkbox';
+            tick.checked = true;
+            tick.className = 'shrink-0';
+            tick.addEventListener('change', () => { kept[at] = tick.checked; });
+            const title = document.createElement('input');
+            title.type = 'text';
+            title.value = brief.title;
+            title.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 focus:outline-none focus:border-cyan-400 font-mono';
+            title.addEventListener('input', () => { brief.title = title.value; });
+            const kind = document.createElement('span');
+            kind.className = 'shrink-0 text-slate-500';
+            kind.textContent = brief.kind || 'no kind';
+            top.appendChild(tick);
+            top.appendChild(title);
+            top.appendChild(kind);
+
+            const body = document.createElement('pre');
+            body.className = 'mt-1 whitespace-pre-wrap text-slate-300 font-mono';
+            body.textContent = [brief.work, brief.done_when ? `Done when: ${brief.done_when}` : '']
+                .filter(Boolean).join('\n');
+
+            row.appendChild(top);
+            row.appendChild(body);
+            panel.appendChild(row);
+        });
+
+        const make = document.createElement('button');
+        make.type = 'button';
+        make.className = 'cyber-btn mt-2 px-2 py-1 text-xs rounded';
+        make.textContent = 'Put these on the board';
+        make.addEventListener('click', async () => {
+            const briefs = codePlanBriefs.filter((_, at) => kept[at]);
+            if (!briefs.length) { codePlanSay(panel, 'Nothing is ticked.'); return; }
+            try {
+                if (IS_TAURI) await tauriInvoke('code_plan_mint_rust', { briefs });
+                else {
+                    const response = await apiFetch('/api/code/plan/mint', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ briefs }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                codePlanSay(panel, String((err && (err.message || err)) || 'they could not be put on the board'));
+                return;
+            }
+            codePlanBriefs = [];
+            panel.classList.add('hidden');
+            await loadCodeTasks();
+        });
+        panel.appendChild(make);
+    }
+
+    document.getElementById('btn-code-plan')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-plan-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        if (panel.classList.contains('hidden')) return;
+        panel.innerHTML = '';
+        paintCodePlanGoal(panel, '').focus();
+    });
+
     document.getElementById('btn-code-scratch')?.addEventListener('click', () => {
         const panel = document.getElementById('code-scratch-list');
         if (!panel) return;
@@ -6496,6 +6655,66 @@ document.addEventListener('DOMContentLoaded', () => {
             const others = codeTasks.length - 1;
             count.textContent = others > 0 ? `${others} more` : '';
         }
+    }
+
+    /* What this task is for, when the foreman wrote it rather than the operator.
+
+       Shown rather than typed into the composer. A brief nobody said out loud should not sit
+       in the box as though it had been typed, and the operator may want to change it before
+       it is asked -- so there is a button that puts it there, and until it is pressed the
+       box is theirs. The text is set with textContent and never as markup: a brief is a
+       model's words. */
+    function paintCodeTaskBrief() {
+        const strip = document.getElementById('code-task-brief');
+        if (!strip) return;
+        const open = codeTasks.find(t => t.id === codeTaskId);
+        const brief = open && open.brief;
+        if (!brief) {
+            strip.classList.add('hidden');
+            strip.innerHTML = '';
+            return;
+        }
+        strip.innerHTML = '';
+        strip.classList.remove('hidden');
+
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 mb-1';
+        const label = document.createElement('span');
+        label.className = 'flex-1 text-[10px] tracking-widest text-slate-500';
+        label.textContent = 'WHAT THIS TASK IS FOR';
+        const use = document.createElement('button');
+        use.type = 'button';
+        use.className = 'text-slate-500 hover:text-cyan-300 shrink-0';
+        use.textContent = 'put it in the box';
+        use.addEventListener('click', () => {
+            if (codeChatInput) {
+                codeChatInput.value = brief;
+                codeChatInput.focus();
+            }
+        });
+        const drop = document.createElement('button');
+        drop.type = 'button';
+        drop.className = 'text-slate-500 hover:text-amber-300 shrink-0';
+        drop.textContent = 'clear';
+        drop.addEventListener('click', async () => {
+            try {
+                await codeTaskCall('code_task_brief_rust', '/api/code/tasks/brief', { id: open.id, brief: null });
+            } catch (err) {
+                label.textContent = String((err && (err.message || err)) || 'could not clear it');
+                return;
+            }
+            await loadCodeTasks({ keepTranscript: true });
+        });
+        head.appendChild(label);
+        head.appendChild(use);
+        head.appendChild(drop);
+
+        const body = document.createElement('pre');
+        body.className = 'whitespace-pre-wrap text-slate-300 font-mono';
+        body.textContent = brief;
+
+        strip.appendChild(head);
+        strip.appendChild(body);
     }
 
     /* The switch menu. Names and nothing else: this is the thing pressed to get back to
@@ -6731,6 +6950,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const moved = !open || open.id !== codeTaskId;
         codeTaskId = open ? open.id : null;
         paintCodeTaskBar();
+        paintCodeTaskBrief();
         paintCodeTaskMenu();
         paintCodeTaskRail();
         loadCodeJournal();
