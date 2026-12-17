@@ -439,9 +439,12 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/rename", post(code_task_rename))
         .route("/api/code/tasks/kind", post(code_task_kind))
         .route("/api/code/tasks/model", get(code_task_model))
+        .route("/api/code/tasks/brief", post(code_task_brief))
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route("/api/code/plan", post(code_plan))
+        .route("/api/code/plan/mint", post(code_plan_mint))
         .route(
             "/api/code/scratch",
             get(code_scratch_list).post(code_scratch_publish),
@@ -2301,6 +2304,27 @@ async fn code_task_model(
     Ok(Json(chosen))
 }
 
+async fn code_task_brief(
+    State(state): State<AppState>,
+    Json(req): Json<TaskBriefRequest>,
+) -> Result<Json<crate::code_tasks::Task>, (StatusCode, String)> {
+    let task = tokio::task::spawn_blocking(move || {
+        commands::code_task_set_brief(&state.engine, &req.id, req.brief.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(task))
+}
+
+/// A task's brief. `brief` left out or null clears it.
+#[derive(Deserialize)]
+struct TaskBriefRequest {
+    id: String,
+    #[serde(default)]
+    brief: Option<String>,
+}
+
 async fn code_task_done(
     State(state): State<AppState>,
     Json(req): Json<TaskFlagRequest>,
@@ -2336,6 +2360,44 @@ async fn code_task_delete(
         .map_err(internal_error)?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Breaks a goal into jobs. Creates nothing -- `code_plan_mint` does that, once the
+/// operator has read the plan.
+async fn code_plan(
+    State(state): State<AppState>,
+    Json(req): Json<PlanRequest>,
+) -> Result<Json<crate::code_foreman::Plan>, (StatusCode, String)> {
+    let plan = tokio::task::spawn_blocking(move || commands::code_plan(&state.engine, &req.goal))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(plan))
+}
+
+async fn code_plan_mint(
+    State(state): State<AppState>,
+    Json(req): Json<MintRequest>,
+) -> Result<Json<Vec<crate::code_tasks::Task>>, (StatusCode, String)> {
+    let made =
+        tokio::task::spawn_blocking(move || commands::code_plan_mint(&state.engine, &req.briefs))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(made))
+}
+
+/// A goal, in the operator's words.
+#[derive(Deserialize)]
+struct PlanRequest {
+    goal: String,
+}
+
+/// The jobs the operator kept. The briefs come back from `/api/code/plan` and may have been
+/// edited on the way -- they are checked again by `mint`, which is where the limits live.
+#[derive(Deserialize)]
+struct MintRequest {
+    briefs: Vec<crate::code_foreman::Brief>,
 }
 
 /// What one piece of work is handing to the next: the drop box, newest last.

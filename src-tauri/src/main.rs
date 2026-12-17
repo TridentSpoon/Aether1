@@ -29,6 +29,7 @@ mod code_chat;
 mod code_checkpoint;
 mod code_effective;
 mod code_engine;
+mod code_foreman;
 mod code_model;
 mod code_openat;
 mod code_perms;
@@ -2075,6 +2076,15 @@ fn code_task_done_rust(
 }
 
 #[tauri::command(async)]
+fn code_task_brief_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    brief: Option<String>,
+) -> Result<code_tasks::Task, String> {
+    commands::code_task_set_brief(&engine, &id, brief.as_deref())
+}
+
+#[tauri::command(async)]
 fn code_task_pin_rust(
     engine: tauri::State<LlmEngine>,
     id: String,
@@ -2086,6 +2096,24 @@ fn code_task_pin_rust(
 #[tauri::command(async)]
 fn code_task_delete_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
     commands::code_task_delete(&engine, &id)
+}
+
+/// Breaks a goal into jobs and shows them. Creates nothing. See `code_foreman`.
+#[tauri::command(async)]
+fn code_plan_rust(
+    engine: tauri::State<LlmEngine>,
+    goal: String,
+) -> Result<code_foreman::Plan, String> {
+    commands::code_plan(&engine, &goal)
+}
+
+/// Puts the jobs the operator kept on the board. Starts none of them.
+#[tauri::command(async)]
+fn code_plan_mint_rust(
+    engine: tauri::State<LlmEngine>,
+    briefs: Vec<code_foreman::Brief>,
+) -> Result<Vec<code_tasks::Task>, String> {
+    commands::code_plan_mint(&engine, &briefs)
 }
 
 /// The drop box: what one piece of work has left for the next. See `code_scratch`.
@@ -4445,8 +4473,11 @@ fn main() {
             code_task_kind_rust,
             code_task_model_rust,
             code_task_done_rust,
+            code_task_brief_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_plan_rust,
+            code_plan_mint_rust,
             code_scratch_list_rust,
             code_scratch_read_rust,
             code_scratch_publish_rust,
