@@ -5390,6 +5390,14 @@ document.addEventListener('DOMContentLoaded', () => {
      */
     let workInChat = false;
 
+    /* Which piece of work the chat window is *showing*. Not the same as the one the switch
+       points at, and keeping the two apart is the point: the Code panel can switch task
+       while Chat is open on one, and then the strip and the send path mean task B while the
+       window still shows task A -- so the next turn is drawn under A's words and stored in
+       B's. Caught by review. `paintWorkStrip` compares the two and reloads. */
+    let chatWorkShown = null;
+    let reloadingWork = false;
+
     /* The task the switch is pointed at, or null. Read by the send path and by the history
        load, so there is one answer to "where is this conversation going" rather than two. */
     function chatWorkTask() {
@@ -5418,6 +5426,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? 'What you say here goes into this piece of work, marked Chat.'
                 : 'Off: this is your ordinary conversation.';
         }
+        followTheWork();
+    }
+
+    /* Puts the chat window on the piece of work the switch is pointed at, whenever the two
+       have come apart -- which they do when the task is switched in the Code panel, in the
+       board window, or by anything else that moves the backend's focus row. Guarded against
+       re-entering because the load paints the strip again on its way through. */
+    function followTheWork() {
+        const want = chatWorkTask();
+        if (reloadingWork || want === chatWorkShown) return;
+        reloadingWork = true;
+        Promise.resolve(loadChatHistory()).finally(() => { reloadingWork = false; });
     }
 
     function initWorkInChat() {
@@ -16661,6 +16681,7 @@ document.addEventListener('DOMContentLoaded', () => {
            the same call the Code panel reads it with, so the two cannot show different
            transcripts for one task. */
         const work = chatWorkTask();
+        chatWorkShown = work;
         if (work) {
             await loadWorkTranscript(work);
             return;
@@ -16703,13 +16724,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task)}`)).json();
             /* The switch may have been turned off, or the task switched, while this was in
                flight -- in which case what came back is not what the window is showing. */
-            if (chatWorkTask() !== task) return;
+            if (chatWorkTask() !== task) { chatWorkShown = chatWorkTask(); return; }
             chatContainer.innerHTML = '';
             (history || []).forEach(m => {
                 const div = appendMessage(m.sender, m.text, null, m.timestamp, m.mode);
                 if (div) attachSources(div, m.sources);
             });
             if (!(history || []).length) {
+                /* No mode on it: nobody said this, so it carries no mark and is signed by
+                   the companion, which is what an untagged turn means everywhere else the
+                   chat window draws one. */
                 appendMessage(currentAgentName, 'Nothing has been said in this piece of work yet. Ask, and it goes in here.');
             }
         } catch (e) {

@@ -4073,12 +4073,20 @@ pub fn code_chat_history(
                     "timestamp": message.timestamp,
                     "commands": commands,
                     "sources": sources,
-                    /* Which mode this turn was said in -- `chat`, `code`, or null for a
-                    turn stored before a transcript could hold both. The panel draws a mark
-                    from it; it is null rather than "code" for an older row because nothing
-                    recorded it, and a Code mark on every turn of every transcript written
-                    before today would be a label nobody wrote. */
-                    "mode": message.mode,
+                    /* Which mode this turn was said in. Read from the row, and **`code`
+                    for a row that carries no tag** -- not as a guess but because, until
+                    this change, the coding panel was the only thing that could write into
+                    a task's transcript at all. Said here rather than in either panel so
+                    the two cannot disagree about one turn, and caught by review: without
+                    it, every reply in a task started before today came back untagged and
+                    the chat window signed it with the companion's name.
+
+                    Note this is the task's transcript and nothing else. `get_messages`
+                    still returns the honest `None` for an ordinary conversation, where the
+                    same inference would be false. */
+                    "mode": message
+                        .mode
+                        .unwrap_or_else(|| crate::turn_mode::Mode::Code.key().to_string()),
                 })
             })
             .collect(),
@@ -5824,6 +5832,43 @@ mod tests {
                 .any(|m| m.text == "why is the build red" && m.mode.as_deref() == Some("chat")),
             "the Chat turn is in the window Code reads: {history:?}"
         );
+    }
+
+    /// **A task started before any of this existed reads as Code, not as nothing.**
+    ///
+    /// Caught by review. Every transcript already on disk is untagged, and the chat window
+    /// signs an untagged turn with the companion's name -- so without this, opening an old
+    /// piece of work in Chat showed its coding replies as the companion's words. It is not
+    /// a guess: until Chat could be pointed at a task, the coding panel was the only thing
+    /// that could write into one.
+    #[test]
+    fn a_task_from_before_this_existed_reads_as_code() {
+        let engine = resume_engine("work_legacy_rows");
+        let task = crate::code_tasks::create(engine.db(), "yesterday's work").expect("a task");
+        // Written the way every row in every existing task was written: no metadata.
+        engine
+            .db()
+            .add_message(&task.session(), "user", "why is the build red")
+            .unwrap();
+        engine
+            .db()
+            .add_message(&task.session(), "agent", "line 9")
+            .unwrap();
+
+        let history = code_chat_history(&engine, Some(&task.id)).expect("the transcript");
+        assert!(
+            history
+                .iter()
+                .all(|row| row["mode"].as_str() == Some("code")),
+            "{history:?}"
+        );
+        // And the honest answer is still what the store holds, for every other reader.
+        assert!(engine
+            .db()
+            .get_messages(&task.session(), 50)
+            .unwrap()
+            .iter()
+            .all(|m| m.mode.is_none()));
     }
 
     /// An id that names no task is refused in words, the way `code_tasks::resolve` refuses
