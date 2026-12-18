@@ -2798,7 +2798,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number.isNaN(when.getTime()) ? null : when;
     }
 
-    function appendMessage(sender, text, audioUrl = null, stamp = null) {
+    /* The mark beside a turn in a shared transcript: CHAT or CODE.
+
+       Drawn only when the stored turn says so. A turn written before a transcript could
+       hold both has no tag, and marking it anyway would be a label nobody recorded -- see
+       src-tauri/src/turn_mode.rs, which reads the column the same way. */
+    function modeMark(mode) {
+        if (mode !== 'chat' && mode !== 'code') return null;
+        const mark = document.createElement('span');
+        mark.className = 'turn-mark';
+        mark.textContent = mode === 'chat' ? 'Chat' : 'Code';
+        mark.title = mode === 'chat'
+            ? 'Said in Chat, in this piece of work'
+            : 'Said in AETHER CODE';
+        return mark;
+    }
+
+    function appendMessage(sender, text, audioUrl = null, stamp = null, mode = null) {
         const msgDiv = document.createElement('div');
         const isUser = sender === 'user';
         msgDiv.className = `p-3 rounded my-2 text-sm leading-relaxed ${isUser ? 'msg-user self-end ml-8' : 'msg-agent self-start mr-8'}`;
@@ -2807,9 +2823,21 @@ document.addEventListener('DOMContentLoaded', () => {
         headerDiv.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         
         const senderSpan = document.createElement('span');
-        const label = isUser ? '👤 <strong>OPERATOR</strong>' : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`;
+        /* Who said it. In an ordinary conversation that is the companion, and in a piece of
+           work it is whichever of the two answered: a turn said in Code was written by the
+           coding model, and signing it with the companion's name here would be the same
+           misattribution the Code panel used to make in the other direction -- found by
+           driving this, where every Code turn came back signed AURORA. */
+        const saidInCode = mode === 'code';
+        const label = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInCode
+                ? '⌨ <strong>AETHER CODE</strong>'
+                : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`);
         senderSpan.innerHTML = label;
         headerDiv.appendChild(senderSpan);
+        const mark = modeMark(mode);
+        if (mark) senderSpan.appendChild(mark);
 
         const timeSpan = document.createElement('span');
         /* The time the message was *sent*, not the time this node was built. Restoring a
@@ -3893,6 +3921,12 @@ document.addEventListener('DOMContentLoaded', () => {
     /// Resolves with the authoritative final reply -- the deltas are for display, the
     /// return value is what gets rendered as final text.
     async function streamChat(text, sessionId, onDelta, onHandover, media = [], onReasoning = () => {}) {
+        /* Where this turn goes. `null` is an ordinary conversation; a task id is the piece
+           of work the strip over the conversation says Chat is open on, and the backend
+           derives the transcript from it (commands::chat_task). Read here rather than
+           passed down from the send handler so there is one answer, read at the moment the
+           turn leaves. */
+        const codeTask = chatWorkTask();
         if (IS_TAURI) {
             const streamId = `s${Date.now()}${Math.random().toString(16).slice(2)}`;
             const unlisten = await window.__TAURI__.event.listen('chat-delta', (event) => {
@@ -3915,7 +3949,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             try {
                 return await tauriInvoke('generate_response_streaming_rust', {
-                    prompt: text, sessionId, streamId, media
+                    prompt: text, sessionId, streamId, media, codeTask
                 });
             } finally {
                 unlisten();
@@ -3931,7 +3965,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const wsBase = (API_BASE || window.location.origin).replace(/^http/, 'ws');
             const socket = new WebSocket(`${wsBase}/ws/chat`, chatProtocols);
             socket.onopen = () => socket.send(JSON.stringify({
-                message: text, session_id: sessionId, generate_voice: false, media
+                message: text, session_id: sessionId, generate_voice: false, media,
+                code_task: codeTask
             }));
             socket.onmessage = (event) => {
                 let data;
@@ -4182,7 +4217,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         chatInput.value = '';
-        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`);
+        /* The mark goes on the live turn too, not only on the reloaded transcript: in a
+           piece of work every other turn on screen carries one, and the pair that has just
+           been said being the only unmarked rows reads as two turns that went somewhere
+           else. `null` outside a piece of work, which draws nothing. */
+        const saidIn = chatWorkTask() ? 'chat' : null;
+        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`, null, null, saidIn);
         media.forEach((image, index) => {
             const preview = document.createElement('img');
             preview.src = pendingChatImages[index].dataUrl;
@@ -4205,7 +4245,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // The reply's own message node, created empty and filled in as deltas arrive --
         // the cursor class marks it as still being written.
-        const replyDiv = appendMessage(currentAgentName, '');
+        const replyDiv = appendMessage(currentAgentName, '', null, null, saidIn);
         /* The Answer window is told now rather than when the first word lands, so it clears
            the previous answer at the moment the question is asked. A window still showing
            the last answer while a new one is being worked on is a window that cannot be
@@ -5298,6 +5338,9 @@ document.addEventListener('DOMContentLoaded', () => {
            environment can force it on. */
         modeFacts.brains = brainState.data || null;
         window.A1Modes.paint(modeFacts);
+        /* The second line of the same block, and it has to follow the mode: it is drawn in
+           Chat alone. */
+        paintWorkStrip();
     }
 
     /* Reads what the mode in force needs, and nothing else: asking the coding model which
@@ -5323,6 +5366,93 @@ document.addEventListener('DOMContentLoaded', () => {
             console.warn('[AETHER1] could not refresh what this mode brings:', e);
         }
         paintModeStrip();
+    }
+
+    /* ====================== THE WORK CHAT IS OPEN ON ======================
+     *
+     * Step one of the shared workspace, 2026-12-18: a Code task is the piece of work that
+     * Chat, Code and Terminal all open. The strip under the mode strip names the task in
+     * focus and carries the switch that puts this conversation into it.
+     *
+     * Three properties worth keeping:
+     *
+     * - **Off at every start, and not remembered.** A switch that came back on would mean a
+     *   question typed into Chat landing in a piece of work because of a window somebody
+     *   closed yesterday. The task in focus IS remembered -- that is the backend's row, and
+     *   it is what the Code panel opens on -- but whether Chat is pointed at it is this
+     *   window's, this session.
+     * - **The id goes to the backend, never the session.** A task's transcript key is
+     *   derived from its id (src-tauri/src/code_tasks.rs) and that is the whole of why a
+     *   task cannot be aimed at somebody else's words. The switch sends `code_task`.
+     * - **The owner's window only.** A task has no space of its own, so a member's turn
+     *   into one would write into the owner's transcript. The strip is not drawn for
+     *   anybody else, and commands::chat_task refuses it even if it were.
+     */
+    let workInChat = false;
+
+    /* The task the switch is pointed at, or null. Read by the send path and by the history
+       load, so there is one answer to "where is this conversation going" rather than two. */
+    function chatWorkTask() {
+        return workInChat && codeTaskId ? codeTaskId : null;
+    }
+
+    function paintWorkStrip() {
+        const strip = document.getElementById('work-strip');
+        if (!strip) return;
+        const inChat = !window.A1Modes || window.A1Modes.active() === 'conversation';
+        /* `callerState` is null until whoami has answered, and every reader of it treats
+           that as "assume nothing" -- so the strip stays hidden rather than flashing a
+           control that may be about to be refused. */
+        const owner = !!callerState && callerState.kind === 'owner';
+        const open = codeTasks.find(t => t.id === codeTaskId) || null;
+        const show = inChat && owner && !!open;
+        strip.classList.toggle('hidden', !show);
+        if (!show) return;
+        const name = document.getElementById('work-strip-name');
+        if (name) name.textContent = open.title;
+        const box = document.getElementById('work-strip-open');
+        if (box) box.checked = workInChat;
+        const note = document.getElementById('work-strip-note');
+        if (note) {
+            note.textContent = workInChat
+                ? 'What you say here goes into this piece of work, marked Chat.'
+                : 'Off: this is your ordinary conversation.';
+        }
+    }
+
+    function initWorkInChat() {
+        const box = document.getElementById('work-strip-open');
+        if (!box) return;
+        box.checked = false;
+        box.addEventListener('change', async () => {
+            workInChat = box.checked && !!codeTaskId;
+            box.checked = workInChat;
+            paintWorkStrip();
+            /* The conversation on screen changes with the switch, because what is on
+               screen has to be the transcript the next question is going into. Anything
+               else draws one conversation and writes to another. */
+            await loadChatHistory();
+        });
+        /* The task in focus is the backend's, and the Code panel may not have been opened
+           yet -- so the strip reads the list itself rather than waiting for that tab. */
+        loadCodeTasksForStrip();
+    }
+
+    /* The task list, for the strip, without touching the Code panel's transcript.
+       `loadCodeTasks` repaints the whole panel and re-reads its conversation, which is
+       several requests nobody in Chat asked for. */
+    async function loadCodeTasksForStrip() {
+        try {
+            const rows = await codeTasksFetch();
+            codeTasks = rows || [];
+            if (!codeTasks.find(t => t.id === codeTaskId)) {
+                const open = codeTasks.find(t => t.current);
+                codeTaskId = open ? open.id : null;
+            }
+        } catch (e) {
+            /* No list, no strip. A piece of work nobody can name is not one to offer. */
+        }
+        paintWorkStrip();
     }
 
     function switchChatTab(which) {
@@ -6127,7 +6257,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function appendCodeMessage(sender, text, commands, stamp) {
+    function appendCodeMessage(sender, text, commands, stamp, mode = null) {
         if (!codeChatMessages) return null;
         const isUser = sender === 'user';
         const msgDiv = document.createElement('div');
@@ -6136,8 +6266,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const header = document.createElement('div');
         header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         const who = document.createElement('span');
-        who.innerHTML = isUser ? '👤 <strong>OPERATOR</strong>' : '⌨ <strong>AETHER CODE</strong>';
+        /* Who actually said it. A turn said in Chat was answered by the companion on the
+           companion's model, so signing it AETHER CODE would put the coding panel's name
+           on words a different model wrote -- which is the confusion the mode strip above
+           was built to end, repeated inside the transcript. */
+        const saidInChat = mode === 'chat';
+        who.innerHTML = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInChat
+                ? `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`
+                : '⌨ <strong>AETHER CODE</strong>');
         header.appendChild(who);
+        const mark = modeMark(mode);
+        if (mark) who.appendChild(mark);
         const when = document.createElement('span');
         /* When it was said, as the main conversation does (see storedTime). With `new Date()`
            a reopened transcript came back with every message stamped the moment it was
@@ -6959,6 +7100,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const moved = !open || open.id !== codeTaskId;
         codeTaskId = open ? open.id : null;
         paintCodeTaskBar();
+        /* The same list the strip in Chat names its task from, so switching task in the
+           Code panel moves what Chat says it is open on rather than leaving two answers. */
+        paintWorkStrip();
         paintCodeTaskBrief();
         paintCodeTaskMenu();
         paintCodeTaskRail();
@@ -6995,7 +7139,7 @@ document.addEventListener('DOMContentLoaded', () => {
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
             (history || []).forEach(m => {
-                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp);
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp, m.mode);
                 if (msgDiv) attachSources(msgDiv, m.sources);
             });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;
@@ -8873,6 +9017,8 @@ document.addEventListener('DOMContentLoaded', () => {
             document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
             renderWhoami();
             paintWhoHere();
+            /* The work strip is the owner's, so it cannot be drawn until this has answered. */
+            paintWorkStrip();
         })();
         return callerKnown;
     }
@@ -16510,6 +16656,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadChatHistory() {
+        /* Chat is open on a piece of work, so what is on screen is that work's transcript
+           -- every turn of it, Chat's and Code's alike, each with its mark. Read through
+           the same call the Code panel reads it with, so the two cannot show different
+           transcripts for one task. */
+        const work = chatWorkTask();
+        if (work) {
+            await loadWorkTranscript(work);
+            return;
+        }
         try {
             const msgs = IS_TAURI
                 ? await tauriInvoke('get_messages_rust', { limit: 25, sessionId: currentSessionId })
@@ -16530,12 +16685,36 @@ document.addEventListener('DOMContentLoaded', () => {
                     appendMessage(currentAgentName, `Greetings Operator. **${currentAgentName}** online and ready for deployment.`);
                 }
             } else {
-                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp));
+                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp, m.mode));
             }
         } catch (e) {
             console.warn("Could not load messages", e);
         }
         await offerInterruptedTurn();
+    }
+
+    /* One piece of work's transcript, in the chat window.
+       No interrupted-turn offer under it: that notice is about the conversation the
+       companion was in the middle of, and a piece of work is not one of them. */
+    async function loadWorkTranscript(task) {
+        try {
+            const history = IS_TAURI
+                ? await tauriInvoke('code_chat_history_rust', { task })
+                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task)}`)).json();
+            /* The switch may have been turned off, or the task switched, while this was in
+               flight -- in which case what came back is not what the window is showing. */
+            if (chatWorkTask() !== task) return;
+            chatContainer.innerHTML = '';
+            (history || []).forEach(m => {
+                const div = appendMessage(m.sender, m.text, null, m.timestamp, m.mode);
+                if (div) attachSources(div, m.sources);
+            });
+            if (!(history || []).length) {
+                appendMessage(currentAgentName, 'Nothing has been said in this piece of work yet. Ask, and it goes in here.');
+            }
+        } catch (e) {
+            console.warn('Could not load this piece of work', e);
+        }
     }
 
     /* A question that was asked, had tools run for it, and was never answered: the app
@@ -19793,6 +19972,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    /* The strip under the mode strip: which piece of work Chat can be opened on. After
+       initStudio, like the rest of the chat column's furniture; it draws nothing until
+       whoami and the task list have both answered. */
+    initWorkInChat();
     // The window opens in Chat, so the strip has to say what Chat brings before anybody
     // presses anything. Not awaited: a line over the conversation is not worth holding
     // the rest of the start-up for.
