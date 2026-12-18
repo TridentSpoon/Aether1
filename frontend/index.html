@@ -581,6 +581,27 @@
                 <span id="mode-strip-where" class="mode-strip-where hidden"></span>
             </div>
 
+            <!-- The piece of work in focus, and whether Chat is open on it.
+                 Step one of the shared workspace: a Code task is the thing Chat, Code and
+                 Terminal all open, and this is where Chat says which one and lets you put
+                 this conversation into it. With the switch on, what you type here goes into
+                 that task's transcript -- the companion still answering, marked as said in
+                 Chat -- so a Code follow-up can see it. Off at every start, never
+                 remembered: a question landing in a piece of work because a window
+                 yesterday was left switched on is the one thing this must not do.
+                 Drawn in Chat only, and only in the owner's window; a task has no space of
+                 its own, so nobody else's turn may reach one (see commands::chat_task).
+                 js/app.js: initWorkInChat. -->
+            <div id="work-strip" class="work-strip hidden">
+                <span class="work-strip-label">WORK</span>
+                <span id="work-strip-name" class="work-strip-name">&mdash;</span>
+                <label class="work-strip-switch">
+                    <input type="checkbox" id="work-strip-open" class="work-strip-box">
+                    <span>Open in Chat</span>
+                </label>
+                <span id="work-strip-note" class="work-strip-note"></span>
+            </div>
+
             <!-- The bar on a screen that belongs to nobody.
                  A phone is one person's and carries their authority; a screen on a kitchen
                  wall is nobody's in particular, so it is marked shared when it pairs and it

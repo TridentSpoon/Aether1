@@ -24,6 +24,12 @@ pub struct Message {
     pub sender: String,
     pub text: String,
     pub timestamp: String,
+    /// Which mode this turn was taken in, when the surface that stored it said -- `chat`,
+    /// `code`, or `None` for every row written before a transcript could be shared between
+    /// two of them. Read from `messages.metadata`; see `crate::turn_mode` for why it is a
+    /// blob in a column that was already there, and why `None` means "not said" rather than
+    /// defaulting to either answer.
+    pub mode: Option<String>,
 }
 
 /// A question that was asked, had tools run for it, and was never answered. See
@@ -469,9 +475,28 @@ impl MemoryDb {
     }
 
     pub fn add_message(&self, session_id: &str, sender: &str, text: &str) -> rusqlite::Result<()> {
+        self.add_message_in(session_id, sender, text, None)
+    }
+
+    /// A message, with the mode it was said in.
+    ///
+    /// Two surfaces now type into one piece of work (`crate::code_tasks`), so a transcript
+    /// can hold turns from both and a reader has to be able to tell which is which. The
+    /// mode goes in `messages.metadata`, the column that has been in the schema since the
+    /// Python engine and has never been written to -- see `crate::turn_mode`.
+    ///
+    /// `None` stores nothing at all rather than a blob saying nothing, so a row from a
+    /// surface that does not care about modes is byte-for-byte the row it always was.
+    pub fn add_message_in(
+        &self,
+        session_id: &str,
+        sender: &str,
+        text: &str,
+        mode: Option<crate::turn_mode::Mode>,
+    ) -> rusqlite::Result<()> {
         self.connect()?.execute(
-            "INSERT INTO messages (session_id, sender, text) VALUES (?1, ?2, ?3)",
-            params![session_id, sender, text],
+            "INSERT INTO messages (session_id, sender, text, metadata) VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, sender, text, mode.map(|mode| mode.tag())],
         )?;
         Ok(())
     }
@@ -514,15 +539,18 @@ impl MemoryDb {
             |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
         )?;
         let mut stmt = tx.prepare(
-            "SELECT sender, text, timestamp FROM messages \
+            "SELECT sender, text, timestamp, metadata FROM messages \
              WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let mut rows: Vec<Message> = stmt
             .query_map(params![session_id, limit], |row| {
+                let metadata: Option<String> = row.get(3)?;
                 Ok(Message {
                     sender: row.get(0)?,
                     text: row.get(1)?,
                     timestamp: row.get(2)?,
+                    mode: crate::turn_mode::of(metadata.as_deref())
+                        .map(|mode| mode.key().to_string()),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -535,15 +563,18 @@ impl MemoryDb {
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT sender, text, timestamp FROM messages \
+            "SELECT sender, text, timestamp, metadata FROM messages \
              WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let mut rows: Vec<Message> = stmt
             .query_map(params![session_id, limit], |row| {
+                let metadata: Option<String> = row.get(3)?;
                 Ok(Message {
                     sender: row.get(0)?,
                     text: row.get(1)?,
                     timestamp: row.get(2)?,
+                    mode: crate::turn_mode::of(metadata.as_deref())
+                        .map(|mode| mode.key().to_string()),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -583,6 +614,16 @@ impl MemoryDb {
     ///
     /// The owner's list leaves out every key that starts with the sigil rather than every key
     /// that has a member's prefix, so a member added tomorrow is already out of it.
+    ///
+    /// **And every piece of work in AETHER CODE, which is not one of the companion's
+    /// conversations.** The sigil was the only thing this ever excluded, so the coding
+    /// panel's transcripts -- `aether-code` and one key per task under it -- have been in
+    /// the history list beside the operator's chats since the panel was written, named by
+    /// whatever was first asked of a coding model. Nothing could be done with the rows: the
+    /// list is the companion's, so opening one put the coding panel's words in the chat
+    /// window under the companion's name. A piece of work has its own list, its own panel
+    /// and its own switch menu; this list is not a second place to find it. Found while
+    /// wiring Chat into a task, which is what made the two transcripts one.
     pub fn list_sessions_in(
         &self,
         prefix: Option<&str>,
@@ -602,10 +643,17 @@ impl MemoryDb {
              LEFT JOIN sessions s ON s.id = m.session_id \
              WHERE CASE WHEN ?2 IS NULL THEN substr(m.session_id, 1, 1) <> '@' \
                         ELSE substr(m.session_id, 1, length(?2)) = ?2 END \
+               AND m.session_id <> ?3 \
+               AND m.session_id NOT LIKE ?4 ESCAPE '\\' \
              GROUP BY m.session_id \
              ORDER BY MAX(m.id) DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit, prefix], |row| {
+        // The coding panel's own keys, named from the one constant that mints them rather
+        // than written out here, so renaming the session renames what is excluded with it.
+        // `main` is stored under the bare id and every other task under `<id>-<task>`.
+        let code_session = crate::code_chat::SESSION_ID;
+        let code_tasks = format!("{}-%", code_session.replace('_', "\\_"));
+        let rows = stmt.query_map(params![limit, prefix, code_session, code_tasks], |row| {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let first: Option<String> = row.get(5)?;
@@ -1315,14 +1363,17 @@ impl MemoryDb {
     pub fn last_user_message(&self, session_id: &str) -> rusqlite::Result<Option<Message>> {
         self.connect()?
             .query_row(
-                "SELECT sender, text, timestamp FROM messages \
+                "SELECT sender, text, timestamp, metadata FROM messages \
                  WHERE session_id = ?1 AND sender = 'user' ORDER BY id DESC LIMIT 1",
                 params![session_id],
                 |row| {
+                    let metadata: Option<String> = row.get(3)?;
                     Ok(Message {
                         sender: row.get(0)?,
                         text: row.get(1)?,
                         timestamp: row.get(2)?,
+                        mode: crate::turn_mode::of(metadata.as_deref())
+                            .map(|mode| mode.key().to_string()),
                     })
                 },
             )
@@ -2032,6 +2083,68 @@ mod tests {
             db.get_messages("c2", 50).unwrap().is_empty(),
             "a conversation asked to be gone leaves no transcript behind"
         );
+    }
+
+    /// **A piece of work in AETHER CODE is not one of the companion's conversations.**
+    ///
+    /// Found while wiring Chat into a task, and it was already true before that: the owner's
+    /// list excluded the member sigil and nothing else, so the coding panel's transcripts
+    /// -- `aether-code` and one key per task under it -- have been in the history list
+    /// beside the operator's chats since the panel was written, titled by whatever was first
+    /// asked of a coding model. Opening one put a coding conversation in the chat window
+    /// under the companion's name.
+    #[test]
+    fn the_coding_panels_transcripts_are_not_in_the_conversation_list() {
+        let db = temp_db("sessions_code");
+        db.add_message("default", "user", "how do I mount a drive")
+            .unwrap();
+        db.add_message(crate::code_chat::SESSION_ID, "user", "why is the build red")
+            .unwrap();
+        db.add_message(
+            &format!("{}-t19ab", crate::code_chat::SESSION_ID),
+            "user",
+            "fix the failing test",
+        )
+        .unwrap();
+
+        let rows = db.list_sessions(50).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["default"],
+            "only the companion's own conversation is listed"
+        );
+        // And the words are still there: this is a list that leaves them out, not a delete.
+        assert_eq!(
+            db.get_messages(crate::code_chat::SESSION_ID, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The mode a turn was said in survives the round trip, and a turn stored without one
+    /// comes back without one. The second half is the half that matters: every row written
+    /// before today is untagged, and reading those as either mode would put a confident mark
+    /// on something nobody recorded.
+    #[test]
+    fn a_turn_remembers_which_mode_it_was_said_in() {
+        let db = temp_db("messages_mode");
+        db.add_message_in(
+            "w",
+            "user",
+            "why is it red",
+            Some(crate::turn_mode::Mode::Chat),
+        )
+        .unwrap();
+        db.add_message_in("w", "agent", "line 9", Some(crate::turn_mode::Mode::Code))
+            .unwrap();
+        db.add_message("w", "user", "said before modes existed")
+            .unwrap();
+
+        let rows = db.get_messages("w", 50).unwrap();
+        assert_eq!(rows[0].mode.as_deref(), Some("chat"));
+        assert_eq!(rows[1].mode.as_deref(), Some("code"));
+        assert_eq!(rows[2].mode, None, "untagged is untagged, not a default");
     }
 
     #[test]

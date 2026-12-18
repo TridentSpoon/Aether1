@@ -606,11 +606,7 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
             let session = task.session();
             let messages = db.get_messages(&session, 200).unwrap_or_default();
             let named = !task.title.trim().is_empty();
-            let title = if named {
-                task.title.trim().to_string()
-            } else {
-                fallback_title(&messages)
-            };
+            let title = name_of(&task, &messages);
             Listed {
                 id: task.id.clone(),
                 title,
@@ -646,6 +642,24 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
             .then_with(|| b.id.cmp(&a.id))
     });
     rows
+}
+
+/// What to call one task, for a caller that has the task and not the whole list.
+///
+/// The same rule the list uses and not a second one: the operator's own name for it, or the
+/// first thing asked in it. Two answers to "what is this task called" is how a chip and a
+/// menu row come to disagree about the same piece of work.
+pub fn titled(task: &Task, db: &MemoryDb) -> String {
+    let messages = db.get_messages(&task.session(), 200).unwrap_or_default();
+    name_of(task, &messages)
+}
+
+fn name_of(task: &Task, messages: &[crate::llm::Message]) -> String {
+    if task.title.trim().is_empty() {
+        fallback_title(messages)
+    } else {
+        task.title.trim().to_string()
+    }
 }
 
 /// What to call a task nobody has named: the first thing asked in it.

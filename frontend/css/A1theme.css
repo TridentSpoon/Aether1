@@ -2326,6 +2326,82 @@ select,
     opacity: 0.85;
 }
 
+/* ---- the piece of work Chat is open on ---------------------------------------------
+ *
+ * A second quiet line under the mode strip, in Chat only. It names the Code task in focus
+ * and carries the one control on either strip: the switch that puts this conversation into
+ * that task. Built from the same variables as the strip above it so the two read as one
+ * block, and parted from it by nothing but the switch -- which is the honest signal, since
+ * this line is the only one of the two that can change where a question goes.
+ */
+.work-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.9rem;
+    padding: 0.3rem 0.75rem;
+    border-bottom: 1px solid var(--border-neon);
+    background: var(--tint-main);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    line-height: 1.5;
+    color: var(--text-dim);
+}
+
+.work-strip-label {
+    color: var(--text-accent);
+    font-weight: 600;
+    letter-spacing: 0.14em;
+}
+
+.work-strip-name {
+    color: var(--text-main);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 45%;
+}
+
+.work-strip-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: pointer;
+    color: var(--text-dim);
+}
+
+.work-strip-switch:hover {
+    color: var(--text-accent);
+}
+
+.work-strip-box {
+    accent-color: var(--text-accent);
+    cursor: pointer;
+}
+
+.work-strip-note {
+    opacity: 0.85;
+}
+
+/* ---- which mode a turn was said in -------------------------------------------------
+ *
+ * One transcript per piece of work holds turns from Chat and from Code, so each turn says
+ * which it was. A mark beside the name and not a colour: the two surfaces already differ
+ * by avatar, by model and by what the reply may do, and a reader scrolling back needs the
+ * word rather than a convention to remember.
+ */
+.turn-mark {
+    margin-left: 0.4rem;
+    padding: 0 0.3rem;
+    border: 1px solid var(--border-neon);
+    border-radius: 0.2rem;
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    opacity: 0.9;
+}
+
 /* The seam between talking and looking. */
 .chat-tab-rule {
     flex: 0 0 auto;
