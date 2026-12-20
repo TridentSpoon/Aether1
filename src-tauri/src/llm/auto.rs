@@ -56,6 +56,15 @@ pub const JUDGE_SETTING: &str = "auto_router_judge";
 /// would rather have the old behaviour.
 pub const SURENESS_SETTING: &str = "auto_router_sureness";
 
+/// Whether Auto may tell a thinking model not to think about a straightforward question.
+///
+/// On by default, because it is the one thing in this module that costs nothing and can
+/// only shorten a wait: ZEROTH's 8 GB comparison had a thinking model spend 17.59 seconds
+/// and over two thousand tokens on a question another answered correctly in one second
+/// with twenty-five, and the judgment that tells those apart is already made in front of
+/// every reply. Off is for somebody who would rather their model always think.
+pub const DIRECT_SETTING: &str = "auto_router_direct";
+
 /// The share of the probability mass a chosen value has to hold, as a percentage, before
 /// the field it decides is acted on.
 ///
@@ -637,6 +646,14 @@ pub struct Routed {
     pub model: String,
     /// Whether the tools go on the request this turn.
     pub tools: bool,
+    /// Whether this turn goes out asking for a direct answer rather than a think-it-over.
+    ///
+    /// Only ever true where the operator's own setting had thinking on, so applying it can
+    /// only shorten a wait and never add one. A model whose server says it cannot think
+    /// was never going to; for that one the field changes nothing, which is why the line
+    /// below says what Auto asked for rather than what the model would otherwise have
+    /// done.
+    pub direct: bool,
     /// The one line the operator sees. Written to be read, not matched on.
     pub why: String,
 }
@@ -655,6 +672,14 @@ pub struct Reach {
     /// Whether the two web tools would actually run: the Search chip and local-only mode.
     /// It changes only what the operator is told, never which tools go on the request.
     pub web: bool,
+    /// Whether the model would be asked to think at all, as the operator's reasoning
+    /// setting leaves it, and whether this install lets Auto decide that per question.
+    ///
+    /// Here for the same reason the other two are: Auto may narrow it and never widen it.
+    /// An install with reasoning off does not acquire it because a judgment said the
+    /// question was hard, and an install that has turned `DIRECT_SETTING` off is not
+    /// quietly given the behaviour back.
+    pub thinking: bool,
 }
 
 /// The whole of the decision, as a pure function of the verdict and what is available.
@@ -693,6 +718,17 @@ pub fn decide(
     an unsure field is the behaviour of the install without a router at all. */
     let tools = reach.tools && (verdict.needs_fresh_facts || !sure.needs_fresh_facts);
 
+    /* The judgment in front of every reply already knows whether this needs working
+    through, and until now nothing used it for the one thing it most obviously answers.
+    Thinking is a single setting read once per turn, so a model that reasons reasons about
+    everything -- including "has the meeting moved?", which it can answer in one line.
+
+    Only on a *sure* simple, and the direction is the reason. An unsure "simple" that is
+    really hard costs a worse answer, which nobody can see; a hard question left to think
+    costs a wait, which everybody can. So the unsure case does what the install does
+    without a router, exactly as the tools line above does. */
+    let direct = reach.thinking && verdict.difficulty == Difficulty::Simple && sure.difficulty;
+
     // The cloud is for the two cases where a frontier model is visibly better and a 7B
     // visibly struggles. Everything else stays on this machine, which is the default this
     // whole project is built around.
@@ -719,6 +755,7 @@ pub fn decide(
                 provider: available.local_provider,
                 model: local_base.unwrap_or_default().to_string(),
                 tools,
+                direct,
                 why: match clears_in {
                     Some(seconds) => format!(
                         "Auto kept this on your machine -- it would have used {}, but that \
@@ -750,6 +787,7 @@ pub fn decide(
                 provider: cloud.provider,
                 model: cloud.model.to_string(),
                 tools,
+                direct,
                 why: format!(
                     "Auto sent this to {} -- it reads as {subject} worth a larger model.",
                     // The name, not the settings key. `Display` for a provider is its key,
@@ -770,6 +808,7 @@ pub fn decide(
             provider: available.local_provider,
             model: local_base.unwrap_or_default().to_string(),
             tools,
+            direct,
             // Which of the two reasons it is, because they need different things done
             // about them -- one is a setting, the other is a key.
             why: if available.local_only {
@@ -791,6 +830,7 @@ pub fn decide(
         provider: available.local_provider,
         model: local_base.unwrap_or_default().to_string(),
         tools,
+        direct,
         why: match (tools, reach.web) {
             /* Said before the two confident lines below, because a line claiming the
             question "needs something looked up" would be claiming the very thing the judge
@@ -816,6 +856,24 @@ pub fn decide(
                 .to_string(),
             _ => "Auto answered this on your machine.".to_string(),
         },
+    })
+    .map(|routed| {
+        if !routed.direct {
+            return routed;
+        }
+        /* Said, because this line is the whole of what the operator can check Auto by,
+        and because a model that usually shows its working and suddenly does not would
+        otherwise look like a fault. Worded as what Auto asked for rather than as what the
+        model would have done, which is the only form that stays true for a model whose
+        server says it cannot think anyway. */
+        Routed {
+            why: format!(
+                "{} It asked for a direct answer rather than a think-it-over -- that one \
+                 reads as straightforward.",
+                routed.why
+            ),
+            ..routed
+        }
     })
 }
 
@@ -1059,6 +1117,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1078,6 +1137,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1110,6 +1170,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             Some("qwen3:8b"),
         )
@@ -1133,6 +1194,7 @@ mod tests {
             Reach {
                 tools: false,
                 web: false,
+                thinking: true,
             },
             Some("qwen3:8b"),
         )
@@ -1160,6 +1222,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1184,6 +1247,7 @@ mod tests {
                 Reach {
                     tools: true,
                     web: true,
+                    thinking: true,
                 },
                 None,
             ),
@@ -1202,12 +1266,136 @@ mod tests {
             Reach {
                 tools: false,
                 web: false,
+                thinking: true,
             },
             None,
         )
         .expect("something to route to");
         assert_eq!(routed.provider, Provider::Ollama);
-        assert_eq!(routed.why, "Auto answered this on your machine.");
+        /* What this test is about is the absence of the spent-key sentence, not the whole
+        line: a simple question was never going to the cloud, so nothing about an
+        allowance is news. Asserted as a prefix and an absence rather than as equality,
+        because the line also carries whatever else Auto did with the turn. */
+        assert!(
+            routed
+                .why
+                .starts_with("Auto answered this on your machine."),
+            "{}",
+            routed.why
+        );
+        assert!(
+            !routed.why.contains("allowance") && !routed.why.contains("Anthropic"),
+            "a question that was never going to the cloud says nothing about the key: {}",
+            routed.why
+        );
+    }
+
+    /// The whole point of the change, with ZEROTH's two models behind it: the judgment
+    /// that is already made in front of every reply decides whether the model is asked to
+    /// work the question through.
+    #[test]
+    fn a_straightforward_question_is_asked_for_a_direct_answer() {
+        let routed = decide(
+            verdict(Difficulty::Simple, false, false),
+            &both(),
+            Provider::Anthropic,
+            Reach {
+                tools: true,
+                web: true,
+                thinking: true,
+            },
+            None,
+        )
+        .expect("something to route to");
+        assert!(routed.direct);
+        assert!(
+            routed.why.contains("direct answer"),
+            "the operator is told, or they cannot check it: {}",
+            routed.why
+        );
+    }
+
+    /// A hard question is left to think, and the line says nothing about it. Auto only
+    /// ever takes thinking away here; adding it is not this module's to do.
+    #[test]
+    fn a_hard_question_is_left_to_think() {
+        let routed = decide(
+            verdict(Difficulty::Hard, false, false),
+            &both(),
+            Provider::Anthropic,
+            Reach {
+                tools: true,
+                web: true,
+                thinking: true,
+            },
+            None,
+        )
+        .expect("something to route to");
+        assert!(!routed.direct);
+        assert!(!routed.why.contains("direct answer"), "{}", routed.why);
+    }
+
+    /// The direction that matters. An unsure "simple" that is really hard costs a worse
+    /// answer, which nobody can see; a hard question left to think costs a wait, which
+    /// everybody can. So an unsure judge leaves the install doing what it does without a
+    /// router, exactly as the tools line does.
+    #[test]
+    fn an_unsure_simple_is_left_to_think() {
+        let unsure = Sureness {
+            difficulty: false,
+            ..Sureness::EVERYTHING
+        };
+        let routed = decide(
+            verdict(Difficulty::Simple, false, false),
+            &both(),
+            Provider::Anthropic,
+            Reach {
+                tools: true,
+                web: true,
+                thinking: true,
+            },
+            None,
+        );
+        assert!(routed.expect("something to route to").direct);
+
+        let routed = super::decide(
+            verdict(Difficulty::Simple, false, false),
+            unsure,
+            &both(),
+            Provider::Anthropic,
+            Reach {
+                tools: true,
+                web: true,
+                thinking: true,
+            },
+            None,
+        )
+        .expect("something to route to");
+        assert!(
+            !routed.direct,
+            "a coin flip is not a reason to take thinking away"
+        );
+    }
+
+    /// Narrowing only. An install with reasoning switched off, or one that has turned the
+    /// behaviour off, is not handed anything by the router -- and the line does not claim
+    /// Auto did something it did not.
+    #[test]
+    fn nothing_is_claimed_where_there_was_no_thinking_to_take_away() {
+        let routed = decide(
+            verdict(Difficulty::Simple, false, false),
+            &both(),
+            Provider::Anthropic,
+            Reach {
+                tools: true,
+                web: true,
+                thinking: false,
+            },
+            None,
+        )
+        .expect("something to route to");
+        assert!(!routed.direct);
+        assert!(!routed.why.contains("direct answer"), "{}", routed.why);
     }
 
     #[test]
@@ -1318,6 +1506,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1341,6 +1530,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1364,6 +1554,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1381,6 +1572,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1402,6 +1594,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: false,
+                thinking: true,
             },
             None,
         )
@@ -1424,6 +1617,7 @@ mod tests {
                 Reach {
                     tools: false,
                     web: true,
+                    thinking: true,
                 },
                 None,
             )
@@ -1452,7 +1646,8 @@ mod tests {
                     Provider::Anthropic,
                     Reach {
                         tools: true,
-                        web: true
+                        web: true,
+                        thinking: true,
                     },
                     None,
                 )
@@ -1794,6 +1989,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )
@@ -1827,6 +2023,7 @@ mod tests {
             Reach {
                 tools: false,
                 web: false,
+                thinking: true,
             },
             None,
         )
@@ -1854,6 +2051,7 @@ mod tests {
             Reach {
                 tools: true,
                 web: true,
+                thinking: true,
             },
             None,
         )

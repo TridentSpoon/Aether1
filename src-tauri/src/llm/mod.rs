@@ -1047,6 +1047,12 @@ impl LlmEngine {
         tools go on the request -- the local ones still answer a question about this
         machine, which is most of what `needs_fresh_facts` means here. */
         let web = crate::tools::web_tools_enabled(&self.db) && !config.local_only;
+        /* Whether there is any thinking for Auto to take away: the operator's reasoning
+        setting is not Off, and this install has not turned the behaviour off. Asked here
+        and passed in for the same reason as the other two -- the router may narrow what
+        the operator's switches leave, never widen it. */
+        let thinking = config.reasoning != providers::Reasoning::Off
+            && self.db.get_setting_bool(auto::DIRECT_SETTING, true);
         match auto::route(
             &self.db,
             &config.persona,
@@ -1054,11 +1060,22 @@ impl LlmEngine {
             &config.model_name,
             &config.endpoint,
             prompt,
-            auto::Reach { tools, web },
+            auto::Reach {
+                tools,
+                web,
+                thinking,
+            },
         ) {
             Ok(routed) => {
                 let model = (!routed.model.is_empty()).then_some(routed.model.as_str());
-                let config = self.load_config_as(Some(routed.provider), model);
+                let mut config = self.load_config_as(Some(routed.provider), model);
+                /* Narrowing only. `Reasoning::Off` is the least this can be, and
+                `routed.direct` is already false wherever the operator's own setting was
+                Off -- so this turns thinking down for one question and can never turn it
+                up for any. The next turn reads the setting again. */
+                if routed.direct {
+                    config.reasoning = providers::Reasoning::Off;
+                }
                 (config, Some(routed))
             }
             Err(why) => {
