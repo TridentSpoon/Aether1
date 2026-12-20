@@ -18,8 +18,16 @@ use super::{truncate, Outcome, Tool, ToolContext};
 /// A file this size is not something a chat message should be rewriting.
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
 /// Long enough for a build or an update, short enough that a hung command doesn't wedge
-/// the companion forever.
+/// the companion forever. The default; a call may ask for longer, up to `MAX_COMMAND_TIMEOUT`.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest a call may ask to wait.
+///
+/// A fixed 120 seconds was the whole story until now, and it is the wrong number twice over:
+/// a `du` over a large disk wants more, and a command expected to answer at once should not
+/// hold the companion for two minutes before anyone hears that it hung. So the caller says,
+/// and this is the ceiling on what it may say -- an hour, which is a long build and not a
+/// process left running for the afternoon.
+const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -338,6 +346,68 @@ pub fn command_allowlist(db: &crate::llm::MemoryDb) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The shell line a call asked for, if it asked for one. Blank is not a request.
+fn script_of(args: &Value) -> Option<&str> {
+    args.get("script")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+/// How long this call may wait, which the caller now decides.
+fn timeout_of(args: &Value) -> Result<Duration, String> {
+    let Some(raw) = args.get("timeout_s") else {
+        return Ok(COMMAND_TIMEOUT);
+    };
+    if raw.is_null() {
+        return Ok(COMMAND_TIMEOUT);
+    }
+    let Some(secs) = raw.as_u64() else {
+        return Err(format!(
+            "timeout_s must be a whole number of seconds, got {}",
+            truncate(&raw.to_string(), 80)
+        ));
+    };
+    if secs == 0 || secs > MAX_COMMAND_TIMEOUT.as_secs() {
+        return Err(format!(
+            "timeout_s must be between 1 and {} seconds, got {secs}",
+            MAX_COMMAND_TIMEOUT.as_secs()
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// A folder of this command's own, the only writable thing in its box, removed after.
+///
+/// Not the project folder, and not `$HOME`: a shell line the companion runs is not about a
+/// code project -- the operator may not have one set at all -- and requiring one in order to
+/// count the files in a directory would be a setting standing in for a boundary.
+struct OwnFolder(std::path::PathBuf);
+
+impl OwnFolder {
+    fn make() -> Result<OwnFolder, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "aether1-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot make a folder for this command to work in: {e}"))?;
+        Ok(OwnFolder(dir))
+    }
+}
+
+impl Drop for OwnFolder {
+    fn drop(&mut self) {
+        // Best effort: a folder left behind is untidy, and failing the command the operator
+        // asked for because the tidying failed would be worse.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct RunCommand;
 
 impl Tool for RunCommand {
@@ -346,21 +416,29 @@ impl Tool for RunCommand {
     }
 
     fn description(&self) -> &'static str {
-        "Run a program the operator has explicitly allowed, with arguments. Requires approval every time. There is no shell: arguments are passed to the program directly, so pipes, redirects and globs do not work. Cannot be undone."
+        "Run something, one of two ways. `script` is a shell line run inside the sandbox, where pipes, redirects, globs and tools like awk, jq and python3 work: use it to compute, convert and process text. It has the system's programs and a temporary folder of its own to write, no network, and none of the operator's files, so it cannot read or change their data and needs no approval. `program` plus `args` runs one program off the operator's allowlist on the machine itself, with no shell, and is proposed to them every time: use it for anything about this machine -- its disks, memory, hardware or processes -- because inside the box those questions answer about the box. Give one or the other. Set timeout_s if the default 120 seconds is wrong. Cannot be undone."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "program": {"type": "string", "description": "Program name, which must be on the operator's allowlist."},
+                "script": {
+                    "type": "string",
+                    "description": "A shell line, run by `sh -lc` inside the sandbox. It starts in an empty folder of its own and cannot see the operator's files, so pass the data in the line itself. Not for questions about this machine -- inside the box those answer about the box."
+                },
+                "program": {"type": "string", "description": "Program name, which must be on the operator's allowlist. Runs on the machine itself, with no shell."},
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Arguments, one per element. Not a shell command line."
+                    "description": "Arguments for `program`, one per element. Not a shell command line."
+                },
+                "timeout_s": {
+                    "type": "integer",
+                    "description": "Seconds to wait before the command is stopped. Default 120, at most 3600."
                 }
             },
-            "required": ["program"]
+            "required": []
         })
     }
 
@@ -372,11 +450,44 @@ impl Tool for RunCommand {
     /// tool and is really a decision about every program on the allowlist, with any
     /// arguments, from then on -- which is the whole of the permission the allowlist was
     /// there to hand out one call at a time.
+    ///
+    /// Unchanged by the sandbox below, and deliberately: the standing answer still cannot be
+    /// given for the tool as a whole, because the tool still has an unconfined door. What
+    /// the box earns is a narrower answer, per call, in `pre_approved`.
     fn always_allowable(&self) -> bool {
         false
     }
 
+    /// A confined call is not put to the operator, because the box is the control.
+    ///
+    /// **This is the whole argument of the change, so it is worth stating plainly.** A card
+    /// per call is the right price for the unconfined door: `run_command` names a program on
+    /// the operator's own list and runs it on their machine, and only they can judge the
+    /// arguments. It is the wrong price for a shell inside a box that has no network, no
+    /// route to their home directory, and one temporary folder of its own to write -- there
+    /// the question "may this run?" has already been answered by the kernel, and asking it
+    /// again teaches the operator to approve without reading, which is worse than not asking.
+    ///
+    /// Three conditions, and all of them are about the box rather than the command: there is
+    /// a `script` to run, this machine really confines, and local-only mode is not relying on
+    /// a network cut this machine cannot make. Every one of them is re-checked in `call`
+    /// before anything runs, so a `true` here is never the only thing standing.
+    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> bool {
+        if script_of(args).is_none() {
+            return false;
+        }
+        let sandbox = crate::code_sandbox::detect();
+        sandbox.confines()
+            && crate::code_sandbox::local_only_blocks_running(ctx.db, &sandbox).is_none()
+    }
+
+    /// What the operator is shown when a call *is* put to them, which after this change is
+    /// the unconfined door. A script still gets a line, because a refusal names the call and
+    /// the action log keeps every one of them.
     fn preview(&self, args: &Value) -> String {
+        if let Some(script) = script_of(args) {
+            return format!("Run in the sandbox: {script}");
+        }
         let program = args.get("program").and_then(Value::as_str).unwrap_or("?");
         let argv: Vec<String> = args
             .get("args")
@@ -392,7 +503,64 @@ impl Tool for RunCommand {
             .to_string()
     }
 
+    /// Both doors at once, or neither, is a malformed request rather than a decision to
+    /// make, so it is answered to the model and never shown to the operator.
+    fn check(&self, args: &Value) -> Result<(), String> {
+        let script = script_of(args).is_some();
+        let program = args
+            .get("program")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.trim().is_empty());
+        match (script, program) {
+            (true, true) => Err(
+                "give either script or program, not both: a shell line runs \
+                                 inside the sandbox and a program runs on the machine, and \
+                                 they are not the same request"
+                    .to_string(),
+            ),
+            (false, false) => Err("run_command needs either a shell line -- \
+                                   {\"script\": \"ls -la | head\"} -- or a program off the \
+                                   operator's allowlist: {\"program\": \"uname\", \
+                                   \"args\": [\"-a\"]}"
+                .to_string()),
+            _ => {
+                timeout_of(args)?;
+                // A script with no box to run in is refused here rather than in `call`,
+                // because `check` answers the model and `call` is reached only after the
+                // operator has been shown a card. **Driven, by hiding `bwrap` and asking for
+                // a shell line:** the call was proposed, the operator was asked to approve
+                // something that `script_box` would then refuse, and the model was told to
+                // wait for an approval that could never make it run. Failing safe is not the
+                // same as failing honestly.
+                if script {
+                    let sandbox = crate::code_sandbox::detect();
+                    if !sandbox.confines() {
+                        return Err(format!(
+                            "{} A shell line has no boundary to be inside here; name a \
+                             program from the operator's allowlist instead.",
+                            crate::code_sandbox::unconfined_refusal(&sandbox)
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let timeout = timeout_of(args)?;
+        // The confined door, taken first so the unconfined rules below are never reached by
+        // a call that asked for a box.
+        if let Some(script) = script_of(args) {
+            let folder = OwnFolder::make()?;
+            let command = script_box(ctx, script, &folder.0)?;
+            // `folder` is held until the report is built: dropping it earlier would take the
+            // command's own directory out from under it mid-run.
+            let report = spawn_and_report(command, "the script", timeout);
+            drop(folder);
+            return report.map(Outcome::text);
+        }
+
         let program = string_arg(args, "program")?;
 
         // The name must match the allowlist exactly -- no paths, so a program cannot be
@@ -426,14 +594,31 @@ impl Tool for RunCommand {
             })
             .unwrap_or_default();
 
-        let mut child = crate::paths::quiet_command(&binary)
-            .args(&argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start {program}: {e}"))?;
+        let mut command = crate::paths::quiet_command(&binary);
+        command.args(&argv);
+        spawn_and_report(command, program, timeout).map(Outcome::text)
+    }
+}
 
+/// Start a command, read both pipes while it runs, stop it if it outstays its welcome, and
+/// say what happened.
+///
+/// Shared by both of `run_command`'s doors. `label` is what the report and any refusal call
+/// it -- the program's name for an argv, "the script" for a shell line -- because "bwrap
+/// exited 1" would name the box rather than the thing the operator asked about.
+fn spawn_and_report(
+    mut command: std::process::Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start {label}: {e}"))?;
+
+    {
         /* Both pipes are drained on their own threads while the child runs. Reading them
         only after it exited meant a program that printed more than a pipe holds -- about
         64 KB, which `ps -ef` on a desktop exceeds -- blocked on its own output, never
@@ -475,17 +660,17 @@ impl Tool for RunCommand {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() > COMMAND_TIMEOUT => {
+                Ok(None) if started.elapsed() > timeout => {
                     let _ = child.kill();
                     // Reaped, so a stopped command does not stay behind as a zombie.
                     let _ = child.wait();
                     return Err(format!(
-                        "{program} was still running after {}s and was stopped",
-                        COMMAND_TIMEOUT.as_secs()
+                        "{label} was still running after {}s and was stopped",
+                        timeout.as_secs()
                     ));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => return Err(format!("cannot wait for {program}: {e}")),
+                Err(e) => return Err(format!("cannot wait for {label}: {e}")),
             }
         };
 
@@ -499,7 +684,7 @@ impl Tool for RunCommand {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "killed by signal".to_string());
 
-        let mut report = format!("{program} exited {code}");
+        let mut report = format!("{label} exited {code}");
         if !stdout.trim().is_empty() {
             report.push_str(&format!("\nstdout:\n{}", stdout.trim_end()));
         }
@@ -509,8 +694,67 @@ impl Tool for RunCommand {
 
         // Deliberately not reversible: there is no general way to undo an arbitrary
         // program, and pretending otherwise would be worse than saying so.
-        Ok(Outcome::text(report))
+        Ok(report)
     }
+}
+
+/// The box a `script` runs in, or the reason there is none.
+///
+/// **The refusal is the important half.** Without a sandbox there is nothing for a shell to
+/// be inside, so there is no shell -- it is not quietly downgraded to running on the machine,
+/// which is the one outcome that would make the no-approval rule above a lie. The operator's
+/// `run-unconfined` switch deliberately does not buy this back either: that switch buys one
+/// program at a time off their own list, which is what `program` already is.
+///
+/// The box itself: the directories a program needs in order to run at all, one folder of its
+/// own to write, no network, no model socket, no engine state, no scratch space, and a
+/// cleared environment -- `code_sandbox` is the single place all of that is decided and this
+/// only chooses among what it offers.
+///
+/// **`system_only` is true, and the first cut of this had it false.** False is the Code
+/// panel's box: `--ro-bind / /`, the whole machine readable, with `$HOME` hidden behind a
+/// tmpfs. That is right there, where the operator pointed the thing at their own project on
+/// purpose. It is wrong here, and driving it showed why: a script asked for `ls /home/user`
+/// and was handed the listing, because the tmpfs covers the home directory AETHER1 itself is
+/// running under and nothing else -- the same fault #329 found with a connector, written down
+/// in `Access::system_only` as "read-only is not the same as out of reach, and a tool that
+/// reads a file can also report what it read". A shell line the companion composes has no
+/// mandate over the operator's files; a model that can be steered by a web page should not be
+/// able to read `/var`, `/srv` or another account and say what it found.
+///
+/// That choice is also what pays for `pre_approved`. A box with none of the operator's data
+/// and no way out is a thing the kernel can be trusted to hold, so asking per call adds
+/// nothing. A wider box would be more useful -- and would have to be proposed every time.
+fn script_box(
+    ctx: &ToolContext,
+    script: &str,
+    folder: &std::path::Path,
+) -> Result<std::process::Command, String> {
+    let sandbox = crate::code_sandbox::detect();
+    if !sandbox.confines() {
+        return Err(format!(
+            "{} A shell line has no boundary to be inside here; name a program from the \
+             operator's allowlist instead.",
+            crate::code_sandbox::unconfined_refusal(&sandbox)
+        ));
+    }
+    // Local-only mode promises a turn does not leave the machine. The box below is given no
+    // network at all, so on a machine that can cut one this is already true; reaching this
+    // line means the machine cannot, and then the promise is the thing that fails, not the
+    // command. Same order as `code_workspace::run`, for the same reason.
+    if let Some(refusal) = crate::code_sandbox::local_only_blocks_running(ctx.db, &sandbox) {
+        return Err(refusal);
+    }
+    let access = crate::code_sandbox::Access::system_only(true);
+    Ok(crate::code_sandbox::command(
+        &sandbox,
+        "/bin/sh",
+        &["-lc".to_string(), script.to_string()],
+        folder,
+        folder,
+        &crate::code_sandbox::Bridges::net_only(crate::code_sandbox::Net::None),
+        &access,
+    ))
 }
 
 #[cfg(test)]
@@ -609,6 +853,100 @@ mod tests {
 
     // These tools write to real paths, and the guard resolves against $HOME.
     use crate::tools::fs_guard::with_home;
+
+    /// The properties that pay for not asking the operator, read straight off the argument
+    /// list rather than from a machine that may have no bubblewrap. If one of these stops
+    /// being true, `pre_approved` is a promise the box no longer keeps.
+    #[test]
+    fn a_scripts_box_has_no_network_and_none_of_the_operators_files() {
+        let folder = std::path::Path::new("/run-here");
+        let args = crate::code_sandbox::bwrap_args(
+            "/bin/sh",
+            &["-lc".to_string(), "echo hi".to_string()],
+            folder,
+            folder,
+            &crate::code_sandbox::Bridges::net_only(crate::code_sandbox::Net::None),
+            &crate::code_sandbox::Access::system_only(true),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("--unshare-net"), "no way out: {joined}");
+        assert!(
+            !joined.contains("--ro-bind / /"),
+            "the whole disk must not be readable -- that is the Code panel's box, not this \
+             one: {joined}"
+        );
+        assert!(
+            !joined.contains("/home"),
+            "nothing of the operator's is bound in: {joined}"
+        );
+        assert!(
+            joined.contains("--bind /run-here /run-here"),
+            "one folder of its own, writable: {joined}"
+        );
+        assert!(
+            args.ends_with(&[
+                "/bin/sh".to_string(),
+                "-lc".to_string(),
+                "echo hi".to_string()
+            ]),
+            "a shell line, not an argv: {joined}"
+        );
+    }
+
+    /// Two doors with opposite rules under one name, so a call that asks for both is a
+    /// request nobody can honour. Answered to the model: the operator is never shown a card
+    /// for a call that was never coherent.
+    #[test]
+    fn asking_for_both_doors_at_once_is_refused_to_the_model() {
+        let both = RunCommand.check(&json!({"script": "echo a", "program": "uname"}));
+        assert!(both.is_err(), "{both:?}");
+        assert!(both.unwrap_err().contains("not both"));
+
+        let neither = RunCommand.check(&json!({}));
+        assert!(neither.is_err(), "{neither:?}");
+        // The refusal has to show the shape of both doors, or the model's next attempt is a
+        // guess at the one it got wrong.
+        let text = neither.unwrap_err();
+        assert!(text.contains("script"), "{text}");
+        assert!(text.contains("program"), "{text}");
+    }
+
+    /// The caller picks the timeout, within a range. An hour is a long build; a day is a
+    /// process left running, which is not what a tool call is for.
+    #[test]
+    fn the_caller_sets_the_timeout_and_cannot_set_a_silly_one() {
+        assert_eq!(timeout_of(&json!({})).unwrap(), COMMAND_TIMEOUT);
+        assert_eq!(
+            timeout_of(&json!({"timeout_s": 5})).unwrap(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            timeout_of(&json!({"timeout_s": MAX_COMMAND_TIMEOUT.as_secs()})).unwrap(),
+            MAX_COMMAND_TIMEOUT
+        );
+        for silly in [json!(0), json!(86_400), json!("ten"), json!(-5)] {
+            assert!(
+                timeout_of(&json!({"timeout_s": silly})).is_err(),
+                "{silly} should be refused"
+            );
+        }
+    }
+
+    /// The unconfined door is untouched by all of this: still the allowlist, still a card
+    /// every time. The change adds a second door; it does not widen the first.
+    #[test]
+    fn the_program_door_still_cannot_be_pre_approved() {
+        let (db, _dir) = fixture("program_door");
+        assert!(
+            !RunCommand.always_allowable(),
+            "a standing yes to the tool as a whole is still not on offer"
+        );
+        let ctx = ToolContext::new(&db);
+        assert!(
+            !RunCommand.pre_approved(&json!({"program": "uname", "args": ["-a"]}), &ctx),
+            "naming a program is still a decision for the operator"
+        );
+    }
 
     #[test]
     fn writing_a_new_file_can_be_undone_by_removing_it() {
