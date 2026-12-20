@@ -2,8 +2,10 @@
 # Every read-only way into what the operator has installed or written down must be in every
 # persona's field.
 #
-# This guard exists because the same fault has now happened four times to four different
-# tools, and each time it was found by driving rather than by reading the code:
+# This guard exists because the same fault has now happened five times to five different
+# tools, and every time it was found by driving rather than by reading the code -- including
+# once *after* this guard was written, because the guard names its tools one by one and
+# nobody added the fifth:
 #
 #   * `search_memory` was outside the two machine-facing personas' fields, which made
 #     "have I told you about this box before?" an approval card.
@@ -17,6 +19,13 @@
 #     `find_skill` and got "PROPOSED (id 1) ... find_skill is outside System Diagnosis's
 #     field". It is the *only* way to learn a skill exists, because nothing about skills is
 #     in the system prompt by design, so a field without it hides every installed skill.
+#
+#   * `review_memory` had been a proposal since the curator shipped, so the one tool that
+#     answers "is my memory in good order" could not answer it. Found while extending that
+#     same curator: the reply was "PROPOSED (id 3) ... review_memory is outside System
+#     Diagnosis's field". Note what nearly hid it -- the operator's trace showed
+#     `⚙ review_memory`, and a trace line is written *before* a call executes, so it is not
+#     evidence that anything ran.
 #
 # That fourth one is why this guard covers the discovery-by-call tools too, not only the
 # memory reads. They are the same tool shape and so they are the same fault: a read-only
@@ -40,7 +49,9 @@ PERSONA="src-tauri/src/llm/persona.rs"
 # have installed. `find_connector` and `find_skill` are here for the reason the memory reads
 # are: nothing lists connectors or skills anywhere else, so a field that omits one makes the
 # thing it finds invisible rather than merely slower to reach.
-MEMORY_READS=(search_memory find_memory related_notes find_connector find_skill)
+# `review_memory` is here because it is a read of the same notes, one level up: it reports
+# what is wrong with them rather than what they say.
+MEMORY_READS=(search_memory find_memory related_notes review_memory find_connector find_skill)
 
 status=0
 compared=0

@@ -133,14 +133,14 @@ pub const UNFILED: &str = "unfiled";
 
 /// Stop before reading an entire disk, as `search::MAX_NOTES_SCANNED` does and for the same
 /// reason: past this it is not a vault, and saying the answer is partial beats sitting there.
-const MAX_NOTES_SCANNED: usize = 2000;
+pub(super) const MAX_NOTES_SCANNED: usize = 2000;
 
 /// How many notes one `find_memory` reply names.
 ///
 /// A reply longer than this is one the model cannot act on -- it would be choosing between
 /// notes it has not read, which is what the next level down of the notation is *for*. When a
 /// division holds more than this, the answer is to split it, and the reply says so.
-const MAX_LISTED: usize = 30;
+pub(super) const MAX_LISTED: usize = 30;
 
 /// How much of a note's description to carry. One line, and a line that has to be scrolled
 /// is not a description.
@@ -540,8 +540,8 @@ fn render_notes(
 
     if matched.len() > shown {
         out.push_str(&format!(
-            "\n{} more not shown. {asked} has grown big enough to want splitting across its \
-             divisions.\n",
+            "\n{} more not shown. {asked} has grown big enough to want splitting: give its \
+             notes distinct third digits and a three-digit class reaches each group.\n",
             matched.len() - shown
         ));
     }

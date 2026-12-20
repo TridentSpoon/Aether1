@@ -88,6 +88,16 @@ pub struct Wanted {
     pub mentions: usize,
 }
 
+/// A division of the notation holding more notes than a walk to it will list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Crowded {
+    /// The two-digit division, as `find_memory` would be asked for it.
+    pub division: String,
+    pub notes: usize,
+    /// How many of them a walk actually shows.
+    pub shown: usize,
+}
+
 /// A daily note old enough to be journal rather than knowledge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StaleDaily {
@@ -103,6 +113,14 @@ pub struct Review {
     pub wanted: Vec<Wanted>,
     pub empty: Vec<String>,
     pub stale_dailies: Vec<StaleDaily>,
+    /// Notes with no `class:` line, so no walk of the notation narrows to them.
+    pub unclassed: Vec<String>,
+    /// How many of those are journal the app wrote before it filed its own notes. Counted
+    /// rather than named: the operator is not going to hand-edit three hundred dailies, and
+    /// naming eight of them would push the notes they can actually file off the list.
+    pub unclassed_journal: usize,
+    /// Divisions grown past what a walk will list.
+    pub crowded: Vec<Crowded>,
 }
 
 impl Review {
@@ -113,6 +131,9 @@ impl Review {
             && self.wanted.is_empty()
             && self.empty.is_empty()
             && self.stale_dailies.is_empty()
+            && self.unclassed.is_empty()
+            && self.unclassed_journal == 0
+            && self.crowded.is_empty()
     }
 }
 
@@ -133,6 +154,16 @@ fn is_empty(body: &str) -> bool {
 /// Everything in `daily/`, judged by the folder the vault itself puts them in.
 fn is_daily(name: &str) -> bool {
     name.starts_with("daily/") || name.starts_with("daily\\")
+}
+
+/// The folders the app writes into by itself: the verbatim journal and the note that stands
+/// for each conversation.
+///
+/// Both are filed `class: 600` as they are created, so anything unclassed in them was
+/// written before the notation existed. That is worth counting and not worth listing --
+/// see `Review::unclassed_journal`.
+fn is_journal(name: &str) -> bool {
+    is_daily(name) || name.starts_with("chats/") || name.starts_with("chats\\")
 }
 
 /// Looks over a vault and says what wants attention.
@@ -169,6 +200,28 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
         notes: notes.len(),
         ..Default::default()
     };
+    /* Notes per two-digit division, counted the way a walk counts them -- which is not the
+    set the checks below look at. `dewey::filed` reads every note, `archive/` and the
+    always-loaded ones included, in sorted order and capped at `MAX_NOTES_SCANNED`, and a
+    default walk then hides the notes marked closed. Counting this module's own filtered
+    set instead would make the report disagree with the listing it is reporting on: calling
+    a division too full when a walk shows thirty of it, or missing one whose walk really is
+    truncated. Codex found that on #371. */
+    let mut divisions: HashMap<String, usize> = HashMap::new();
+    let mut in_walk_order: Vec<&NoteFacts> = notes.iter().collect();
+    in_walk_order.sort_by(|a, b| a.name.cmp(&b.name));
+    for note in in_walk_order
+        .into_iter()
+        .take(super::dewey::MAX_NOTES_SCANNED)
+    {
+        let filed = super::dewey::classify(&note.body, &note.name);
+        if filed.closed.is_some() || filed.class == super::dewey::UNFILED {
+            continue;
+        }
+        if let Some(division) = filed.class.get(..2) {
+            *divisions.entry(division.to_string()).or_insert(0) += 1;
+        }
+    }
 
     for note in notes {
         // The notes loaded into every conversation are reachable by definition, and
@@ -184,7 +237,7 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
 
         if is_empty(&note.body) {
             review.empty.push(note.name.clone());
-        } else if !reached.contains(&note.name) && !is_daily(&note.name) {
+        } else if !reached.contains(&note.name) && !is_journal(&note.name) {
             // Empty *and* unreachable is reported once, as empty: writing it is the thing
             // to do, and linking an empty note to the index fixes nothing.
             //
@@ -194,9 +247,28 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
             // finding that matters. A daily is reached by its date and was never something
             // the index was meant to name; the stale-daily check below is the whole of
             // what that folder needs.
+            //
+            // `chats/` is exempt for the same reason, and for one more that this module
+            // brought on itself: a conversation note is reached from the entries of the day
+            // it was held, so the moment the operator takes the advice above and archives a
+            // quarter of old dailies, every conversation note from that quarter becomes an
+            // orphan and is reported as lost memory. A curator whose own advice creates its
+            // next finding is one nobody will trust twice.
             review.unreachable.push(Unreachable {
                 note: note.name.clone(),
             });
+        }
+
+        /* A note with no class is reachable by search and by `find_memory("unfiled")`, and
+        by nothing else -- so it is outside the one structure that was built to stay cheap
+        as the vault grows. That is a quieter fault than an unreachable note and the same
+        kind: memory that is there and is not being found. */
+        if super::dewey::classify(&note.body, &note.name).class == super::dewey::UNFILED {
+            if is_journal(&note.name) {
+                review.unclassed_journal += 1;
+            } else {
+                review.unclassed.push(note.name.clone());
+            }
         }
 
         if is_daily(&note.name) {
@@ -215,6 +287,22 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
         .map(|(target, mentions)| Wanted { target, mentions })
         .collect();
 
+    /* A division holding more notes than a walk lists is the same fault as the index that
+    grew past what fits in a prompt, one level down: `render_notes` shows the first
+    `MAX_LISTED` and says how many it left out, so the tail is there and a walk does not
+    reach it. The remedy is the notation's own -- give those notes distinct third digits and
+    a three-digit walk reaches them -- which is why this names the division rather than the
+    notes in it. */
+    review.crowded = divisions
+        .into_iter()
+        .filter(|(_, count)| *count > super::dewey::MAX_LISTED)
+        .map(|(division, notes)| Crowded {
+            division,
+            notes,
+            shown: super::dewey::MAX_LISTED,
+        })
+        .collect();
+
     // Stable orders throughout: the same vault reviewed twice gives the same answer, and a
     // model handed a different order for an unchanged vault cannot tell what moved.
     review.unreachable.sort_by(|a, b| a.note.cmp(&b.note));
@@ -227,6 +315,12 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
     review
         .stale_dailies
         .sort_by(|a, b| b.days.cmp(&a.days).then_with(|| a.note.cmp(&b.note)));
+    review.unclassed.sort();
+    review.crowded.sort_by(|a, b| {
+        b.notes
+            .cmp(&a.notes)
+            .then_with(|| a.division.cmp(&b.division))
+    });
     review
 }
 
@@ -287,7 +381,7 @@ fn listed(label: &str, items: &[String], out: &mut String) {
 pub fn describe(review: &Review) -> String {
     if review.is_clean() {
         return format!(
-            "The vault is in good order: {} notes, all reachable, nothing empty, no old dailies. Say so and do not propose changes.",
+            "The vault is in good order: {} notes, all reachable and filed, nothing empty, no old dailies. Say so and do not propose changes.",
             review.notes
         );
     }
@@ -320,6 +414,40 @@ pub fn describe(review: &Review) -> String {
         listed("Referred to but never written", &names, &mut out);
         out.push_str(
             "These are not broken links. The vault keeps reaching for them, so they are worth writing when you next learn something that belongs there.\n\n",
+        );
+    }
+
+    if !review.unclassed.is_empty() {
+        listed("Filed under no class", &review.unclassed, &mut out);
+        out.push_str(
+            "A walk of the classes cannot narrow to these; only search_memory and \
+             find_memory with class \"unfiled\" reach them. Add a `class:` line to each \
+             one's frontmatter -- call find_memory with no class to see the ten classes and \
+             what each is for. Do not guess a class from a note's name: read it first.\n\n",
+        );
+    }
+
+    if review.unclassed_journal > 0 {
+        out.push_str(&format!(
+            "{} journal note(s) written before the app filed its own are also unclassed. \
+             They are reached by date and by find_memory with class \"unfiled\", so this is \
+             worth knowing and not worth acting on; do not propose editing them one by \
+             one.\n\n",
+            review.unclassed_journal
+        ));
+    }
+
+    if !review.crowded.is_empty() {
+        let names: Vec<String> = review
+            .crowded
+            .iter()
+            .map(|c| format!("{} ({} notes, {} shown)", c.division, c.notes, c.shown))
+            .collect();
+        listed("Divisions too full to list", &names, &mut out);
+        out.push_str(
+            "Nothing is lost -- the notes are there and search_memory finds them -- but a \
+             walk to one of these divisions shows only the first few. Give the notes in it \
+             distinct third digits, and a three-digit walk reaches each group.\n\n",
         );
     }
 
@@ -392,6 +520,133 @@ mod tests {
 
     fn now() -> u64 {
         1_000 * SECONDS_PER_DAY
+    }
+
+    /// A classed note is reachable by a walk of the notation; an unclassed one is reachable
+    /// by search and by asking for "unfiled", and by nothing else.
+    #[test]
+    fn a_note_with_no_class_is_reported_so_it_can_be_filed() {
+        let notes = vec![
+            note("INDEX.md", "# Index\n\n- [[profile]]\n- [[ram]]\n"),
+            note("profile.md", "---\nclass: 100\n---\nLikes tea.\n"),
+            note("ram.md", "# RAM\n\nOne stick, single channel.\n"),
+        ];
+        let review = review(&notes, now());
+        assert_eq!(review.unclassed, vec!["ram.md".to_string()]);
+        assert!(
+            review.unreachable.is_empty(),
+            "it is linked, so it is not lost -- only unfiled: {review:?}"
+        );
+        assert!(describe(&review).contains("Filed under no class"));
+    }
+
+    /// The journal files itself now, so anything unclassed in it was written before that.
+    /// Counted and not named, because the fix is not the operator editing dailies one by
+    /// one -- and eight of their names would push the notes they can file off the list.
+    #[test]
+    fn unclassed_journal_notes_are_counted_and_not_named() {
+        let notes = vec![
+            note("INDEX.md", "# Index\n"),
+            // Fresh, so the stale-daily check does not name them for a different reason.
+            aged("daily/2026-10-30.md", "Did things.\n", 1),
+            aged("daily/2026-10-31.md", "Did more things.\n", 1),
+            aged(
+                "chats/2026-10-31-0900-abc123.md",
+                "# A chat\n\nIt happened.\n",
+                1,
+            ),
+            note("ram.md", "# RAM\n\nOne stick.\n"),
+        ];
+        let review = review(&notes, now());
+        assert_eq!(review.unclassed, vec!["ram.md".to_string()]);
+        assert_eq!(review.unclassed_journal, 3);
+
+        let said = describe(&review);
+        assert!(said.contains("3 journal note(s)"), "{said}");
+        assert!(
+            !said.contains("daily/2026-10-30.md"),
+            "not named one by one: {said}"
+        );
+    }
+
+    /// A division holding more notes than a walk lists is the index-too-long fault one
+    /// level down: the notes are there and the walk does not reach them.
+    #[test]
+    fn a_division_too_full_to_list_is_reported_with_what_to_do() {
+        let mut notes = vec![note("INDEX.md", "# Index\n")];
+        for n in 0..super::super::dewey::MAX_LISTED + 4 {
+            notes.push(note(
+                &format!("machines/thing-{n}.md"),
+                "---\nclass: 210\n---\nA machine.\n",
+            ));
+        }
+        // One more in a different division, which is nowhere near full.
+        notes.push(note("profile.md", "---\nclass: 100\n---\nLikes tea.\n"));
+
+        let review = review(&notes, now());
+        assert_eq!(review.crowded.len(), 1, "{:?}", review.crowded);
+        assert_eq!(review.crowded[0].division, "21");
+        assert_eq!(review.crowded[0].notes, super::super::dewey::MAX_LISTED + 4);
+        assert_eq!(review.crowded[0].shown, super::super::dewey::MAX_LISTED);
+
+        let said = describe(&review);
+        assert!(said.contains("Divisions too full to list"), "{said}");
+        assert!(
+            said.contains("distinct third digits"),
+            "and says what to do about it: {said}"
+        );
+    }
+
+    /// Taking the curator's own advice must not create its next finding: archiving a
+    /// quarter of old dailies orphans every conversation note held in them.
+    #[test]
+    fn archiving_old_dailies_does_not_turn_their_chats_into_lost_memory() {
+        let notes = vec![
+            note("INDEX.md", "# Index\n\n- [[profile]]\n"),
+            note("profile.md", "---\nclass: 100\n---\nLikes tea.\n"),
+            // The day note that linked it has been archived, so nothing points here now.
+            note(
+                "chats/2026-09-01-0900-abc123.md",
+                "---\nclass: 600\n---\n# A chat\n\nIt happened.\n",
+            ),
+        ];
+        let review = review(&notes, now());
+        assert!(
+            review.unreachable.is_empty(),
+            "a conversation note is reached by its day, not by the index: {review:?}"
+        );
+        assert!(review.is_clean(), "{review:?}");
+    }
+
+    /// The crowding report has to count the notes a walk would actually list, or it
+    /// contradicts the listing it exists to warn about. Codex found both halves on #371:
+    /// a closed note is hidden from a default walk, and an archived note is still in it.
+    #[test]
+    fn crowding_counts_what_a_walk_would_show_and_nothing_else() {
+        let full = "---\nclass: 210\ndescription: a machine\n---\nSomething.\n";
+        let closed = "---\nclass: 210\nstatus: closed\n---\nNo longer true.\n";
+
+        // Thirty live notes is exactly what a walk shows, so it is not too full -- and ten
+        // closed ones on top of that are hidden from the walk and must not tip it over.
+        let mut notes = vec![note("INDEX.md", "# Index\n")];
+        for n in 0..super::super::dewey::MAX_LISTED {
+            notes.push(note(&format!("machines/live-{n}.md"), full));
+        }
+        for n in 0..10 {
+            notes.push(note(&format!("machines/gone-{n}.md"), closed));
+        }
+        assert!(
+            review(&notes, now()).crowded.is_empty(),
+            "closed notes are not shown, so they do not crowd: {:?}",
+            review(&notes, now()).crowded
+        );
+
+        // An archived note is skipped by every other check here and is still in the walk,
+        // so it does count -- one more of them is what makes this division too full.
+        notes.push(note("archive/machines/old.md", full));
+        let crowded = review(&notes, now()).crowded;
+        assert_eq!(crowded.len(), 1, "{crowded:?}");
+        assert_eq!(crowded[0].notes, super::super::dewey::MAX_LISTED + 1);
     }
 
     /// The finding the whole module exists for: information the companion can no longer
@@ -539,7 +794,11 @@ mod tests {
     fn an_old_note_that_is_not_a_daily_is_left_alone() {
         let notes = vec![
             note("INDEX.md", "# Index\n\n- [[allergies]]\n"),
-            aged("allergies.md", "Allergic to penicillin.\n", 3_000),
+            aged(
+                "allergies.md",
+                "---\nclass: 100\n---\nAllergic to penicillin.\n",
+                3_000,
+            ),
         ];
         let review = review(&notes, now());
         assert!(review.stale_dailies.is_empty());
