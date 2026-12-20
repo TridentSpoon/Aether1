@@ -200,8 +200,28 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
         notes: notes.len(),
         ..Default::default()
     };
-    // Notes per two-digit division, for the crowding check below.
+    /* Notes per two-digit division, counted the way a walk counts them -- which is not the
+    set the checks below look at. `dewey::filed` reads every note, `archive/` and the
+    always-loaded ones included, in sorted order and capped at `MAX_NOTES_SCANNED`, and a
+    default walk then hides the notes marked closed. Counting this module's own filtered
+    set instead would make the report disagree with the listing it is reporting on: calling
+    a division too full when a walk shows thirty of it, or missing one whose walk really is
+    truncated. Codex found that on #371. */
     let mut divisions: HashMap<String, usize> = HashMap::new();
+    let mut in_walk_order: Vec<&NoteFacts> = notes.iter().collect();
+    in_walk_order.sort_by(|a, b| a.name.cmp(&b.name));
+    for note in in_walk_order
+        .into_iter()
+        .take(super::dewey::MAX_NOTES_SCANNED)
+    {
+        let filed = super::dewey::classify(&note.body, &note.name);
+        if filed.closed.is_some() || filed.class == super::dewey::UNFILED {
+            continue;
+        }
+        if let Some(division) = filed.class.get(..2) {
+            *divisions.entry(division.to_string()).or_insert(0) += 1;
+        }
+    }
 
     for note in notes {
         // The notes loaded into every conversation are reachable by definition, and
@@ -243,15 +263,12 @@ pub fn review(notes: &[NoteFacts], now: u64) -> Review {
         by nothing else -- so it is outside the one structure that was built to stay cheap
         as the vault grows. That is a quieter fault than an unreachable note and the same
         kind: memory that is there and is not being found. */
-        let filed = super::dewey::classify(&note.body, &note.name);
-        if filed.class == super::dewey::UNFILED {
+        if super::dewey::classify(&note.body, &note.name).class == super::dewey::UNFILED {
             if is_journal(&note.name) {
                 review.unclassed_journal += 1;
             } else {
                 review.unclassed.push(note.name.clone());
             }
-        } else if let Some(division) = filed.class.get(..2) {
-            *divisions.entry(division.to_string()).or_insert(0) += 1;
         }
 
         if is_daily(&note.name) {
@@ -599,6 +616,37 @@ mod tests {
             "a conversation note is reached by its day, not by the index: {review:?}"
         );
         assert!(review.is_clean(), "{review:?}");
+    }
+
+    /// The crowding report has to count the notes a walk would actually list, or it
+    /// contradicts the listing it exists to warn about. Codex found both halves on #371:
+    /// a closed note is hidden from a default walk, and an archived note is still in it.
+    #[test]
+    fn crowding_counts_what_a_walk_would_show_and_nothing_else() {
+        let full = "---\nclass: 210\ndescription: a machine\n---\nSomething.\n";
+        let closed = "---\nclass: 210\nstatus: closed\n---\nNo longer true.\n";
+
+        // Thirty live notes is exactly what a walk shows, so it is not too full -- and ten
+        // closed ones on top of that are hidden from the walk and must not tip it over.
+        let mut notes = vec![note("INDEX.md", "# Index\n")];
+        for n in 0..super::super::dewey::MAX_LISTED {
+            notes.push(note(&format!("machines/live-{n}.md"), full));
+        }
+        for n in 0..10 {
+            notes.push(note(&format!("machines/gone-{n}.md"), closed));
+        }
+        assert!(
+            review(&notes, now()).crowded.is_empty(),
+            "closed notes are not shown, so they do not crowd: {:?}",
+            review(&notes, now()).crowded
+        );
+
+        // An archived note is skipped by every other check here and is still in the walk,
+        // so it does count -- one more of them is what makes this division too full.
+        notes.push(note("archive/machines/old.md", full));
+        let crowded = review(&notes, now()).crowded;
+        assert_eq!(crowded.len(), 1, "{crowded:?}");
+        assert_eq!(crowded[0].notes, super::super::dewey::MAX_LISTED + 1);
     }
 
     /// The finding the whole module exists for: information the companion can no longer

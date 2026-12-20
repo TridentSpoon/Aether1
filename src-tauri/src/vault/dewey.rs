@@ -133,7 +133,7 @@ pub const UNFILED: &str = "unfiled";
 
 /// Stop before reading an entire disk, as `search::MAX_NOTES_SCANNED` does and for the same
 /// reason: past this it is not a vault, and saying the answer is partial beats sitting there.
-const MAX_NOTES_SCANNED: usize = 2000;
+pub(super) const MAX_NOTES_SCANNED: usize = 2000;
 
 /// How many notes one `find_memory` reply names.
 ///
