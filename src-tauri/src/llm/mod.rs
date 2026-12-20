@@ -1066,15 +1066,37 @@ impl LlmEngine {
                 thinking,
             },
         ) {
-            Ok(routed) => {
+            Ok(mut routed) => {
                 let model = (!routed.model.is_empty()).then_some(routed.model.as_str());
                 let mut config = self.load_config_as(Some(routed.provider), model);
                 /* Narrowing only. `Reasoning::Off` is the least this can be, and
                 `routed.direct` is already false wherever the operator's own setting was
                 Off -- so this turns thinking down for one question and can never turn it
-                up for any. The next turn reads the setting again. */
+                up for any. The next turn reads the setting again.
+
+                And said only where it was really done. `decide` judged the question;
+                whether `Off` differs from what the operator set depends on the provider
+                and the model the turn landed on, which only this point in the code knows
+                -- `load_config_as` has just resolved both. On LM Studio, and on a
+                reasoning setting of `Auto` anywhere but Ollama, the request would not
+                change by a byte, and a line claiming a direct answer there would be
+                Aurora1 fabricating about itself. So the claim and the change are made
+                together or not at all. */
                 if routed.direct {
-                    config.reasoning = providers::Reasoning::Off;
+                    let can_think = config.provider == Provider::Ollama
+                        && providers::ollama_facts(&config.endpoint, &config.model_name)
+                            .thinking
+                            .unwrap_or(false);
+                    if providers::off_is_a_different_request(
+                        config.provider,
+                        config.reasoning,
+                        can_think,
+                    ) {
+                        config.reasoning = providers::Reasoning::Off;
+                        routed.why = auto::said_direct(&routed.why);
+                    } else {
+                        routed.direct = false;
+                    }
                 }
                 (config, Some(routed))
             }

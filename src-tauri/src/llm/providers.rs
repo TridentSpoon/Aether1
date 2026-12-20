@@ -2133,6 +2133,35 @@ fn takes_reasoning_effort(provider: Provider) -> bool {
     )
 }
 
+/// Whether asking for `Reasoning::Off` instead of `current` would actually change the
+/// request that goes out.
+///
+/// Auto's line tells the operator it asked for a direct answer, and that claim has to be
+/// true on the wire -- the never-fabricate rule applies to what Aurora1 says about itself
+/// first. It is not true everywhere:
+///
+/// * On every provider addressed by `reasoning_effort`, and on Anthropic's and Gemini's
+///   thinking budgets, **`Off` and `Auto` are the same request** -- both send nothing, on
+///   purpose, because the field itself is what an older server rejects. So there is only
+///   something to take away where the operator named an effort.
+/// * LM Studio is never asked for either, by the rule on `takes_reasoning_effort`, so
+///   nothing Auto decides can shorten a turn there.
+/// * Ollama is the case this exists for: `think: Some(false)` is a real off switch
+///   whatever the effort was -- but it is only sent for a model the server says can
+///   think, so the caller has to look that up and pass it, because only the caller knows
+///   which model the turn landed on.
+pub fn off_is_a_different_request(
+    provider: Provider,
+    current: Reasoning,
+    ollama_can_think: bool,
+) -> bool {
+    match provider {
+        Provider::Ollama => current.shown() && ollama_can_think,
+        Provider::LmStudio => false,
+        _ => current.effort().is_some(),
+    }
+}
+
 /// Whether this provider documents `stream_options.include_usage`. LM Studio is left out
 /// deliberately: it is the local one, it is the one most likely to be an older build or a
 /// look-alike server, and a rejected request there costs a working setup.
@@ -5166,6 +5195,43 @@ mod failure_tests {
         assert_eq!(under_score.reasoning_content.as_deref(), Some("a"));
         let plain: OpenAiStreamDelta = serde_json::from_str(r#"{"reasoning":"b"}"#).unwrap();
         assert_eq!(plain.reasoning.as_deref(), Some("b"));
+    }
+
+    /// The claim Auto prints has to be true on the wire, and on most providers turning
+    /// reasoning "off" from `Auto` changes nothing at all.
+    #[test]
+    fn a_direct_answer_is_only_claimed_where_the_request_really_differs() {
+        use Reasoning::*;
+        // Ollama, the case it was built for: a real off switch at any effort, but only
+        // for a model the server says can think.
+        assert!(off_is_a_different_request(Provider::Ollama, Auto, true));
+        assert!(off_is_a_different_request(Provider::Ollama, High, true));
+        assert!(!off_is_a_different_request(Provider::Ollama, Auto, false));
+        assert!(!off_is_a_different_request(Provider::Ollama, Off, true));
+        // LM Studio is never asked for reasoning either way.
+        for setting in [Auto, Low, High] {
+            assert!(
+                !off_is_a_different_request(Provider::LmStudio, setting, true),
+                "LM Studio is never sent an effort, so Auto cannot take one away"
+            );
+        }
+        // The effort and budget providers: `Off` and `Auto` are the same request.
+        for provider in [
+            Provider::OpenAi,
+            Provider::Groq,
+            Provider::Gateway,
+            Provider::Anthropic,
+            Provider::Gemini,
+        ] {
+            assert!(
+                !off_is_a_different_request(provider, Auto, false),
+                "{provider}: Auto and Off both send nothing"
+            );
+            assert!(
+                off_is_a_different_request(provider, Medium, false),
+                "{provider}: a named effort is something Off can take away"
+            );
+        }
     }
 
     /// Only the providers that document the field, and never at `Auto`: the field itself is

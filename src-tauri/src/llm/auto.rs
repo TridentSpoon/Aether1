@@ -646,13 +646,14 @@ pub struct Routed {
     pub model: String,
     /// Whether the tools go on the request this turn.
     pub tools: bool,
-    /// Whether this turn goes out asking for a direct answer rather than a think-it-over.
+    /// Whether the judge read this question as one that needs no thinking through.
     ///
-    /// Only ever true where the operator's own setting had thinking on, so applying it can
-    /// only shorten a wait and never add one. A model whose server says it cannot think
-    /// was never going to; for that one the field changes nothing, which is why the line
-    /// below says what Auto asked for rather than what the model would otherwise have
-    /// done.
+    /// A judgment, not yet a promise. Only ever true where the operator's own setting had
+    /// thinking on, so acting on it can only shorten a wait and never add one -- but
+    /// whether the request that goes out actually differs depends on the provider and the
+    /// model the turn lands on, which this function cannot know. `llm::apply_auto_router`
+    /// decides that, turns reasoning down where it would change something, and clears this
+    /// field where it would not, so nothing claims a saving it did not make.
     pub direct: bool,
     /// The one line the operator sees. Written to be read, not matched on.
     pub why: String,
@@ -857,24 +858,26 @@ pub fn decide(
             _ => "Auto answered this on your machine.".to_string(),
         },
     })
-    .map(|routed| {
-        if !routed.direct {
-            return routed;
-        }
-        /* Said, because this line is the whole of what the operator can check Auto by,
-        and because a model that usually shows its working and suddenly does not would
-        otherwise look like a fault. Worded as what Auto asked for rather than as what the
-        model would have done, which is the only form that stays true for a model whose
-        server says it cannot think anyway. */
-        Routed {
-            why: format!(
-                "{} It asked for a direct answer rather than a think-it-over -- that one \
-                 reads as straightforward.",
-                routed.why
-            ),
-            ..routed
-        }
-    })
+}
+
+/// The line Auto adds when it really did ask for a direct answer.
+///
+/// Said at all because this line is the whole of what the operator can check Auto by, and
+/// because a model that usually shows its working and suddenly does not would otherwise
+/// look like a fault.
+///
+/// Here rather than in `decide` because the judgment and the claim are two different
+/// things. `decide` can say a question reads as straightforward without knowing whether
+/// the request about to go out will differ by a single byte: on every provider addressed
+/// by `reasoning_effort` or a thinking budget, `Off` and `Auto` are the same request, and
+/// LM Studio is never asked for either. `llm::apply_auto_router` knows the provider and
+/// the model the turn landed on, and says this only where it turned something off -- see
+/// `providers::off_is_a_different_request`.
+pub fn said_direct(why: &str) -> String {
+    format!(
+        "{why} It asked for a direct answer rather than a think-it-over -- that one reads \
+         as straightforward."
+    )
 }
 
 /// Asks the judge, then decides. None means the turn goes out exactly as it would have.
@@ -1308,8 +1311,10 @@ mod tests {
         )
         .expect("something to route to");
         assert!(routed.direct);
+        /* The claim is made by the caller, not here -- but it is the same sentence
+        whoever makes it, and the operator has to be told or they cannot check Auto. */
         assert!(
-            routed.why.contains("direct answer"),
+            said_direct(&routed.why).contains("direct answer"),
             "the operator is told, or they cannot check it: {}",
             routed.why
         );
@@ -1331,8 +1336,7 @@ mod tests {
             None,
         )
         .expect("something to route to");
-        assert!(!routed.direct);
-        assert!(!routed.why.contains("direct answer"), "{}", routed.why);
+        assert!(!routed.direct, "{}", routed.why);
     }
 
     /// The direction that matters. An unsure "simple" that is really hard costs a worse
@@ -1394,8 +1398,7 @@ mod tests {
             None,
         )
         .expect("something to route to");
-        assert!(!routed.direct);
-        assert!(!routed.why.contains("direct answer"), "{}", routed.why);
+        assert!(!routed.direct, "{}", routed.why);
     }
 
     #[test]
