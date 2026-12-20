@@ -79,6 +79,30 @@ const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc", "/opt", "/nix",
 ];
 
+/// Secrets that live in the system directories a program needs in order to run at all, and
+/// so are bound into every box by `SYSTEM_DIRS`.
+///
+/// `/etc` has to be there -- `/etc/ld.so.cache`, `/etc/passwd`, `/etc/ssl/certs` are what make
+/// a dynamically linked program with a TLS client work -- and it also holds this machine's
+/// SSH host keys and its shadow file. On a desktop where AETHER1 runs as the operator those
+/// are unreadable anyway, but AETHER1 is not always run that way, and a box whose contents
+/// depend on which account started the app is not a boundary anybody can reason about. So
+/// they are masked for everyone, and the box is the same box either way.
+///
+/// A directory is covered with an empty tmpfs and a file with `/dev/null`, which reads as
+/// empty: nothing in here is something a confined command has any business reading, and an
+/// empty file is a clearer answer than a permission error. Caught by Codex on #370, against
+/// the box `run_command`'s new shell runs in -- but it applies to every system-only box, a
+/// connector's included, which is why it lives here and not there.
+const MASKED_IN_SYSTEM_DIRS: &[(&str, bool)] = &[
+    ("/etc/ssh", true),
+    ("/etc/ssl/private", true),
+    ("/etc/sudoers.d", true),
+    ("/etc/shadow", false),
+    ("/etc/gshadow", false),
+    ("/etc/sudoers", false),
+];
+
 /// Credential files that live *inside* those cache directories, and so survive the `$HOME`
 /// tmpfs. Each is masked with `/dev/null`, which reads as an empty file: a registry token
 /// is not something a test run needs, and publishing is the operator's to do.
@@ -749,6 +773,21 @@ pub fn bwrap_args(
     if access.system_only {
         for dir in SYSTEM_DIRS {
             push(&["--ro-bind-try", dir, dir]);
+        }
+        // Straight after the binds that brought them in, and before anything else, so no
+        // later mount can be hidden by a mask and no mask can be hidden by a later mount.
+        for (path, is_dir) in MASKED_IN_SYSTEM_DIRS {
+            if *is_dir {
+                // `--tmpfs` has no `-try` form, and a mount point it has to create inside the
+                // read-only `/etc` above fails the whole box -- driven: a container with no
+                // `/etc/ssh` got `bwrap: Can't mkdir /etc/ssh: Read-only file system` and no
+                // shell at all. A directory that is not on this machine has nothing to hide.
+                if Path::new(path).is_dir() {
+                    push(&["--tmpfs", path]);
+                }
+            } else {
+                push(&["--ro-bind-try", "/dev/null", path]);
+            }
         }
     } else {
         push(&["--ro-bind", "/", "/"]);

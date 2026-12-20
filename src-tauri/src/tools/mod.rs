@@ -93,8 +93,18 @@ pub trait Tool: Send + Sync {
     ///
     /// So a tool may keep a narrower answer of its own and report it here. The default is
     /// false, which leaves every existing tool exactly where it was: the list decides.
-    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
-        false
+    /// Returns the gate that allowed it, which goes into the action log as the authorization
+    /// for the run, or `None` when nothing has.
+    ///
+    /// **It carries the gate's name because the log is read.** It used to return a bare
+    /// `bool` and `run` wrote `"connector allow-list"` for every `true` -- true of
+    /// `use_connector`, which is what it was written for, and false of the `browser` tool's
+    /// per-site rule and of `run_command`'s sandbox, both of which would be recorded as
+    /// having been allowed by a connector list that had never heard of them. The log is the
+    /// operator's only account of what ran without them being asked, so a wrong gate in it is
+    /// not a cosmetic slip. Caught by Codex on #370.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        None
     }
 
     /// Anything about the arguments the flat schema cannot say -- how long, how many, what
@@ -597,7 +607,7 @@ pub fn run(
         // allowed for all of them. See `Tool::pre_approved`.
         let narrowly_approved = tool.pre_approved(args, ctx);
         let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
-        if every_time.is_some() || !(listed || narrowly_approved) {
+        if every_time.is_some() || !(listed || narrowly_approved.is_some()) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -620,10 +630,11 @@ pub fn run(
             if listed {
                 "always-allow"
             } else {
-                // Named differently in the log, because it is a different decision: the
-                // operator allowed this one tool of this one connector, not the tool that
-                // reached it.
-                "connector allow-list"
+                // Named differently in the log, because it is a different decision, and
+                // named by the tool because only the tool knows which of its gates let this
+                // call through: the operator's standing yes to one tool of one connector,
+                // their yes to one site, or a box the kernel is holding.
+                narrowly_approved.unwrap_or("automatic")
             },
         );
     }

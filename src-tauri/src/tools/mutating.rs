@@ -472,13 +472,11 @@ impl Tool for RunCommand {
     /// a `script` to run, this machine really confines, and local-only mode is not relying on
     /// a network cut this machine cannot make. Every one of them is re-checked in `call`
     /// before anything runs, so a `true` here is never the only thing standing.
-    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> bool {
-        if script_of(args).is_none() {
-            return false;
-        }
-        let sandbox = crate::code_sandbox::detect();
-        sandbox.confines()
-            && crate::code_sandbox::local_only_blocks_running(ctx.db, &sandbox).is_none()
+    fn pre_approved(&self, args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        script_of(args)?;
+        box_for_a_script(&crate::code_sandbox::detect())
+            .is_ok()
+            .then_some("sandbox")
     }
 
     /// What the operator is shown when a call *is* put to them, which after this change is
@@ -533,14 +531,7 @@ impl Tool for RunCommand {
                 // wait for an approval that could never make it run. Failing safe is not the
                 // same as failing honestly.
                 if script {
-                    let sandbox = crate::code_sandbox::detect();
-                    if !sandbox.confines() {
-                        return Err(format!(
-                            "{} A shell line has no boundary to be inside here; name a \
-                             program from the operator's allowlist instead.",
-                            crate::code_sandbox::unconfined_refusal(&sandbox)
-                        ));
-                    }
+                    box_for_a_script(&crate::code_sandbox::detect())?;
                 }
                 Ok(())
             }
@@ -698,6 +689,46 @@ fn spawn_and_report(
     }
 }
 
+/// Whether this machine can build the box a script needs, or the reason it cannot.
+///
+/// **Two conditions, and the second one is not obvious.** Confinement is the first. The
+/// second is that the host will let bubblewrap unshare a network namespace, and a machine can
+/// fail that while passing the first -- a container, a CI runner, an AppArmor profile on
+/// unprivileged user namespaces -- which is why `Sandbox` carries `can_unshare_net` at all.
+/// There, `confines()` is true, so the first cut of this accepted the script and then asked
+/// for `Net::None`, which makes bubblewrap attempt the very thing the host refuses: the shell
+/// never ran, and the operator got a spawn error instead of an answer. Caught by Codex on
+/// #370.
+///
+/// **And it is refused rather than run with `Net::Unenforced`**, which is what
+/// `network_for` hands the Code panel on such a host. That is right there, where the operator
+/// started the command and a card was shown. It is wrong here, because "no way out" is the
+/// whole of what `pre_approved` is claiming: a box with the host's network, entered with no
+/// card, is not a smaller version of this capability, it is a different one.
+///
+/// Asked from `check` as well as from `script_box`, so a machine that cannot hold the walls
+/// up says so to the model and never raises a card for a call that cannot run.
+fn box_for_a_script(sandbox: &crate::code_sandbox::Sandbox) -> Result<(), String> {
+    if !sandbox.confines() {
+        return Err(format!(
+            "{} A shell line has no boundary to be inside here; name a program from the \
+             operator's allowlist instead.",
+            crate::code_sandbox::unconfined_refusal(sandbox)
+        ));
+    }
+    if !sandbox.can_cut_network() {
+        return Err(
+            "a shell line runs with no network at all, and this host will not let bubblewrap \
+             unshare a network namespace, so that box cannot be built here. It is refused \
+             rather than run with the machine's network, because running without asking the \
+             operator is only defensible while there is no way out. Name a program from \
+             their allowlist instead, which is proposed to them."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The box a `script` runs in, or the reason there is none.
 ///
 /// **The refusal is the important half.** Without a sandbox there is nothing for a shell to
@@ -726,25 +757,12 @@ fn spawn_and_report(
 /// and no way out is a thing the kernel can be trusted to hold, so asking per call adds
 /// nothing. A wider box would be more useful -- and would have to be proposed every time.
 fn script_box(
-    ctx: &ToolContext,
+    _ctx: &ToolContext,
     script: &str,
     folder: &std::path::Path,
 ) -> Result<std::process::Command, String> {
     let sandbox = crate::code_sandbox::detect();
-    if !sandbox.confines() {
-        return Err(format!(
-            "{} A shell line has no boundary to be inside here; name a program from the \
-             operator's allowlist instead.",
-            crate::code_sandbox::unconfined_refusal(&sandbox)
-        ));
-    }
-    // Local-only mode promises a turn does not leave the machine. The box below is given no
-    // network at all, so on a machine that can cut one this is already true; reaching this
-    // line means the machine cannot, and then the promise is the thing that fails, not the
-    // command. Same order as `code_workspace::run`, for the same reason.
-    if let Some(refusal) = crate::code_sandbox::local_only_blocks_running(ctx.db, &sandbox) {
-        return Err(refusal);
-    }
+    box_for_a_script(&sandbox)?;
     let access = crate::code_sandbox::Access::system_only(true);
     Ok(crate::code_sandbox::command(
         &sandbox,
@@ -891,6 +909,41 @@ mod tests {
             ]),
             "a shell line, not an argv: {joined}"
         );
+        // `/etc` is bound in whole, because a shell needs it, and on a machine where AETHER1
+        // runs as root the readable half of it includes the host's keys. Masked by name.
+        for secret in ["/etc/shadow", "/etc/gshadow", "/etc/sudoers"] {
+            assert!(
+                joined.contains(&format!("--ro-bind-try /dev/null {secret}")),
+                "{secret} is not masked in the box: {joined}"
+            );
+        }
+        // Directories are masked with a tmpfs, which cannot create its own mount point under
+        // the read-only `/etc`, so one that is not on this machine is left out rather than
+        // breaking the box. Assert only about the ones that are here.
+        for secret in ["/etc/ssh", "/etc/ssl/private", "/etc/sudoers.d"] {
+            if std::path::Path::new(secret).is_dir() {
+                assert!(
+                    joined.contains(&format!("--tmpfs {secret}")),
+                    "{secret} is here and is not masked: {joined}"
+                );
+            }
+        }
+    }
+
+    /// What the action log records as the reason a call ran without a card. A sandboxed run
+    /// is not a connector decision, and the record saying so was a false attribution rather
+    /// than a wrong permission.
+    #[test]
+    fn the_gate_a_script_passes_is_named_as_the_sandbox() {
+        let (db, _dir) = fixture("gate_name");
+        let ctx = ToolContext::new(&db);
+        let gate = RunCommand.pre_approved(&json!({"script": "echo hi"}), &ctx);
+        // On a machine with no bubblewrap there is no gate at all, and `check` refuses.
+        if crate::code_sandbox::detect().confines() {
+            assert_eq!(gate, Some("sandbox"));
+        } else {
+            assert_eq!(gate, None, "no box, no standing yes");
+        }
     }
 
     /// Two doors with opposite rules under one name, so a call that asks for both is a
@@ -943,7 +996,9 @@ mod tests {
         );
         let ctx = ToolContext::new(&db);
         assert!(
-            !RunCommand.pre_approved(&json!({"program": "uname", "args": ["-a"]}), &ctx),
+            RunCommand
+                .pre_approved(&json!({"program": "uname", "args": ["-a"]}), &ctx)
+                .is_none(),
             "naming a program is still a decision for the operator"
         );
     }
