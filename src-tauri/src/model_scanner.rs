@@ -19,6 +19,15 @@ const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct CloudKeys {
     pub detected_env_keys: Vec<String>,
+    /// The key itself, for `llm::api_key_for` to use when the operator has one in their
+    /// environment and none saved.
+    ///
+    /// **Never serialised.** `/api/scanner/status` answers the page, `--serve`, and every
+    /// paired LAN device, and this field put a live provider key in that reply in full --
+    /// driven at `7f9f8b4` -- while `get_settings` was carefully replacing the saved one
+    /// with dots. The page only ever drew a tick from it, which is what
+    /// `detected_env_keys` already says.
+    #[serde(skip_serializing)]
     pub detected_key: String,
     pub detected_provider: String,
 }
@@ -866,6 +875,24 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+    }
+
+    #[test]
+    /// The reply that goes to the page, `--serve` and every paired device says a key
+    /// exists and never what it is. Driven at `7f9f8b4`: it carried the key in full.
+    #[test]
+    fn the_scan_reply_never_carries_the_key_itself() {
+        let keys = CloudKeys {
+            detected_env_keys: vec!["OPENAI_API_KEY".to_string()],
+            detected_key: "sk-DRIVEOPENAI0002".to_string(),
+            detected_provider: "openai".to_string(),
+        };
+        let json = serde_json::to_string(&keys).unwrap();
+        assert!(
+            !json.contains("sk-DRIVEOPENAI0002"),
+            "the scan reply still carries the key: {json}"
+        );
+        assert!(json.contains("OPENAI_API_KEY"), "{json}");
     }
 
     #[test]

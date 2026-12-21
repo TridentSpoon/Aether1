@@ -14485,8 +14485,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             let html = '';
 
-            if (data.cloud_keys.detected_key) {
-                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || 'cloud')}) via Environment</div>`;
+            // The names of the variables, never their values: the reply does not carry
+            // the key itself and must not start to -- see `model_scanner::CloudKeys`.
+            const envKeys = data.cloud_keys.detected_env_keys || [];
+            if (envKeys.length) {
+                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || envKeys.join(', '))}) via Environment</div>`;
             } else {
                 html += `<div class="text-slate-400">⚪ No Provider API keys found in environment.</div>`;
             }

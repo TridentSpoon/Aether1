@@ -1436,9 +1436,17 @@ mod tests {
         assert_eq!(day, same_day, "one note for the day, as before");
 
         let written = std::fs::read_to_string(root.join(&day)).unwrap();
-        // The entries themselves, past the contents list the note opens with.
+        /* The entries themselves, past the contents list the note opens with -- which is
+        a `## ` section of its own and carries a link per entry, so counting links across
+        the whole note counts each of them twice.
+
+        This used to be found by splitting on "\n## 0", which worked only while an entry
+        heading's hour began with a zero: the test passed before ten in the morning and
+        failed every afternoon, on CI's clock as much as on a container's. The heading
+        after the contents list is the first entry whatever time it is. */
         let transcript = written
-            .split_once("\n## 0")
+            .split_once(CONTENTS_HEADING)
+            .and_then(|(_, rest)| rest.split_once("\n## "))
             .map(|(_, rest)| rest)
             .unwrap_or(&written);
         let links = reader::links_in(transcript);
