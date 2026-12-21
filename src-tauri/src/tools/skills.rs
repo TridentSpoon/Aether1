@@ -404,6 +404,49 @@ fn terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The phrases a skill uses to say what it is *not* for.
+///
+/// Closed and short, and every one of them is an explicit instruction to the reader rather
+/// than a hedge: "however", "but" and "prefer" are deliberately absent, because a
+/// description that merely qualifies itself is still claiming the subject it qualifies.
+///
+/// Matched case-insensitively against the description, and the earliest one found cuts it in
+/// two. This reads the convention the skills themselves follow -- say what the skill is for,
+/// then say what it is not for, in that order, last -- rather than trying to parse English.
+const EXCLUSION_MARKERS: &[&str] = &[
+    "do not use",
+    "don't use",
+    "do not trigger",
+    "don't trigger",
+    "do not apply",
+    "never use",
+    "never trigger",
+    "not for ",
+    "skip only",
+    "skip when",
+    "skip if",
+];
+
+/// A description cut into what the skill claims and what it disclaims.
+///
+/// Both halves matter and they matter differently: a word in the first half is the skill
+/// saying "this is my subject", and the same word in the second half is the skill saying
+/// "this is the one you want instead", which is the *opposite* signal, not a weaker one.
+/// Treating the second half as silence would still leave `xlsx` losing "make me a
+/// spreadsheet" to whichever other skill happened to mention the word in passing; treating
+/// it as a penalty is what makes the author's own effort count.
+fn claim_and_disclaimer(description: &str) -> (&str, &str) {
+    let lower = description.to_lowercase();
+    match EXCLUSION_MARKERS
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()
+    {
+        Some(at) => description.split_at(at),
+        None => (description, ""),
+    }
+}
+
 /// How well a skill answers a query. Zero means it does not.
 ///
 /// Deliberately crude: a name match counts for more than a description match, and a
@@ -415,17 +458,31 @@ fn terms(text: &str) -> Vec<String> {
 /// The comparison is by whole word. It used to be `contains`, and a substring match over a
 /// 15 KB body is not a weak signal but a wrong one: it is how "the" reached `theme-factory`
 /// through its name, and the same fault the vault's own search still has.
-fn score(skill: &Skill, query: &[String]) -> u32 {
+fn score(skill: &Skill, query: &[String]) -> i32 {
+    let (claim, disclaimer) = claim_and_disclaimer(&skill.description);
     let name = words(&skill.name);
-    let description = words(&skill.description);
+    let claimed = words(claim);
+    let disclaimed = words(disclaimer);
     let body = words(&skill.body);
     let mut total = 0;
     for term in query {
         if name.contains(term) {
             total += 8;
         }
-        if description.contains(term) {
+        if claimed.contains(term) {
             total += 4;
+        }
+        // As heavy as a name match, and negative, so that a skill which has gone to the
+        // trouble of naming the word it does not want is pushed under one that merely
+        // mentions it -- and under zero, where `rank` drops it, when that is all it had.
+        //
+        // Only when the claim half does not use the word as well. A word in both halves is
+        // the ordinary way one of these is written -- `docx` says it is for "document
+        // generation" and then that it is not for "coding tasks unrelated to document
+        // generation" -- and penalising that cost `docx` its own "Turn these notes into a
+        // Word document", which is measured and was the first version of this.
+        if disclaimed.contains(term) && !claimed.contains(term) {
+            total -= 8;
         }
         if body.contains(term) {
             total += 1;
@@ -447,10 +504,10 @@ fn score(skill: &Skill, query: &[String]) -> u32 {
 /// touches on the way past.
 fn claims_the_query(skill: &Skill, query: &[String]) -> bool {
     let name = words(&skill.name);
-    let description = words(&skill.description);
+    let claimed = words(claim_and_disclaimer(&skill.description).0);
     query
         .iter()
-        .any(|term| name.contains(term) || description.contains(term))
+        .any(|term| name.contains(term) || claimed.contains(term))
 }
 
 /// The skills that answer a query, best first.
@@ -467,7 +524,7 @@ pub fn rank(skills: Vec<Skill>, query: &str) -> Vec<Skill> {
     if query.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u32, Skill)> = skills
+    let mut scored: Vec<(i32, Skill)> = skills
         .into_iter()
         .filter(|skill| claims_the_query(skill, &query))
         .map(|skill| (score(&skill, &query), skill))
@@ -1008,17 +1065,14 @@ mod tests {
         }
     }
 
-    /// What this scorer still gets wrong, pinned so that it is a known limit rather than a
-    /// surprise. A description that names a word only to exclude itself scores on that word
-    /// exactly as if it had claimed it.
-    ///
-    /// Both live instances were driven: `docx` wins "Make me a spreadsheet of the quarterly
-    /// numbers" because its description ends "Do NOT use for PDFs, spreadsheets, Google
-    /// Docs...", and `claude-api` wins "Restart the Ollama service" because its own SKIP
-    /// clause names Ollama. Reading a negation needs the model, or a convention the spec
-    /// does not have; word overlap cannot see it.
+    /// A word a description names only to *exclude* itself used to score as if it had been
+    /// claimed, and it decided two queries outright: `docx` won "make me a spreadsheet"
+    /// because it ends "Do NOT use for PDFs, spreadsheets, Google Docs...", and `claude-api`
+    /// won "restart the Ollama service" because its own SKIP clause names Ollama. Driven
+    /// against the nineteen published skills, both are now out of their query's results
+    /// entirely rather than first.
     #[test]
-    fn a_description_that_excludes_a_word_still_matches_it() {
+    fn a_word_a_description_excludes_counts_against_it() {
         let docx = skill(
             "docx",
             "Create and edit Word documents. Do NOT use for PDFs, spreadsheets, or Google Docs.",
@@ -1029,12 +1083,53 @@ mod tests {
             "Use this skill any time a spreadsheet file is the primary input or output.",
             "Nothing.",
         );
+        assert!(score(&docx, &terms("spreadsheet")) < 0);
         let hits = rank(vec![docx, xlsx], "Make me a spreadsheet");
         assert_eq!(
-            hits.first().map(|s| s.name.as_str()),
-            Some("docx"),
-            "the negation is still read as a claim -- change this test when that changes"
+            hits.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["xlsx"],
+            "the disclaimer should take docx out, not merely demote it"
         );
+    }
+
+    /// And a word in *both* halves is claimed, not disclaimed.
+    ///
+    /// This is the ordinary way one of these is written -- `docx` says it is for "document
+    /// generation" and then that it is not for "coding tasks unrelated to document
+    /// generation" -- and penalising it cost `docx` its own "Turn these notes into a Word
+    /// document". Measured: that was the first cut of this and it scored 9/12 where the
+    /// version without any negation handling scored 10.
+    #[test]
+    fn a_word_used_on_both_sides_is_still_a_claim() {
+        let both = skill(
+            "docx",
+            "Turn content into a polished Word document. \
+             Do NOT use for coding tasks unrelated to document generation.",
+            "Nothing.",
+        );
+        assert!(score(&both, &terms("document")) > 0);
+        assert!(!rank(vec![both], "Turn these notes into a Word document").is_empty());
+    }
+
+    /// Where word overlap runs out, pinned so that the floor is a known one.
+    ///
+    /// "Make me a spreadsheet of the quarterly numbers" reaches `xlsx` through one claim
+    /// word, "spreadsheet", and any skill whose description happens to say "make" reaches it
+    /// through one claim word too -- and a tie is broken by name. Measured across the
+    /// nineteen, "make" is in 2 descriptions and "spreadsheet" in 1, so weighting by how
+    /// rare a term is would not separate them either; telling the subject from the verb needs
+    /// something this scorer does not have. Left as it is rather than tuned until this one
+    /// query passes, which would be fitting the weights to the test set.
+    #[test]
+    fn two_skills_matching_one_word_each_are_a_tie_the_name_breaks() {
+        let xlsx = skill(
+            "xlsx",
+            "Use this skill any time a spreadsheet file is the primary input or output.",
+            "Nothing.",
+        );
+        let maker = skill("gif-maker", "Make an animated GIF.", "Nothing.");
+        let query = terms("Make me a spreadsheet of the quarterly numbers");
+        assert_eq!(score(&xlsx, &query), score(&maker, &query));
     }
 
     #[test]
