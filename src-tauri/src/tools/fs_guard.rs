@@ -234,13 +234,17 @@ fn denied(path: &Path) -> bool {
 /// repository checks in to show which variables exist hold none, and are what someone
 /// asking "what does this project need set" wants read.
 ///
-/// Only the three names that say "this is an illustration". `.env.dist` and
-/// `.env.defaults` are not on the list: both are commonly the file real values are kept
+/// Only the names that say "this is not where the values are". `.env.dist` and
+/// `.env.defaults` are not among them: both are commonly the file real values are kept
 /// in, and the exemption is keyed on the name, not on anything about the contents.
+///
+/// `.env.schema` is the fourth, and it is the one that is not keyed on the name alone: it
+/// is an `@env-spec` schema, which declares for each variable whether it is sensitive, and
+/// [`super::env_spec`] withholds the value of every item the file itself marks. See that
+/// module for why the schema is worth reading and why the name is not what is trusted.
 fn env_file(name: &str) -> bool {
-    const TEMPLATES: &[&str] = &["example", "sample", "template"];
     name.strip_prefix(".env.")
-        .is_some_and(|rest| !TEMPLATES.contains(&rest))
+        .is_some_and(|_| !super::env_spec::readable_env_file(name))
 }
 
 /// Files that run by themselves later: shell start-up files, things the desktop or systemd
@@ -705,6 +709,9 @@ mod tests {
             "/home/t/app/.env.production",
             "/home/t/app/.env.dist",
             "/home/t/app/.env.defaults",
+            // Not the schema itself: a second extension on it is somebody's own file and
+            // nothing says its values are kept elsewhere.
+            "/home/t/app/.env.schema.local",
             "/home/t/.config/microsoft-edge/Default/Login Data",
         ] {
             assert!(denied(Path::new(path)), "{path} should be off limits");
@@ -713,6 +720,11 @@ mod tests {
             "/home/t/app/.env.example",
             "/home/t/app/.env.sample",
             "/home/t/app/.env.template",
+            /* An `@env-spec` schema: the committed file that describes every variable and
+            says which are secret. `read_file` withholds the value of each one the file
+            marks sensitive -- see `tools::env_spec` -- which is what makes reading the
+            name safe rather than a hope about what is in it. */
+            "/home/t/app/.env.schema",
             "/home/t/app/environ",
             "/home/t/app/cmdline",
             "/proc/cmdline",

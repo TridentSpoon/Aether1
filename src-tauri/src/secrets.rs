@@ -198,6 +198,33 @@ pub fn has(db: &MemoryDb, name: &str) -> bool {
     storage_of(db, name) != Storage::None
 }
 
+/// Whether a settings name is one this module files a secret under, and therefore one no
+/// reader may hand out.
+///
+/// **This is the declaration, and the only one.** The reason it exists: `get_settings`
+/// used to decide what to hide with a `starts_with("llm_api_key")` of its own, which is a
+/// rule about *this reader* rather than about the value. [`store`] files a secret under
+/// whatever name it is given and, where the machine has no credential store, the name is a
+/// plain settings row -- so a secret added under a name that reader had never heard of was
+/// served to the page, and over `--serve --lan` to a paired device, in the clear. That is
+/// what happened to `vault::seal`'s `KEY_NAME`, the key its tamper ledger is sealed under:
+/// filed correctly through `store`, redacted by nothing.
+///
+/// So sensitivity is declared once, here, beside the thing that stores it, and every
+/// reader asks. A new secret adds its name to this function in the same commit that calls
+/// [`store`] with it; `scripts/check_secret_names.sh` fails the build when a call site
+/// names something this file has never heard of.
+pub fn is_secret_name(name: &str) -> bool {
+    // Every provider's own key (`llm_api_key_openai` and friends, from
+    // `llm::key_setting_for`) and the shared slot `llm::SHARED_KEY_SETTING` the pane's one
+    // box is bound to.
+    name.starts_with(crate::llm::SHARED_KEY_SETTING)
+        // The gateway's key, which is a provider key under a name of its own.
+        || name == crate::llm::GATEWAY_KEY_SETTING
+        // `vault::seal`'s ledger key.
+        || name == crate::vault::seal::KEY_NAME
+}
+
 /// Moves whatever keys are in the settings table into the keychain, once, at startup.
 ///
 /// Without this, a key only leaves the plain-text row on the day its owner next opens

@@ -1246,9 +1246,13 @@ pub fn get_settings(engine: &LlmEngine) -> Value {
     recognised and ignored. An empty box still means empty: an operator clearing a key is
     asking for it to go. */
     if let Some(settings_obj) = settings.as_object_mut() {
+        /* What is secret is declared where it is stored, not guessed here by the shape of
+        its name -- see `secrets::is_secret_name`. The reader that decided for itself
+        served `vault_seal_key` to the page in the clear on every machine without a
+        credential store. */
         let secret_names: Vec<String> = settings_obj
             .keys()
-            .filter(|name| name.starts_with("llm_api_key"))
+            .filter(|name| crate::secrets::is_secret_name(name))
             .cloned()
             .chain(std::iter::once(llm::GATEWAY_KEY_SETTING.to_string()))
             .collect();
@@ -1779,7 +1783,7 @@ pub fn save_settings(engine: &LlmEngine, settings: Value) -> Result<(), String> 
         // A secret never goes in the settings table. It is handled below, through
         // `secrets`, and a plain `set_setting` here would write the sentinel the page
         // was given in place of the key -- storing the literal text of the dots.
-        if key.starts_with("llm_api_key") || key == llm::GATEWAY_KEY_SETTING {
+        if crate::secrets::is_secret_name(key) {
             continue;
         }
         engine
@@ -5746,6 +5750,34 @@ mod provider_account_tests {
             shown["settings"][llm::SHARED_KEY_SETTING],
             serde_json::json!(crate::secrets::SAVED),
             "the key box should show that there is a key"
+        );
+    }
+
+    /// A secret that is not a provider key is a secret too. Driven first at `7f9f8b4`
+    /// against the real binary: `GET /api/settings` answered with `vault_seal_key` in full
+    /// -- the key the vault's tamper ledger is sealed under -- because the reader hid what
+    /// looked like a provider key rather than what `secrets` had filed.
+    #[test]
+    fn a_secret_stored_under_any_other_name_is_not_sent_back_either() {
+        let engine = engine("seal_key_redaction");
+        // The fallback store is the case that leaked: a machine with no credential store
+        // keeps the key in a settings row, which is what the reader answers from.
+        crate::secrets::use_settings_table_only();
+        assert_eq!(
+            crate::secrets::store(
+                engine.db(),
+                crate::vault::seal::KEY_NAME,
+                "4529ed73898d17ab779e59aec0ec98c9e797216ba4050fc3f340e174809569f1",
+            ),
+            crate::secrets::Storage::Settings,
+            "the case this is about is the settings-row fallback"
+        );
+
+        let shown = get_settings(&engine);
+        let text = shown.to_string();
+        assert!(
+            !text.contains("4529ed73898d17ab"),
+            "the settings reply still carries the vault seal key: {text}"
         );
     }
 
