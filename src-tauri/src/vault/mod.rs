@@ -1436,9 +1436,15 @@ mod tests {
         assert_eq!(day, same_day, "one note for the day, as before");
 
         let written = std::fs::read_to_string(root.join(&day)).unwrap();
-        // The entries themselves, past the contents list the note opens with.
+        /* The entries themselves, past the contents list the note opens with. Found by
+        walking from the contents heading to the next heading of any kind: this used to
+        split on "\n## 0", which only finds an entry whose hour is zero-padded, so between
+        10:00 and midnight it found nothing, fell back to the whole note, and counted the
+        contents list's links as well. A test that passes for ten hours a day and fails for
+        fourteen is worse than one that fails always. */
         let transcript = written
-            .split_once("\n## 0")
+            .split_once(CONTENTS_HEADING)
+            .and_then(|(_, rest)| rest.split_once("\n## "))
             .map(|(_, rest)| rest)
             .unwrap_or(&written);
         let links = reader::links_in(transcript);
