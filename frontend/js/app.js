@@ -3486,6 +3486,33 @@ document.addEventListener('DOMContentLoaded', () => {
         return card;
     }
 
+    /* Why a tool that refuses "stop asking" refuses it, in its own words.
+       Served by /api/tools from the classification packet in src/tools/packet.rs, which is
+       checked against the registry on every build -- so the sentence on the card cannot
+       drift from what the tool actually is. It used to be written here, and it was wrong
+       for every such tool but one: `install_update`, `self_repair`, `browser` and
+       `add_connector` are all asked about every time, and the card told the operator that
+       "approving it once would approve every command", which is true of `run_command`
+       alone. A hand-written sentence about a list of tools goes stale the moment the list
+       does, which is the same fault the packet exists to end. */
+    const toolReasons = new Map();
+
+    async function loadToolReasons() {
+        if (toolReasons.size) return;
+        try {
+            const catalog = IS_TAURI
+                ? await tauriInvoke('get_tools_rust')
+                : await toolsApi('/api/tools');
+            for (const entry of (catalog && catalog.classification) || []) {
+                if (entry && entry.tool && entry.why) toolReasons.set(entry.tool, entry.why);
+            }
+        } catch (e) {
+            /* The card falls back to its own wording rather than waiting on a request: a
+               missing sentence is a worse card, an unanswered one is no card at all. */
+            console.warn('[AETHER1] could not load why a tool is asked about:', e);
+        }
+    }
+
     function renderApprovalCard(action) {
         if (action.tool === 'ask_operator') return renderQuestionCard(action);
         const card = document.createElement('div');
@@ -3546,7 +3573,11 @@ document.addEventListener('DOMContentLoaded', () => {
                    ticked at all. The tick that exists is per tool, in Settings. */
                 : action.tool === 'use_connector'
                     ? 'Approving this runs one tool of one connector, once. To stop being asked about this tool, tick it under Connectors in Settings — which allows that tool alone.'
-                    : `${action.tool} is asked about every time — approving it once would approve every command.`;
+                    /* The tool's own reason where there is one, and only the bare fact
+                       where there is not -- never another tool's reason. */
+                    : toolReasons.has(action.tool)
+                        ? `${action.tool} is asked about every time. ${toolReasons.get(action.tool)}`
+                        : `${action.tool} is asked about every time.`;
         }
 
         const buttons = document.createElement('div');
@@ -3860,6 +3891,7 @@ document.addEventListener('DOMContentLoaded', () => {
     /// each turn and on load, because a proposal outlives the conversation that made it.
     async function refreshPendingApprovals() {
         try {
+            await loadToolReasons();
             const pending = IS_TAURI
                 ? await tauriInvoke('pending_actions_rust')
                 : await toolsApi('/api/actions/pending');
@@ -5311,6 +5343,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 modeFacts.tools = IS_TAURI
                     ? await tauriInvoke('get_tools_rust')
                     : await toolsApi('/api/tools');
+                for (const entry of (modeFacts.tools.classification) || []) {
+                    if (entry && entry.tool && entry.why) toolReasons.set(entry.tool, entry.why);
+                }
             } else if (mode === 'code') {
                 modeFacts.settings = await fetchStoredSettings();
                 modeFacts.codeAdvice = await fetchCodeAdvice();

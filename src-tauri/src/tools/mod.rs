@@ -22,6 +22,7 @@ mod eventlog;
 pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
+pub mod packet;
 pub mod protocol;
 pub(crate) mod selfcheck;
 pub mod skills;
@@ -774,6 +775,12 @@ pub fn catalog(db: &crate::llm::MemoryDb, registry: &Registry) -> Value {
         "tools": registry.schemas(),
         "always_allowed": consent::always_allowed(db),
         "proposal_ttl_minutes": consent::PROPOSAL_TTL_MINUTES,
+        /* Deliberately a key of its own and not a field on each schema. `schemas_json` is
+           what the catalogue is *costed* with against the context window, and the written
+           reasons are long -- folding them into a schema would quietly add kilobytes to a
+           figure several measurements depend on, while none of it would ever reach the
+           model. This half is for the operator. */
+        "classification": packet::PACKET,
     })
 }
 
