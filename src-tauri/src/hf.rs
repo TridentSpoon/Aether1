@@ -579,6 +579,9 @@ pub fn parse_quants(repo_id: &str, body: &Value, machine: Machine, card: Card) -
                 // Ollama takes the whole set from the one name, and listing `-00002-of-
                 // 00009` as a thing to download would be a choice nobody should make.
                 .filter(|(name, _)| !is_later_shard(name))
+                // A projector or a drafter is not a model, however ordinary the
+                // quantisation in its name looks. See `is_an_accessory`.
+                .filter(|(name, _)| !is_an_accessory(name))
                 .filter_map(|(name, bytes)| {
                     let label = quant_label(name)?;
                     /* The whole fit, where there is enough to compute one: the weights off
@@ -649,6 +652,51 @@ fn is_later_shard(name: &str) -> bool {
     lowered.contains("-of-") && !lowered.contains("00001-of-")
 }
 
+/// The parts of a repository that are shipped *beside* a model rather than being one.
+///
+/// A GGUF repository used to hold one thing in several precisions. It increasingly holds
+/// three: the weights, a `mmproj-` multimodal projector that has to be loaded alongside
+/// them before the model can see an image, and a `dflash-`/`draft-` drafter that a server
+/// runs in front of them for speculative decoding. All three are `.gguf`, and all three
+/// carry an ordinary quantisation in the filename -- so without this, a projector and a
+/// drafter arrive here indistinguishable from the model and are offered as things to
+/// download and talk to.
+///
+/// Meta's Muse Glimmer 1.5 is the case that found it, and found it the expensive way round.
+/// Unsloth's model files there are `UD-Q4_K_XL` and `UD-IQ4_XS`, so the repository contains
+/// **no `Q4_K_M` model at all** -- and `Quant::preferred`, which is the row the panel marks
+/// as the one to take unless there is a reason not to, keys on exactly that label. The only
+/// candidates for it were the 1.66GB projector and the 1.88GB drafter. On a 16GB card the
+/// drafter won it, as the one row in the repository that fits with a full window, while
+/// every real four-bit row correctly said it did not. Follow the recommendation and you
+/// download 1.88GB and hold a conversation with a speculative drafter.
+///
+/// A deny-list rather than a rule for recognising a model, and deliberately: there is no
+/// positive mark that says "these are weights you can talk to". Every GGUF in a repository
+/// is a model unless its name says which accessory it is, and the names that say so are a
+/// short and well-established list. The cost of being wrong runs the safe way too -- an
+/// unknown accessory is offered, which is today's behaviour, and a model whose name happens
+/// to carry one of these words is hidden, which is visible immediately.
+fn is_an_accessory(name: &str) -> bool {
+    /// Matched as whole dash- or dot-separated pieces, so `mmproj-Qwen-Q8_0.gguf` and
+    /// `Qwen-mmproj-Q8_0.gguf` are both caught and a model that merely contains the letters
+    /// is not.
+    const ACCESSORY: &[&str] = &[
+        "mmproj",
+        "mmprojector",
+        "projector",
+        "proj",
+        "dflash",
+        "draft",
+        "drafter",
+    ];
+    let Some(base) = name.rsplit('/').next() else {
+        return false;
+    };
+    base.split(['-', '.'])
+        .any(|piece| ACCESSORY.contains(&piece.to_lowercase().as_str()))
+}
+
 /// The quantisation out of a filename.
 ///
 /// Conventionally the last dash-separated piece before `.gguf`, and conventionally is as
@@ -691,6 +739,74 @@ fn bit_width(label: &str) -> u32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The names the accessory filter has to catch, and the ones it must not.
+    #[test]
+    fn a_projector_and_a_drafter_are_not_models() {
+        for accessory in [
+            "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            "dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf",
+            "Qwen2-VL-7B-mmproj-f16.gguf",
+            "draft-Llama-3-1B-Q4_K_M.gguf",
+        ] {
+            assert!(is_an_accessory(accessory), "{accessory} is not a model");
+        }
+        for model in [
+            "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "Qwen3-8B-Q4_K_M.gguf",
+            // The letters appear, but not as a piece of their own.
+            "Projectile-7B-Q4_K_M.gguf",
+        ] {
+            assert!(!is_an_accessory(model), "{model} is a model");
+        }
+    }
+
+    /// Meta's Muse Glimmer 1.5, which found this: the repository ships the weights, a
+    /// `mmproj` projector and a `dflash` drafter, and the model files are `UD-Q4_K_XL` and
+    /// `UD-IQ4_XS` -- so there is **no `Q4_K_M` model in it**, and `preferred` keys on that
+    /// label. Before the accessory filter the drafter took the recommended row, and on a
+    /// 16GB card it was the only row in the whole repository reported as fitting.
+    #[test]
+    fn the_recommended_row_is_never_a_drafter_or_a_projector() {
+        let body = json!({
+            "siblings": [
+                { "rfilename": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "size": 15_686_273_120u64 },
+                { "rfilename": "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "size": 15_678_766_368u64 },
+                { "rfilename": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", "size": 10_740_580_128u64 },
+                { "rfilename": "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "size": 1_664_293_824u64 },
+                { "rfilename": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "size": 1_883_987_232u64 },
+                { "rfilename": "README.md", "size": 13_935u64 },
+            ]
+        });
+        let desktop = fit::Machine {
+            ram_total_gb: 16.0,
+            vram_gb: Some(16.0),
+        };
+        let quants = parse_quants(
+            "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+            &body,
+            desktop,
+            Card::default(),
+        );
+
+        for quant in &quants {
+            assert!(
+                !is_an_accessory(&quant.file),
+                "{} is offered as a model",
+                quant.file
+            );
+        }
+        assert!(
+            !quants.iter().any(|q| q.preferred),
+            "nothing in this repository is Q4_K_M, so nothing should be recommended: {:?}",
+            quants.iter().map(|q| &q.file).collect::<Vec<_>>()
+        );
+        // And the three real rows survive, so the filter has not eaten the repository.
+        assert_eq!(quants.len(), 3, "{quants:?}");
+    }
 
     #[test]
     fn a_family_that_cannot_call_tools_is_reported_before_its_base_model() {
