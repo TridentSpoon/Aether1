@@ -100,10 +100,75 @@ pub fn withhold_sensitive(text: &str) -> Option<(String, usize)> {
     (withheld > 0).then_some((out, withheld))
 }
 
-/// The decorator text of a comment line, if it is one that carries any.
+/// Every decorator `@env-spec` defines, read off varlock's own `decorators.ts` at
+/// `590cf73`.
+///
+/// A list rather than "any word with an `@` in it", because an ordinary comment in a
+/// template -- `# ask dave@example.com` -- would otherwise opt the whole file into schema
+/// handling, and with no `@defaultSensitive` header its `PORT=8080` would be withheld with
+/// a notice claiming the file had marked it sensitive. Found by Codex on PR #374.
+///
+/// A decorator this list has not heard of is read as prose, so a file using only some
+/// future decorator is read exactly as it is today: as a template, untouched. That is the
+/// safe direction -- the unsafe one would be withholding what nobody marked.
+const KNOWN: &[&str] = &[
+    "auditExtraPatterns",
+    "auditIgnore",
+    "auditIgnoreKeys",
+    "auditIgnorePaths",
+    "cache",
+    "currentEnv",
+    "defaultDynamic",
+    "defaultRequired",
+    "defaultSensitive",
+    "deprecated",
+    "disable",
+    "disableProcessEnvInjection",
+    "docs",
+    "docsUrl",
+    "dynamic",
+    "encryptInjectedEnv",
+    "envFlag",
+    "example",
+    "icon",
+    "import",
+    "injectUndefinedAsEmpty",
+    "internal",
+    "optional",
+    "placeholder",
+    "plugin",
+    "preventLeaks",
+    "proxy",
+    "proxyConfig",
+    "public",
+    "required",
+    "sensitive",
+    "setValuesBulk",
+    "static",
+    "tag",
+    "type",
+    "warn",
+];
+
+/// The decorator text of a comment line, if it is one that carries a decorator this knows.
 fn decorators(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix('#')?;
-    rest.contains('@').then_some(rest)
+    rest.split_whitespace()
+        .any(|token| decorator_name(token).is_some_and(|name| KNOWN.contains(&name)))
+        .then_some(rest)
+}
+
+/// The name of a decorator token: `@type=port` and `@proxy(domain=x)` are both `proxy`-
+/// shaped, and `dave@example.com` is not a decorator at all because it does not start
+/// with the `@`.
+fn decorator_name(token: &str) -> Option<&str> {
+    let rest = token.trim_start_matches('#').strip_prefix('@')?;
+    let name = rest
+        .split(['=', '(', ','])
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    (!name.is_empty()).then_some(name)
 }
 
 /// `KEY` and the raw value, for a line that sets one.
@@ -198,10 +263,20 @@ fn is_literal(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
-    // `fn(...)`: a resolver call, which is a reference and not a value.
+    /* `fn(...)`: a resolver call, which names where a secret is kept rather than being
+    one -- `op(op://my-vault/database-password/password)` is the whole point of the file
+    and hiding it would hide the useful half.
+
+    Only where the call carries no quoted string, though. `fallback(${OTHER}, "prod-secret")`
+    is a call with a secret inside it, and exempting the expression because of its shape
+    would hand that secret over whole. Found by Codex on PR #374. A legitimate reference
+    written in quotes is withheld by this, which costs context and never a secret -- the
+    error worth making. */
     if let Some((head, rest)) = value.split_once('(') {
         if rest.ends_with(')')
             && !head.is_empty()
+            && !rest.contains('"')
+            && !rest.contains('\'')
             && head
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '/')
@@ -292,6 +367,31 @@ mod tests {
         assert_eq!(withheld, 1);
         assert!(out.contains("PUBLIC_URL=http://example.com"), "{out}");
         assert!(!out.contains("http://inside"), "{out}");
+    }
+
+    #[test]
+    fn an_email_in_a_comment_is_not_a_decorator() {
+        // Codex, PR #374: `rest.contains('@')` opted a plain template into schema
+        // handling, and with no header default its port vanished behind a notice saying
+        // the file had marked it sensitive.
+        let text = "# ask dave@example.com which port to use\nAPI_PORT=8080\n";
+        assert!(withhold_sensitive(text).is_none(), "{text}");
+    }
+
+    #[test]
+    fn a_decorator_this_does_not_know_is_read_as_prose() {
+        let text = "# @somethingNewInTheSpec\nAPI_PORT=8080\n";
+        assert!(withhold_sensitive(text).is_none(), "{text}");
+    }
+
+    #[test]
+    fn a_call_carrying_a_quoted_literal_is_not_a_reference() {
+        // Codex, PR #374: the shape of a call was enough to exempt it, so a secret
+        // written as one of its arguments went to the model whole.
+        let text = "# @sensitive\nTOKEN=fallback(${OTHER}, \"prod-secret\")\n";
+        let (out, withheld) = withhold_sensitive(text).expect("withheld");
+        assert_eq!(withheld, 1);
+        assert!(!out.contains("prod-secret"), "{out}");
     }
 
     #[test]

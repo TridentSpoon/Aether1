@@ -877,7 +877,6 @@ mod tests {
         }
     }
 
-    #[test]
     /// The reply that goes to the page, `--serve` and every paired device says a key
     /// exists and never what it is. Driven at `7f9f8b4`: it carried the key in full.
     #[test]
