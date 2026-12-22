@@ -2306,11 +2306,13 @@ impl LlmEngine {
                         sender: "user".to_string(),
                         text: current_prompt,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     history.push(Message {
                         sender: "assistant".to_string(),
                         text: raw,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     current_prompt = crate::tools::protocol::malformed_notice(&malformed);
                     continue;
@@ -2361,11 +2363,13 @@ impl LlmEngine {
                         sender: "user".to_string(),
                         text: current_prompt,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     history.push(Message {
                         sender: "assistant".to_string(),
                         text: raw,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     current_prompt = crate::tools::protocol::forged_notice();
                     continue;
@@ -2437,11 +2441,13 @@ impl LlmEngine {
                             sender: "user".to_string(),
                             text: current_prompt,
                             timestamp: String::new(),
+                            mode: None,
                         });
                         history.push(Message {
                             sender: "assistant".to_string(),
                             text: raw,
                             timestamp: String::new(),
+                            mode: None,
                         });
                         current_prompt = notice;
                     }
@@ -2562,11 +2568,13 @@ impl LlmEngine {
                     sender: "user".to_string(),
                     text: current_prompt,
                     timestamp: String::new(),
+                    mode: None,
                 });
                 history.push(Message {
                     sender: "assistant".to_string(),
                     text: raw,
                     timestamp: String::new(),
+                    mode: None,
                 });
                 current_prompt = crate::tools::protocol::format_results(&results);
             }
@@ -3512,6 +3520,17 @@ impl LlmEngine {
 
     pub fn add_message(&self, session_id: &str, sender: &str, text: &str) {
         let _ = self.db.add_message(session_id, sender, text);
+    }
+
+    /// A message, with the mode it was said in. See `MemoryDb::add_message_in`.
+    pub fn add_message_in(
+        &self,
+        session_id: &str,
+        sender: &str,
+        text: &str,
+        mode: Option<crate::turn_mode::Mode>,
+    ) {
+        let _ = self.db.add_message_in(session_id, sender, text, mode);
     }
 
     /// The companion's own model as a checker, when it is a local one -- for the checks
@@ -5262,6 +5281,7 @@ mod tests {
                 sender: if i % 2 == 0 { "user" } else { "a1" }.to_string(),
                 text: format!("turn {i}, which is a short line of about twenty tokens or so"),
                 timestamp: String::new(),
+                mode: None,
             })
             .collect();
         // 16,384 less a quarter for the reply, less a generous 8,000 for prompt and tools.
@@ -5283,6 +5303,7 @@ mod tests {
                 sender: "user".to_string(),
                 text: "x".repeat(400), // 100 tokens at four characters each
                 timestamp: i.to_string(),
+                mode: None,
             })
             .collect();
         let sent = history_within_budget(rows, 250);
@@ -5313,6 +5334,7 @@ mod tests {
                 sender: "user".to_string(),
                 text: "x".repeat(4_000),
                 timestamp: String::new(),
+                mode: None,
             })
             .collect();
         let sent = history_within_budget(rows, 0);

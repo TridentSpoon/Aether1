@@ -4082,16 +4082,19 @@ mod tests {
                 sender: "user".to_string(),
                 text: "Claude?".to_string(),
                 timestamp: String::new(),
+                mode: None,
             },
             Message {
                 sender: "assistant".to_string(),
                 text: "[HUD Alert: ...]".to_string(),
                 timestamp: String::new(),
+                mode: None,
             },
             Message {
                 sender: "assistant".to_string(),
                 text: "Cognitive Core updated.".to_string(),
                 timestamp: String::new(),
+                mode: None,
             },
         ];
         let ctx = ChatContext {
@@ -5648,11 +5651,13 @@ mod failure_tests {
                 sender: "user".to_string(),
                 text: "first question".to_string(),
                 timestamp: String::new(),
+                mode: None,
             },
             Message {
                 sender: "a1".to_string(),
                 text: "first answer".to_string(),
                 timestamp: String::new(),
+                mode: None,
             },
         ];
         let ctx = ChatContext {

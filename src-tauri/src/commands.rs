@@ -48,6 +48,7 @@ pub fn generate_response_streamed(
         engine,
         prompt,
         session_id,
+        None,
         &[],
         sink,
         thought,
@@ -55,10 +56,25 @@ pub fn generate_response_streamed(
     )
 }
 
+/// A chat turn, in a conversation or in a piece of work.
+///
+/// `code_task` is the shared-workspace half of it. Chat has always had its own
+/// conversations and AETHER CODE its own transcript per task, and the two never met: a
+/// thing worked out in Chat had to be said again in Code before the coding model knew it.
+/// With a task named here the turn lands in *that task's* transcript instead -- the
+/// companion still answering, tagged as said in Chat (`crate::turn_mode`) so Code's own
+/// follow-up can see it and tell it from its own words.
+///
+/// What it is **not** is a way to name a conversation. The id is a task id and is resolved
+/// through `code_tasks::resolve`, which refuses one that names no task rather than falling
+/// back to whichever is in focus; the session is then derived from the task, never sent.
+/// That is the same rule `code_tasks` was written around -- see the note at the top of it.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_response_streamed_with_media(
     engine: &LlmEngine,
     prompt: String,
     session_id: Option<String>,
+    code_task: Option<String>,
     media: &[llm::providers::MediaAttachment],
     sink: llm::Sink,
     thought: llm::Sink,
@@ -68,11 +84,23 @@ pub fn generate_response_streamed_with_media(
         return Err("Add a message or image first".to_string());
     }
     validate_chat_media(media)?;
+    // Which piece of work this turn belongs to, if Chat is open on one. Resolved before
+    // anything is stored or asked, so a turn aimed at a task that has been deleted is
+    // refused here rather than landing in whichever conversation happens to be in focus.
+    let work = chat_task(engine, code_task.as_deref())?;
     // From here on the conversation is named by its stored key, which says whose it is --
     // see `crate::spaces`. Everything below that writes or reads history, raises a proposal
     // or journals the exchange is handed that key, so none of it can land in somebody
-    // else's conversation.
-    let session_id = crate::spaces::current().storage_key(&valid_session_id(session_id)?);
+    // else's conversation. A piece of work's key is derived from the task and belongs to
+    // the owner's space, which `chat_task` has already insisted on.
+    let session_id = match &work {
+        Some(task) => task.session(),
+        None => crate::spaces::current().storage_key(&valid_session_id(session_id)?),
+    };
+    // Said in Chat, in a transcript that also holds turns said in Code. Untagged in an
+    // ordinary conversation: a conversation has one mode and a tag on every row of it
+    // would be a fact nobody can use.
+    let said_in = work.as_ref().map(|_| crate::turn_mode::Mode::Chat);
 
     let stored_prompt = if media.is_empty() {
         prompt.clone()
@@ -84,7 +112,7 @@ pub fn generate_response_streamed_with_media(
             media.len()
         )
     };
-    engine.add_message(&session_id, "user", &stored_prompt);
+    engine.add_message_in(&session_id, "user", &stored_prompt, said_in);
 
     /* A child's or teen's message is read against the house rules before anything answers
     it, flow mode and instant commands included (`moderation`). Stored above either way, so
@@ -93,7 +121,7 @@ pub fn generate_response_streamed_with_media(
     if let crate::moderation::Screen::Answer(text) = crate::moderation::screen(engine, &prompt) {
         sink(&text);
         let agent_name = engine.agent_name();
-        engine.add_message(&session_id, &agent_name.to_lowercase(), &text);
+        engine.add_message_in(&session_id, &agent_name.to_lowercase(), &text, said_in);
         return Ok(serde_json::json!({
             "reply": text,
             "reasoning": "",
@@ -162,22 +190,33 @@ pub fn generate_response_streamed_with_media(
         &crate::tools::protocol::without_trace_lines(&reply),
         &cited,
     );
-    engine.add_message(&session_id, &agent_name.to_lowercase(), &stored_reply);
+    engine.add_message_in(
+        &session_id,
+        &agent_name.to_lowercase(),
+        &stored_reply,
+        said_in,
+    );
 
     // The exchange goes into the vault as well as the database, because the two are for
     // different things: the database is the transcript, and the vault is the part the
     // operator can open, edit and keep. Failure is reported here and nowhere else -- a
     // reply that was generated has been generated, and a full disk is not a reason to
     // replace it with an error.
-    if let Err(e) = crate::vault::journal_exchange(
-        engine.db(),
-        &session_id,
-        &agent_name,
-        &stored_prompt,
-        &stored_reply,
-    ) {
-        if crate::vault::journal_enabled(engine.db()) {
-            eprintln!("[AETHER1] Could not write the conversation to the vault: {e}");
+    // A turn in a piece of work is not journalled, for the reason the coding panel has
+    // never journalled one: `daily/` is the operator's own day, and a day of it filled with
+    // the back and forth of a build is the note nobody opens. The transcript keeps it, the
+    // task's own panel shows it, and the vault stays what it is.
+    if work.is_none() {
+        if let Err(e) = crate::vault::journal_exchange(
+            engine.db(),
+            &session_id,
+            &agent_name,
+            &stored_prompt,
+            &stored_reply,
+        ) {
+            if crate::vault::journal_enabled(engine.db()) {
+                eprintln!("[AETHER1] Could not write the conversation to the vault: {e}");
+            }
         }
     }
 
@@ -190,12 +229,52 @@ pub fn generate_response_streamed_with_media(
         text to what it names. Only what was cited: the rest was looked at and not used. */
         "sources": crate::tools::sources::to_json(&cited),
         "handover": handover.as_ref().map(handover_json),
+        /* Which piece of work this turn went into, or null for an ordinary conversation.
+        Reported rather than assumed: the window asked for a task and the backend is the
+        one that decides, so a reply that says nothing about it leaves the panel drawing a
+        turn where it guesses the turn went. */
+        "work": work.as_ref().map(|task| serde_json::json!({
+            "id": task.id,
+            "title": crate::code_tasks::titled(task, engine.db()),
+        })),
         /* What this one reply cost, beside the reply itself. The telemetry panel has
         always carried the session totals, and a session total cannot answer "why was
         that one slow" -- which is the question a 2.8 tok/s laptop makes somebody ask on
         every turn. */
         "stats": engine.last_turn_stats(),
     }))
+}
+
+/// The piece of work a Chat turn was aimed at, or `None` for an ordinary conversation.
+///
+/// Two refusals rather than one, and both are the door rather than a check somewhere later:
+///
+/// - **A task that is not a task.** `code_tasks::resolve` says so in words. Falling back to
+///   the task in focus would be the worse failure -- the words land somewhere, and the panel
+///   showing them is not the panel they went to.
+/// - **Anybody but the owner.** A piece of work has no space of its own: the task list is one
+///   settings row and a task's transcript is derived from its id (`code_tasks`), with no
+///   member's prefix anywhere in it. So a member's turn into a task would be written into
+///   the owner's transcript and read the owner's words back -- which is the one thing
+///   `crate::spaces` exists to make impossible. Refused here, for every space that is not
+///   the owner's: a child's, a teen's, an adult member's and a shared screen's alike. The
+///   interface does not draw the switch outside the owner's window either, and this is why
+///   that is the second line of defence and not the first.
+fn chat_task(
+    engine: &LlmEngine,
+    id: Option<&str>,
+) -> Result<Option<crate::code_tasks::Task>, String> {
+    let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if crate::spaces::current() != crate::spaces::Space::Owner {
+        return Err(
+            "A piece of work in AETHER CODE belongs to whoever runs this machine. \
+                    Your own conversations are here; the coding panel's are theirs."
+                .to_string(),
+        );
+    }
+    crate::code_tasks::resolve(engine.db(), Some(id)).map(Some)
 }
 
 fn validate_chat_media(media: &[llm::providers::MediaAttachment]) -> Result<(), String> {
@@ -3998,6 +4077,20 @@ pub fn code_chat_history(
                     "timestamp": message.timestamp,
                     "commands": commands,
                     "sources": sources,
+                    /* Which mode this turn was said in. Read from the row, and **`code`
+                    for a row that carries no tag** -- not as a guess but because, until
+                    this change, the coding panel was the only thing that could write into
+                    a task's transcript at all. Said here rather than in either panel so
+                    the two cannot disagree about one turn, and caught by review: without
+                    it, every reply in a task started before today came back untagged and
+                    the chat window signed it with the companion's name.
+
+                    Note this is the task's transcript and nothing else. `get_messages`
+                    still returns the honest `None` for an ordinary conversation, where the
+                    same inference would be false. */
+                    "mode": message
+                        .mode
+                        .unwrap_or_else(|| crate::turn_mode::Mode::Code.key().to_string()),
                 })
             })
             .collect(),
@@ -5644,6 +5737,194 @@ mod tests {
         assert_ne!(a, b, "two conversations asked for are two conversations");
         assert_eq!(valid_session_id(Some(a.clone())).unwrap(), a);
         assert!(a.starts_with('c'), "never empty, even at the epoch");
+    }
+
+    /* ---------------- Chat open on a piece of work ----------------------------------
+     *
+     * Step one of the shared workspace. The property under test in each case is where the
+     * words land, because that is the one thing a wrong answer here cannot be taken back:
+     * a turn written into the wrong transcript has been written.
+     */
+
+    /// A real companion turn, aimed at a piece of work, against a scripted model.
+    ///
+    /// Through `generate_response_streamed_with_media` and not around it: the thing being
+    /// tested is which session the turn is stored under, and that is decided inside it.
+    fn turn_into_work(
+        engine: &LlmEngine,
+        task: Option<&str>,
+        prompt: &str,
+    ) -> Result<Value, String> {
+        let (endpoint, _asked) =
+            crate::scripted_model::serving(vec![crate::scripted_model::said("Because of line 9.")]);
+        engine
+            .db()
+            .set_setting("llm_provider", &serde_json::json!("ollama"))
+            .unwrap();
+        engine
+            .db()
+            .set_setting("llm_endpoint", &serde_json::json!(endpoint))
+            .unwrap();
+        engine
+            .db()
+            .set_setting("llm_model", &serde_json::json!("scripted"))
+            .unwrap();
+        generate_response_streamed_with_media(
+            engine,
+            prompt.to_string(),
+            Some("default".to_string()),
+            task.map(str::to_string),
+            &[],
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+        )
+    }
+
+    /// The whole point of the step: something said in Chat about a piece of work is in that
+    /// work's transcript, tagged as said in Chat, so a Code follow-up can see it -- and is
+    /// *not* in the companion's own conversation, where it would be the same words twice.
+    #[test]
+    fn a_chat_turn_in_a_piece_of_work_is_in_codes_history() {
+        let engine = resume_engine("work_chat_turn");
+        let task = crate::code_tasks::create(engine.db(), "the red build").expect("a task");
+
+        let result =
+            turn_into_work(&engine, Some(&task.id), "why is the build red").expect("a turn");
+        assert_eq!(
+            result["work"]["id"].as_str(),
+            Some(task.id.as_str()),
+            "the reply says which piece of work it went into"
+        );
+
+        let history = code_chat_history(&engine, Some(&task.id)).expect("the task's transcript");
+        let asked = history
+            .iter()
+            .find(|row| row["text"].as_str() == Some("why is the build red"))
+            .expect("the question is in the piece of work");
+        assert_eq!(asked["mode"].as_str(), Some("chat"));
+        assert!(
+            history
+                .iter()
+                .any(|row| row["mode"].as_str() == Some("chat")
+                    && row["sender"].as_str() != Some("user")),
+            "and so is the answer, marked the same way: {history:?}"
+        );
+
+        assert!(
+            engine.db().get_messages("default", 50).unwrap().is_empty(),
+            "and none of it is in the conversation the window was otherwise in"
+        );
+    }
+
+    /// A Code turn in the same piece of work sees what Chat said. The history window is the
+    /// session's, so this is really a test that nothing filters the other mode back out --
+    /// which is exactly what a later "only my own turns" tidy-up would do.
+    #[test]
+    fn a_code_follow_up_sees_what_chat_said() {
+        let engine = resume_engine("work_code_sees_chat");
+        let task = crate::code_tasks::create(engine.db(), "the red build").expect("a task");
+        turn_into_work(&engine, Some(&task.id), "why is the build red").expect("a turn");
+
+        let history = engine
+            .db()
+            .get_messages(&task.session(), 50)
+            .expect("the window the coding model is handed");
+        assert!(
+            history
+                .iter()
+                .any(|m| m.text == "why is the build red" && m.mode.as_deref() == Some("chat")),
+            "the Chat turn is in the window Code reads: {history:?}"
+        );
+    }
+
+    /// **A task started before any of this existed reads as Code, not as nothing.**
+    ///
+    /// Caught by review. Every transcript already on disk is untagged, and the chat window
+    /// signs an untagged turn with the companion's name -- so without this, opening an old
+    /// piece of work in Chat showed its coding replies as the companion's words. It is not
+    /// a guess: until Chat could be pointed at a task, the coding panel was the only thing
+    /// that could write into one.
+    #[test]
+    fn a_task_from_before_this_existed_reads_as_code() {
+        let engine = resume_engine("work_legacy_rows");
+        let task = crate::code_tasks::create(engine.db(), "yesterday's work").expect("a task");
+        // Written the way every row in every existing task was written: no metadata.
+        engine
+            .db()
+            .add_message(&task.session(), "user", "why is the build red")
+            .unwrap();
+        engine
+            .db()
+            .add_message(&task.session(), "agent", "line 9")
+            .unwrap();
+
+        let history = code_chat_history(&engine, Some(&task.id)).expect("the transcript");
+        assert!(
+            history
+                .iter()
+                .all(|row| row["mode"].as_str() == Some("code")),
+            "{history:?}"
+        );
+        // And the honest answer is still what the store holds, for every other reader.
+        assert!(engine
+            .db()
+            .get_messages(&task.session(), 50)
+            .unwrap()
+            .iter()
+            .all(|m| m.mode.is_none()));
+    }
+
+    /// An id that names no task is refused in words, the way `code_tasks::resolve` refuses
+    /// one. Falling back to the task in focus is the failure worth naming: the words would
+    /// land somewhere, and the panel showing them is not the panel they went to.
+    #[test]
+    fn a_piece_of_work_that_is_not_there_is_refused() {
+        let engine = resume_engine("work_unknown_id");
+        let why = chat_task(&engine, Some("t-nothing")).expect_err("refused");
+        assert!(why.contains("no task called"), "{why}");
+        // And nothing was written on the way to the refusal.
+        assert!(engine.db().list_sessions_in(None, 50).unwrap().is_empty());
+    }
+
+    /// Saying nothing is an ordinary conversation, which is what every caller that has
+    /// never heard of a piece of work sends.
+    #[test]
+    fn saying_no_piece_of_work_is_an_ordinary_conversation() {
+        let engine = resume_engine("work_none");
+        assert!(chat_task(&engine, None).unwrap().is_none());
+        assert!(chat_task(&engine, Some("")).unwrap().is_none());
+        assert!(chat_task(&engine, Some("   ")).unwrap().is_none());
+    }
+
+    /// **A child's and a teen's window never see the switch, and could not use it if they
+    /// did.** A piece of work has no space of its own -- one settings row, and a transcript
+    /// key derived from the task id with no member prefix in it -- so a member's turn into
+    /// one would be written into the owner's transcript and would read the owner's words
+    /// back. Refused for every space that is not the owner's, which is a stronger rule than
+    /// "not children" and the only one that holds: the list itself is the owner's.
+    #[test]
+    fn nobody_but_the_owner_can_put_chat_into_a_piece_of_work() {
+        let engine = resume_engine("work_spaces");
+        let task = crate::code_tasks::create(engine.db(), "the red build").expect("a task");
+
+        for space in [
+            crate::spaces::Space::Member("m1f".to_string()),
+            crate::spaces::Space::Household,
+        ] {
+            let _speaking = crate::spaces::Speaking::begin(space.clone(), engine.db());
+            let why = chat_task(&engine, Some(&task.id)).expect_err("refused");
+            assert!(
+                why.contains("runs this machine"),
+                "{space:?} is told whose it is: {why}"
+            );
+        }
+
+        // The owner's own window, for contrast: the same id, accepted.
+        assert_eq!(
+            chat_task(&engine, Some(&task.id)).unwrap().map(|t| t.id),
+            Some(task.id)
+        );
     }
 }
 
