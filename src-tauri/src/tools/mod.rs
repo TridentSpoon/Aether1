@@ -110,7 +110,13 @@ pub trait Tool: Send + Sync {
     /// Anything about the arguments the flat schema cannot say -- how long, how many, what
     /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
     /// request is a message back to the model and never a card in front of the operator.
-    fn check(&self, _args: &Value) -> Result<(), String> {
+    ///
+    /// Given the context as well as the arguments, because some of what makes a request
+    /// malformed is about this machine rather than the JSON: `run_command` has to know where
+    /// the vault and AETHER1's own state are before it can say that a folder a script asked
+    /// for is one it may not have, and saying that *here* is the difference between the model
+    /// being told and the operator being shown a card for a call that would then be refused.
+    fn check(&self, _args: &Value, _ctx: &ToolContext) -> Result<(), String> {
         Ok(())
     }
 
@@ -569,7 +575,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
-    tool.check(args)?;
+    tool.check(args, ctx)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they

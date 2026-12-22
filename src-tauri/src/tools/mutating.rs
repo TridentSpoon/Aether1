@@ -408,6 +408,164 @@ impl Drop for OwnFolder {
     }
 }
 
+/// How many folders one call may ask to have in its box.
+///
+/// A limit because the card has to be readable: eight lines the operator can take in is a
+/// permission they gave, and thirty is a permission they scrolled past.
+const MOST_FOLDERS_IN_A_BOX: usize = 8;
+
+/// One folder a script asked for, as the operator will see it on the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    path: std::path::PathBuf,
+    write: bool,
+}
+
+/// Why a folder is too much to ask for in one go, or `None` if it is specific enough.
+///
+/// **This is the operator's rule, in his own words: "if a log needs to be read and a user
+/// grants access to root then that means find the logs in root and grant only that access."**
+/// The grant he gives on the card is for the paths the call named, so the narrowing has to
+/// happen before the card exists -- otherwise the model asks for `/`, he says yes to reading
+/// a log, and the box gets the machine.
+///
+/// The test is depth, which is the one thing a path says about itself without guessing at
+/// why it was asked for: the filesystem root and any top-level directory are areas rather
+/// than things, and so is the operator's home. `/var/log` is two deep and is a place where
+/// logs are; `/var` is one deep and is where everything else is too. A model that wanted the
+/// logs can name them, and the refusal says so.
+fn too_broad(path: &std::path::Path) -> Option<String> {
+    let depth = path.components().count().saturating_sub(1);
+    if depth == 0 {
+        return Some(
+            "that is the whole filesystem. Name the folder the work actually needs -- for \
+             logs, /var/log or the one file under it"
+                .to_string(),
+        );
+    }
+    if depth == 1 {
+        return Some(format!(
+            "{} is a whole area of the machine rather than a thing in it. Name what inside \
+             it the work needs: a grant of root is a grant to read the logs in root, not to \
+             read root",
+            path.display()
+        ));
+    }
+    if crate::paths::home_dir().is_some_and(|home| home == path) {
+        return Some(
+            "that is the operator's home directory, which is everything they have. Name the \
+             folder or the file the work needs inside it"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// The folders this call asked for, refused by name rather than quietly narrowed.
+///
+/// Quietly narrowing would be the other way to honour the rule and it is the wrong one: a
+/// script that asked for `/var` and silently got `/var/log` would report on what it found
+/// without knowing what it was not shown, and the first thing it would say is that the
+/// machine has no `/var/lib`. A refusal the model can read and answer costs one round trip
+/// and never puts a wrong fact in front of the operator.
+///
+/// What cannot be asked for at all, whatever the operator would say on a card:
+///
+/// - **The vault.** Notes are reached through the note tools, where #357's seal records what
+///   was read and refuses a note that changed underneath it. A shell with the vault in its
+///   box is a way around that seal, and the seal is the answer to the operator's own worry
+///   about something having quietly appended to a note.
+/// - **AETHER1's own state directory**, which holds the database, the conversation, every
+///   setting, their API keys and the seal's ledger and keys. A box that can read the ledger
+///   can read the thing the ledger was protecting.
+///
+/// Those two are refused here rather than left to the card because a card is a question, and
+/// this is not a question: there is no answer to it that leaves the seal meaning anything.
+fn folders_asked(args: &Value, ctx: &ToolContext) -> Result<Vec<Asked>, String> {
+    let mut asked: Vec<Asked> = Vec::new();
+    for (key, write) in [("read", false), ("write", true)] {
+        let Some(list) = args.get(key) else { continue };
+        let list = list
+            .as_array()
+            .ok_or_else(|| format!("{key} is a list of folders, one path per element"))?;
+        for entry in list {
+            let raw = entry
+                .as_str()
+                .ok_or_else(|| format!("every element of {key} is a path, written as text"))?
+                .trim();
+            if raw.is_empty() {
+                return Err(format!("{key} has an empty path in it"));
+            }
+            let path = crate::paths::expand_home(raw);
+            if !path.is_absolute() {
+                return Err(format!(
+                    "{raw} is not a full path. Name it from the root of the filesystem, or \
+                     with ~ for the operator's home"
+                ));
+            }
+            // Resolved before anything is judged about it, so that `..`, a symlink and a
+            // tidy-looking path to somewhere else are all the same question. Refusing what
+            // is not there also keeps a card from naming a folder that does not exist.
+            let real = path.canonicalize().map_err(|e| {
+                format!(
+                    "{} is not something this machine has: {e}. Ask for what is there, or \
+                     find out first with a script that needs no folders",
+                    path.display()
+                )
+            })?;
+            if let Some(why) = too_broad(&real) {
+                return Err(format!("{}: {why}", real.display()));
+            }
+            if let Some(why) = off_limits(&real, ctx) {
+                return Err(why);
+            }
+            // The same folder in both lists is one folder, and the wider answer is the one
+            // that was asked for.
+            match asked.iter_mut().find(|a| a.path == real) {
+                Some(already) => already.write |= write,
+                None => asked.push(Asked { path: real, write }),
+            }
+        }
+    }
+    if asked.len() > MOST_FOLDERS_IN_A_BOX {
+        return Err(format!(
+            "that is {} folders, and the operator is asked to approve each one by name. Ask \
+             for at most {MOST_FOLDERS_IN_A_BOX}, or for the one folder that holds them",
+            asked.len()
+        ));
+    }
+    Ok(asked)
+}
+
+/// The two places a script may never be given, whoever says yes. See `folders_asked`.
+fn off_limits(path: &std::path::Path, ctx: &ToolContext) -> Option<String> {
+    let overlaps = |other: &std::path::Path| {
+        let other = other.canonicalize().unwrap_or_else(|_| other.to_path_buf());
+        path.starts_with(&other) || other.starts_with(path)
+    };
+    if overlaps(&crate::vault::vault_path(ctx.db)) {
+        return Some(format!(
+            "{} is the operator's vault, and a script may not have it in its box. Notes are \
+             read with the note tools, where every read is checked against the seal that \
+             records what each note said -- a shell reading the files directly is a way \
+             around that. Say what you want to know from their notes instead",
+            path.display()
+        ));
+    }
+    if let Some(state) = ctx.db.dir() {
+        if overlaps(state) {
+            return Some(format!(
+                "{} is AETHER1's own state -- the database, this conversation, the \
+                 operator's settings and keys, and the vault seal's ledger. It is not \
+                 something a script may read, because reading the ledger is reading what \
+                 the ledger protects",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
 pub struct RunCommand;
 
 impl Tool for RunCommand {
@@ -416,7 +574,7 @@ impl Tool for RunCommand {
     }
 
     fn description(&self) -> &'static str {
-        "Run something, one of two ways. `script` is a shell line run inside the sandbox, where pipes, redirects, globs and tools like awk, jq and python3 work: use it to compute, convert and process text. It has the system's programs and a temporary folder of its own to write, no network, and none of the operator's files, so it cannot read or change their data and needs no approval. `program` plus `args` runs one program off the operator's allowlist on the machine itself, with no shell, and is proposed to them every time: use it for anything about this machine -- its disks, memory, hardware or processes -- because inside the box those questions answer about the box. Give one or the other. Set timeout_s if the default 120 seconds is wrong. Cannot be undone."
+        "Run something, one of two ways. `script` is a shell line run inside the sandbox, where pipes, redirects, globs and tools like awk, jq and python3 work: use it to compute, convert and process text. It has the system's programs and a temporary folder of its own to write, no network, and none of the operator's files, so it needs no approval. To work on their files, add `read` and `write`: each is a list of folders put into the box, named one by one, and the operator is asked to approve exactly those -- so name the folder the work needs (/var/log), never the area it is in (/var) or the whole machine. `program` plus `args` runs one program off the operator's allowlist on the machine itself, with no shell, and is proposed to them every time: use it for anything about this machine -- its disks, memory, hardware or processes -- because inside the box those questions answer about the box. Give script or program, not both. Set timeout_s if the default 120 seconds is wrong. Cannot be undone."
     }
 
     fn parameters(&self) -> Value {
@@ -425,7 +583,17 @@ impl Tool for RunCommand {
             "properties": {
                 "script": {
                     "type": "string",
-                    "description": "A shell line, run by `sh -lc` inside the sandbox. It starts in an empty folder of its own and cannot see the operator's files, so pass the data in the line itself. Not for questions about this machine -- inside the box those answer about the box."
+                    "description": "A shell line, run by `sh -lc` inside the sandbox. It starts in an empty folder of its own, and sees nothing of the operator's unless `read` or `write` names it. Not for questions about this machine -- inside the box those answer about the box."
+                },
+                "read": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Folders or files the script may read, each one a full path. Put in the box read-only, and the operator approves this call naming each of them. Name the specific thing the work needs: a top-level area such as /var or /etc, the whole filesystem, their home directory, their vault and AETHER1's own data are all refused."
+                },
+                "write": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Folders the script may change, each one a full path. Same rules as `read`, and asked for separately because reading someone's notes and rewriting them are different requests."
                 },
                 "program": {"type": "string", "description": "Program name, which must be on the operator's allowlist. Runs on the machine itself, with no shell."},
                 "args": {
@@ -472,8 +640,17 @@ impl Tool for RunCommand {
     /// a `script` to run, this machine really confines, and local-only mode is not relying on
     /// a network cut this machine cannot make. Every one of them is re-checked in `call`
     /// before anything runs, so a `true` here is never the only thing standing.
-    fn pre_approved(&self, args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> Option<&'static str> {
         script_of(args)?;
+        // A box with a folder of the operator's in it is a different thing from the box this
+        // rule was written for, and it goes to them every time. The empty box is the only
+        // door that opens by itself, and it stays exactly as narrow as it was.
+        if !folders_asked(args, ctx)
+            .map(|f| f.is_empty())
+            .unwrap_or(false)
+        {
+            return None;
+        }
         box_for_a_script(&crate::code_sandbox::detect())
             .is_ok()
             .then_some("sandbox")
@@ -484,7 +661,27 @@ impl Tool for RunCommand {
     /// the action log keeps every one of them.
     fn preview(&self, args: &Value) -> String {
         if let Some(script) = script_of(args) {
-            return format!("Run in the sandbox: {script}");
+            // The folders are the whole of what the operator is being asked, so they are
+            // named on the card rather than summarised. Read straight from the arguments:
+            // `preview` has no context, and a card that said "3 folders" would be asking
+            // them to approve a number.
+            let mut folders: Vec<String> = Vec::new();
+            for (key, how) in [("read", "read"), ("write", "read and write")] {
+                for entry in args
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(path) = entry.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                        folders.push(format!("{path} ({how})"));
+                    }
+                }
+            }
+            if folders.is_empty() {
+                return format!("Run in the sandbox: {script}");
+            }
+            return format!("Run in the sandbox, with {}: {script}", folders.join(", "));
         }
         let program = args.get("program").and_then(Value::as_str).unwrap_or("?");
         let argv: Vec<String> = args
@@ -503,7 +700,7 @@ impl Tool for RunCommand {
 
     /// Both doors at once, or neither, is a malformed request rather than a decision to
     /// make, so it is answered to the model and never shown to the operator.
-    fn check(&self, args: &Value) -> Result<(), String> {
+    fn check(&self, args: &Value, ctx: &ToolContext) -> Result<(), String> {
         let script = script_of(args).is_some();
         let program = args
             .get("program")
@@ -532,6 +729,16 @@ impl Tool for RunCommand {
                 // same as failing honestly.
                 if script {
                     box_for_a_script(&crate::code_sandbox::detect())?;
+                    // Every reason a folder cannot be in the box is answered to the model
+                    // here, for the same reason: a path too broad, a path that is not there,
+                    // the vault or AETHER1's own data would otherwise be refused in `call`,
+                    // which is after the operator has already approved the call.
+                    folders_asked(args, ctx)?;
+                } else if args.get("read").is_some() || args.get("write").is_some() {
+                    return Err(
+                        "read and write are folders put into a script's box, and a program                          runs on the machine itself, where it already has whatever the                          operator's account can reach. Drop them, or use script"
+                            .to_string(),
+                    );
                 }
                 Ok(())
             }
@@ -543,8 +750,9 @@ impl Tool for RunCommand {
         // The confined door, taken first so the unconfined rules below are never reached by
         // a call that asked for a box.
         if let Some(script) = script_of(args) {
+            let asked = folders_asked(args, ctx)?;
             let folder = OwnFolder::make()?;
-            let command = script_box(ctx, script, &folder.0)?;
+            let command = script_box(ctx, script, &folder.0, &asked)?;
             // `folder` is held until the report is built: dropping it earlier would take the
             // command's own directory out from under it mid-run.
             let report = spawn_and_report(command, "the script", timeout);
@@ -760,10 +968,22 @@ fn script_box(
     _ctx: &ToolContext,
     script: &str,
     folder: &std::path::Path,
+    asked: &[Asked],
 ) -> Result<std::process::Command, String> {
     let sandbox = crate::code_sandbox::detect();
     box_for_a_script(&sandbox)?;
-    let access = crate::code_sandbox::Access::system_only(true);
+    let mut access = crate::code_sandbox::Access::system_only(true);
+    // The folders the operator approved, and only those. `system_only` stays true underneath
+    // them, so widening the box is adding the named folders to an empty one rather than
+    // taking things away from the whole disk -- the difference being that a path nobody
+    // named is absent rather than merely unmentioned.
+    access.extra = asked
+        .iter()
+        .map(|a| crate::code_policy::Mount {
+            path: a.path.clone(),
+            write: a.write,
+        })
+        .collect();
     Ok(crate::code_sandbox::command(
         &sandbox,
         "/bin/sh",
@@ -951,11 +1171,13 @@ mod tests {
     /// for a call that was never coherent.
     #[test]
     fn asking_for_both_doors_at_once_is_refused_to_the_model() {
-        let both = RunCommand.check(&json!({"script": "echo a", "program": "uname"}));
+        let (db, _dir) = fixture("both_doors");
+        let cx = ToolContext::new(&db);
+        let both = RunCommand.check(&json!({"script": "echo a", "program": "uname"}), &cx);
         assert!(both.is_err(), "{both:?}");
         assert!(both.unwrap_err().contains("not both"));
 
-        let neither = RunCommand.check(&json!({}));
+        let neither = RunCommand.check(&json!({}), &cx);
         assert!(neither.is_err(), "{neither:?}");
         // The refusal has to show the shape of both doors, or the model's next attempt is a
         // guess at the one it got wrong.
@@ -983,6 +1205,179 @@ mod tests {
                 "{silly} should be refused"
             );
         }
+    }
+
+    /// The operator's rule for the wider box, in his words: "if a log needs to be read and a
+    /// user grants access to root then that means find the logs in root and grant only that
+    /// access." A top-level area is refused and the thing inside it is not, so the grant he
+    /// gives on the card is for what the work needs rather than for where it lives.
+    #[test]
+    fn an_area_of_the_machine_is_refused_and_a_place_in_it_is_not() {
+        let (db, _dir) = fixture("breadth");
+        let cx = ToolContext::new(&db);
+        for area in ["/", "/etc", "/var", "/usr"] {
+            let refused = RunCommand.check(&json!({"script": "ls", "read": [area]}), &cx);
+            let why = refused.expect_err(&format!("{area} is an area, not a thing"));
+            assert!(
+                why.contains("Name") || why.contains("name"),
+                "the refusal has to say what to ask for instead: {why}"
+            );
+        }
+        // Two deep is specific enough to be a question the operator can answer. Kept out of
+        // the fixture directory, which is where this test's database lives and so is one of
+        // the two places no card can grant.
+        let dir = std::env::temp_dir().join(format!("breadth-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(RunCommand
+            .check(
+                &json!({"script": "ls", "read": [dir.to_string_lossy()]}),
+                &cx
+            )
+            .is_ok());
+    }
+
+    /// Asked for before the card exists, so the model is told and the operator is never
+    /// shown a folder that would then be refused -- the same rule the box's absence follows.
+    #[test]
+    fn a_folder_that_is_not_there_is_answered_to_the_model() {
+        let (db, _dir) = fixture("missing_folder");
+        let cx = ToolContext::new(&db);
+        let why = RunCommand
+            .check(
+                &json!({"script": "ls", "read": ["/var/log/nothing-of-this-name"]}),
+                &cx,
+            )
+            .expect_err("a path that is not on the machine cannot be put in a box");
+        assert!(why.contains("not something this machine has"), "{why}");
+    }
+
+    /// The two places no card can grant. The vault's seal is the operator's answer to
+    /// something having quietly appended to a note, and AETHER1's own directory holds the
+    /// ledger and keys that seal depends on, so a shell in either is a way around it.
+    #[test]
+    fn the_vault_and_aether1s_own_data_cannot_be_put_in_a_box() {
+        let (db, dir) = fixture("off_limits");
+        // Pointed somewhere of its own, so the test never touches the vault of whoever is
+        // running it.
+        let vault = dir.join("TheVault");
+        std::fs::create_dir_all(&vault).unwrap();
+        db.set_setting("vault_path", &json!(vault.to_string_lossy()))
+            .unwrap();
+        let cx = ToolContext::new(&db);
+        assert_eq!(crate::vault::vault_path(&db), vault);
+        let why = RunCommand
+            .check(
+                &json!({"script": "ls", "read": [vault.to_string_lossy()]}),
+                &cx,
+            )
+            .expect_err("the vault is read with the note tools, where the seal is checked");
+        assert!(why.contains("seal"), "{why}");
+
+        let state = dir.join("sub");
+        std::fs::create_dir_all(&state).unwrap();
+        let why = RunCommand
+            .check(
+                &json!({"script": "ls", "read": [state.to_string_lossy()]}),
+                &cx,
+            )
+            .expect_err("AETHER1's own state is not a folder a script may read");
+        assert!(why.contains("ledger"), "{why}");
+    }
+
+    /// What pays for not asking is the box having nothing of the operator's in it, so a call
+    /// that asks for one of their folders is a card every time -- and the empty box is left
+    /// exactly as it was.
+    #[test]
+    fn a_box_with_their_folders_in_it_is_never_pre_approved() {
+        let (db, dir) = fixture("widened_is_asked");
+        let cx = ToolContext::new(&db);
+        let folder = dir.join("work").join("notes");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(
+            RunCommand.pre_approved(
+                &json!({"script": "wc -l *", "read": [folder.to_string_lossy()]}),
+                &cx
+            ),
+            None,
+            "a folder of theirs in the box is theirs to allow"
+        );
+        if crate::code_sandbox::detect().confines() {
+            assert_eq!(
+                RunCommand.pre_approved(&json!({"script": "wc -l *"}), &cx),
+                Some("sandbox"),
+                "the empty box is unchanged"
+            );
+        }
+    }
+
+    /// The card has to name each folder, because the folders are the whole of what is being
+    /// asked. A card that said "3 folders" would be asking the operator to approve a number.
+    #[test]
+    fn the_card_names_every_folder_and_says_which_can_be_changed() {
+        let card = RunCommand.preview(&json!({
+            "script": "grep -c error *.log",
+            "read": ["/var/log"],
+            "write": ["/srv/out"],
+        }));
+        assert!(card.contains("/var/log (read)"), "{card}");
+        assert!(card.contains("/srv/out (read and write)"), "{card}");
+        assert!(card.contains("grep -c error"), "{card}");
+    }
+
+    /// Only the box has folders put into it; the unconfined door runs as the operator and
+    /// already reaches whatever their account can. Naming both is a muddle, not a request.
+    #[test]
+    fn folders_cannot_be_asked_for_on_the_unconfined_door() {
+        let (db, _dir) = fixture("program_folders");
+        let cx = ToolContext::new(&db);
+        let why = RunCommand
+            .check(
+                &json!({"program": "uname", "args": ["-a"], "read": ["/var/log"]}),
+                &cx,
+            )
+            .expect_err("a program does not run in a box");
+        assert!(why.contains("script"), "{why}");
+    }
+
+    /// The approved folders, and nothing else: `system_only` stays underneath them, so the
+    /// box is an empty one with named folders added rather than the whole disk with things
+    /// taken away. Read and write stay different answers all the way down to the mount.
+    #[test]
+    fn only_the_named_folders_are_mounted_and_write_is_separate_from_read() {
+        let args = crate::code_sandbox::bwrap_args(
+            "/bin/sh",
+            &["-lc".to_string(), "true".to_string()],
+            std::path::Path::new("/run-here"),
+            std::path::Path::new("/run-here"),
+            &crate::code_sandbox::Bridges::net_only(crate::code_sandbox::Net::None),
+            &crate::code_sandbox::Access {
+                extra: vec![
+                    crate::code_policy::Mount {
+                        path: std::path::PathBuf::from("/var/log"),
+                        write: false,
+                    },
+                    crate::code_policy::Mount {
+                        path: std::path::PathBuf::from("/srv/out"),
+                        write: true,
+                    },
+                ],
+                ..crate::code_sandbox::Access::system_only(true)
+            },
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("--ro-bind-try /var/log /var/log"),
+            "{joined}"
+        );
+        assert!(joined.contains("--bind-try /srv/out /srv/out"), "{joined}");
+        assert!(
+            !joined.contains("--ro-bind / /"),
+            "widening is adding folders to an empty box, not opening the disk: {joined}"
+        );
+        assert!(
+            joined.contains("--unshare-net"),
+            "a box with their files in it still has no way out: {joined}"
+        );
     }
 
     /// The unconfined door is untouched by all of this: still the allowlist, still a card

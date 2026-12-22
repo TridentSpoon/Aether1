@@ -75,7 +75,7 @@ impl Tool for AskOperator {
         false
     }
 
-    fn check(&self, args: &Value) -> Result<(), String> {
+    fn check(&self, args: &Value, _ctx: &ToolContext) -> Result<(), String> {
         let question = args
             .get("question")
             .and_then(Value::as_str)
@@ -201,22 +201,29 @@ mod tests {
 
     #[test]
     fn a_badly_formed_question_is_refused_before_anyone_is_asked() {
+        let dir = std::env::temp_dir().join(format!("ask-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::llm::MemoryDb::open(dir.join("memory.db")).unwrap();
+        let cx = ToolContext::new(&db);
         let tool = AskOperator;
-        assert!(tool.check(&json!({"question": "  "})).is_err());
+        assert!(tool.check(&json!({"question": "  "}), &cx).is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": "not a list"}))
+            .check(&json!({"question": "q", "options": "not a list"}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": ["a", ""]}))
+            .check(&json!({"question": "q", "options": ["a", ""]}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}))
+            .check(
+                &json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}),
+                &cx
+            )
             .is_err());
         assert!(tool
-            .check(&json!({"question": "x".repeat(MAX_QUESTION + 1)}))
+            .check(&json!({"question": "x".repeat(MAX_QUESTION + 1)}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "Which?", "options": ["a", "b"]}))
+            .check(&json!({"question": "Which?", "options": ["a", "b"]}), &cx)
             .is_ok());
     }
 
