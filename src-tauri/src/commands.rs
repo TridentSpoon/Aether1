@@ -4214,6 +4214,76 @@ pub fn code_task_delete(engine: &LlmEngine, id: &str) -> Result<(), String> {
     crate::code_tasks::delete(engine.db(), id)
 }
 
+/// The unattended loop's way back into AETHER1: one job, through exactly the path the
+/// button takes.
+///
+/// Wrapping `code_engine_run` rather than reimplementing it is the whole design. A second
+/// path to the engine would be a second set of refusals, a second place the model is chosen
+/// and a second chance for the two to disagree -- and the thing that is different about
+/// unattended work is *when* it happens, not *what* it does.
+pub struct EngineCrew {
+    pub engine: std::sync::Arc<LlmEngine>,
+}
+
+impl crate::code_unattended::Crew for EngineCrew {
+    fn with_db(&self, hand: &mut dyn FnMut(&llm::MemoryDb)) {
+        hand(self.engine.db());
+    }
+
+    fn work(&self, task: &str, prompt: &str) -> Result<i32, String> {
+        // Nothing to stream to: the operator is not here, which is the point. What the
+        // engine said is written into the task's transcript by `code_engine_run` either way,
+        // so it is all there when they come back.
+        let mut nowhere = |_line: &str| {};
+        let said: llm::Sink = &mut nowhere;
+        code_engine_run(&self.engine, prompt, Some(task), said).map(|reply| reply.status)
+    }
+}
+
+/// What is waiting and what has run, with anything an earlier process left behind put right.
+pub fn code_unattended_board(engine: &LlmEngine) -> crate::code_unattended::Board {
+    crate::code_unattended::settled(engine.db())
+}
+
+/// Sets pieces of work going on their own, and starts the loop if it is not already going.
+///
+/// Refused outright on a machine with no sandbox. Everything a job does happens inside
+/// `code_sandbox`, and unattended work with no box around it is the one combination nothing
+/// here should make easy -- a small model, a loop, write access and nobody watching.
+pub fn code_unattended_queue(
+    engine: &LlmEngine,
+    tasks: &[String],
+) -> Result<crate::code_unattended::Board, String> {
+    let sandbox = crate::code_sandbox::detect();
+    if !sandbox.confines() {
+        return Err(format!(
+            "Unattended work is refused on this machine: {}",
+            crate::code_sandbox::unconfined_refusal(&sandbox)
+        ));
+    }
+    crate::code_unattended::queue(engine.db(), tasks)
+}
+
+/// The server's way: queue the jobs, then set the loop going with an engine it owns.
+///
+/// The desktop app does the same two steps with a crew of its own, because what it has is an
+/// app handle rather than an `Arc` -- see `main.rs`.
+pub fn code_unattended_start(
+    engine: &std::sync::Arc<LlmEngine>,
+    tasks: &[String],
+) -> Result<crate::code_unattended::Board, String> {
+    let board = code_unattended_queue(engine, tasks)?;
+    crate::code_unattended::go(EngineCrew {
+        engine: std::sync::Arc::clone(engine),
+    });
+    Ok(board)
+}
+
+/// Takes everything off the queue. Anything already going finishes.
+pub fn code_unattended_stop(engine: &LlmEngine) -> Result<usize, String> {
+    crate::code_unattended::clear_queue(engine.db())
+}
+
 /// Breaks a goal into jobs, and creates nothing.
 ///
 /// Two calls rather than one, on purpose: the operator reads the plan before anything

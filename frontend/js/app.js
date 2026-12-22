@@ -6720,6 +6720,118 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.appendChild(make);
     }
 
+    /* Unattended work, as the operator meets it when they come back.
+
+       There is no "running" line anywhere in here, and that is the design rather than an
+       omission: a run only ever says when it started and, once it is over, how it ended. A
+       run AETHER1 was killed in the middle of says so in those words, with the time it was
+       noticed rather than an ending nobody saw. See src-tauri/src/code_unattended.rs. */
+    function codeRunSays(run) {
+        const started = new Date(run.started_at * 1000).toLocaleString();
+        if (!run.ended) return `started ${started} — going now`;
+        if (run.ended.how === 'unknown') {
+            const seen = new Date((run.ended_at || 0) * 1000).toLocaleString();
+            return `started ${started} — Aurora1 stopped while this was going; gone by ${seen}`;
+        }
+        if (run.ended.how === 'failed') return `started ${started} — did not run: ${run.ended.why}`;
+        return run.ended.status === 0
+            ? `started ${started} — finished`
+            : `started ${started} — finished, exit ${run.ended.status}`;
+    }
+
+    async function loadCodeUnattended() {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) return;
+        let board;
+        try {
+            board = IS_TAURI
+                ? await tauriInvoke('code_unattended_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/unattended');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read what has run');
+            return;
+        }
+        panel.innerHTML = '';
+
+        const start = document.createElement('button');
+        start.type = 'button';
+        start.className = 'cyber-btn px-2 py-1 text-xs rounded';
+        start.textContent = 'Set this task going on its own';
+        start.addEventListener('click', async () => {
+            if (!codeTaskId) return;
+            try {
+                if (IS_TAURI) await tauriInvoke('code_unattended_start_rust', { tasks: [codeTaskId] });
+                else {
+                    const response = await apiFetch('/api/code/unattended/start', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tasks: [codeTaskId] }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                const said = document.createElement('div');
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be set going');
+                panel.appendChild(said);
+                return;
+            }
+            loadCodeUnattended();
+        });
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        head.appendChild(start);
+        if (board.queue && board.queue.length) {
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'text-slate-500 hover:text-amber-300';
+            stop.textContent = 'stop after this one';
+            stop.title = 'Takes everything off the queue. Anything already going finishes.';
+            stop.addEventListener('click', async () => {
+                try {
+                    if (IS_TAURI) await tauriInvoke('code_unattended_stop_rust');
+                    else await apiFetch('/api/code/unattended/stop', { method: 'POST' });
+                } catch (err) { /* reported by the reload below */ }
+                loadCodeUnattended();
+            });
+            head.appendChild(stop);
+        }
+        panel.appendChild(head);
+
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        waiting.textContent = (board.queue && board.queue.length)
+            ? `${board.queue.length} waiting`
+            : 'Nothing is waiting.';
+        panel.appendChild(waiting);
+
+        const runs = (board.runs || []).slice().reverse();
+        if (!runs.length) {
+            const none = document.createElement('div');
+            none.className = 'py-1 text-slate-500';
+            none.textContent = 'Nothing has run on its own yet. A task needs a brief, or one question asked in it, before it can be set going.';
+            panel.appendChild(none);
+            return;
+        }
+        for (const run of runs) {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10 font-mono';
+            row.textContent = `${run.title || run.task} — ${codeRunSays(run)}`;
+            panel.appendChild(row);
+        }
+    }
+
+    document.getElementById('btn-code-unattended')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeUnattended();
+    });
+
     document.getElementById('btn-code-plan')?.addEventListener('click', () => {
         const panel = document.getElementById('code-plan-panel');
         if (!panel) return;
