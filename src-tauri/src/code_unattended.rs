@@ -195,6 +195,33 @@ pub fn what_to_do(db: &MemoryDb, task: &crate::code_tasks::Task) -> Result<Strin
         })
 }
 
+/// Held across every read-modify-write of the board.
+///
+/// Three callers change it -- the operator queueing work, the operator stopping it, and the
+/// loop taking the next job -- and all three read it, change it and write it back. Without
+/// this, stopping the queue while the loop is between its read and its write leaves the
+/// loop's write restoring the jobs that were just taken off, so work the operator asked to
+/// stop goes ahead. Found by Codex on #376.
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads the board, changes it, and writes it back, with nobody else able to change it in
+/// between. The only way the board is written outside of `settled`'s own correction.
+///
+/// A closure that refuses leaves the board exactly as it was, so a half-applied change is
+/// not written: queueing five jobs where the fourth is empty queues none of them.
+fn change<R>(
+    db: &MemoryDb,
+    by: impl FnOnce(&MemoryDb, &mut Board) -> Result<R, String>,
+) -> Result<R, String> {
+    // A panic in another caller's closure must not make the board unchangeable for the rest
+    // of the session: the data behind the lock is the database's, not the lock's.
+    let _held = CHANGING.lock().unwrap_or_else(|held| held.into_inner());
+    let mut board = settled(db);
+    let out = by(db, &mut board)?;
+    store(db, &board)?;
+    Ok(out)
+}
+
 /// Everything the loop needs from the rest of AETHER1, as one thing it can be handed.
 ///
 /// A trait rather than a function so the loop can be driven in a test with a stub that
@@ -233,24 +260,24 @@ pub fn queue(db: &MemoryDb, tasks: &[String]) -> Result<Board, String> {
     if tasks.is_empty() {
         return Err("there are no pieces of work to set going".to_string());
     }
-    let mut board = settled(db);
-    for id in tasks {
-        let task = crate::code_tasks::resolve(db, Some(id))?;
-        // Asked now rather than when its turn comes, so a task with nothing in it is
-        // refused while the operator is still here to read why.
-        what_to_do(db, &task)?;
-        if board.queue.iter().any(|waiting| waiting == id) {
-            continue;
+    change(db, |db, board| {
+        for id in tasks {
+            let task = crate::code_tasks::resolve(db, Some(id))?;
+            // Asked now rather than when its turn comes, so a task with nothing in it is
+            // refused while the operator is still here to read why.
+            what_to_do(db, &task)?;
+            if board.queue.iter().any(|waiting| waiting == id) {
+                continue;
+            }
+            if board.queue.len() >= MAX_QUEUE {
+                return Err(format!(
+                    "{MAX_QUEUE} pieces of work are already waiting -- let those finish first"
+                ));
+            }
+            board.queue.push(task.id);
         }
-        if board.queue.len() >= MAX_QUEUE {
-            return Err(format!(
-                "{MAX_QUEUE} pieces of work are already waiting -- let those finish first"
-            ));
-        }
-        board.queue.push(task.id);
-    }
-    store(db, &board)?;
-    Ok(board)
+        Ok(board.clone())
+    })
 }
 
 /// Takes everything off the queue. Anything already going is left to finish.
@@ -260,11 +287,11 @@ pub fn queue(db: &MemoryDb, tasks: &[String]) -> Result<Board, String> {
 /// that undoes that. What this promises is the only thing it can keep -- nothing else will
 /// start.
 pub fn clear_queue(db: &MemoryDb) -> Result<usize, String> {
-    let mut board = settled(db);
-    let dropped = board.queue.len();
-    board.queue.clear();
-    store(db, &board)?;
-    Ok(dropped)
+    change(db, |_db, board| {
+        let dropped = board.queue.len();
+        board.queue.clear();
+        Ok(dropped)
+    })
 }
 
 /// Works through the queue, one job at a time, until it is empty.
@@ -276,80 +303,97 @@ pub fn clear_queue(db: &MemoryDb) -> Result<usize, String> {
 pub fn drain(crew: &dyn Crew) -> usize {
     let mut done = 0;
     loop {
-        let mut board = read(crew, settled);
-        if board.queue.is_empty() {
-            return done;
-        }
-        let id = board.queue.remove(0);
-
-        let job =
-            read(crew, |db| {
-                Some(crate::code_tasks::resolve(db, Some(&id)).and_then(|task| {
+        // Taking the next job and writing down that it started is one change, not two: if
+        // the operator clears the queue in between, that stop must not be undone by this
+        // loop writing back a board it read before the stop. `change` holds the lock across
+        // the whole of it, so the queue this reads is the queue as it is now.
+        // `read` wants a `Default` to fall back on and there is no honest default here --
+        // "nothing was taken" and "the board could not be read" are different answers -- so
+        // the database is borrowed directly and what came of it is carried out.
+        let mut taken: Option<Result<(String, String, u64), ()>> = None;
+        let mut looked = false;
+        crew.with_db(&mut |db| {
+            looked = true;
+            taken = change(db, |db, board| {
+                if board.queue.is_empty() {
+                    return Ok(None);
+                }
+                let id = board.queue.remove(0);
+                let job = crate::code_tasks::resolve(db, Some(&id)).and_then(|task| {
                     what_to_do(db, &task).map(|prompt| (task.title.clone(), prompt))
-                }))
-            });
-        let (title, prompt) = match job.unwrap_or_else(|| Err("the board went away".to_string())) {
-            Ok(both) => both,
-            Err(why) => {
-                // Written down rather than dropped: a job that vanished between being queued
-                // and its turn is exactly the thing an operator comes back to a quiet panel
-                // wondering about.
-                board.runs.push(Run {
-                    task: id.clone(),
-                    title: String::new(),
-                    started_at: now(),
-                    by: boot().to_string(),
-                    ended: Some(Ended::Failed { why }),
-                    ended_at: Some(now()),
-                    noticed: false,
                 });
-                trim(&mut board);
-                crew.with_db(&mut |db| {
-                    let _ = store(db, &board);
-                });
+                let started = now();
+                match job {
+                    Ok((title, prompt)) => {
+                        // The start is written before the work begins, and that order is the
+                        // point: if AETHER1 dies in the middle, what is on disk says this was
+                        // started and says nothing about how it went, which is exactly what
+                        // was known.
+                        board.runs.push(Run {
+                            task: id.clone(),
+                            title,
+                            started_at: started,
+                            by: boot().to_string(),
+                            ended: None,
+                            ended_at: None,
+                            noticed: false,
+                        });
+                        trim(board);
+                        Ok(Some(Ok((id, prompt, started))))
+                    }
+                    Err(why) => {
+                        // Written down rather than dropped: a job that vanished between being
+                        // queued and its turn is exactly the thing an operator comes back to a
+                        // quiet panel wondering about.
+                        board.runs.push(Run {
+                            task: id,
+                            title: String::new(),
+                            started_at: started,
+                            by: boot().to_string(),
+                            ended: Some(Ended::Failed { why }),
+                            ended_at: Some(started),
+                            noticed: false,
+                        });
+                        trim(board);
+                        Ok(Some(Err(())))
+                    }
+                }
+            })
+            .unwrap_or(None);
+        });
+
+        let (id, prompt, started) = match taken {
+            Some(Ok(job)) => job,
+            Some(Err(())) => {
                 done += 1;
                 continue;
             }
+            // Nothing waiting, or the board could not be read or written at all. Either way
+            // this loop stops rather than spinning on a database that is not answering.
+            None => {
+                let _ = looked;
+                return done;
+            }
         };
-
-        // The start is written before the work begins, and that order is the point: if
-        // AETHER1 dies in the middle, what is on disk says this was started and says nothing
-        // about how it went, which is exactly what was known.
-        let at = board.runs.len();
-        board.runs.push(Run {
-            task: id.clone(),
-            title,
-            started_at: now(),
-            by: boot().to_string(),
-            ended: None,
-            ended_at: None,
-            noticed: false,
-        });
-        trim(&mut board);
-        let at = at.min(board.runs.len().saturating_sub(1));
-        let started = board.runs[at].started_at;
-        let saved = read(crew, |db| store(db, &board).is_ok());
-        if !saved {
-            return done;
-        }
 
         let ended = match crew.work(&id, &prompt) {
             Ok(status) => Ended::Worked { status },
             Err(why) => Ended::Failed { why },
         };
 
-        // Read again rather than reused: the operator may have queued more while this ran.
-        let mut board = read(crew, settled);
-        if let Some(run) = board
-            .runs
-            .iter_mut()
-            .find(|run| run.task == id && run.started_at == started && run.ended.is_none())
-        {
-            run.ended = Some(ended);
-            run.ended_at = Some(now());
-        }
+        // Read again rather than reused: the operator may have queued or stopped more while
+        // this ran, and only this run's own row is this loop's to write.
         crew.with_db(&mut |db| {
-            let _ = store(db, &board);
+            let _ =
+                change(db, |_db, board| {
+                    if let Some(run) = board.runs.iter_mut().find(|run| {
+                        run.task == id && run.started_at == started && run.ended.is_none()
+                    }) {
+                        run.ended = Some(ended.clone());
+                        run.ended_at = Some(now());
+                    }
+                    Ok(())
+                });
         });
         done += 1;
     }
@@ -378,8 +422,21 @@ pub fn go<C: Crew + 'static>(crew: C) {
     let started = std::thread::Builder::new()
         .name("aether1-unattended".to_string())
         .spawn(move || {
-            drain(&crew);
-            GOING.store(false, std::sync::atomic::Ordering::SeqCst);
+            loop {
+                drain(&crew);
+                GOING.store(false, std::sync::atomic::Ordering::SeqCst);
+                // Work queued between `drain` seeing an empty queue and this flag being
+                // cleared would have been told a loop was already going, and then this loop
+                // would exit -- leaving it waiting with nothing coming for it. So look once
+                // more after letting go, and pick the flag back up if there is something
+                // there. Found by Codex on #376.
+                let waiting = read(&crew, |db| !settled(db).queue.is_empty());
+                if !waiting || GOING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Either nothing is waiting, or a new start request got the flag first
+                    // and is now the loop that will work through it.
+                    break;
+                }
+            }
         });
     if started.is_err() {
         GOING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -615,6 +672,62 @@ mod tests {
         queue(&crew.db, std::slice::from_ref(&task)).unwrap();
         let board = queue(&crew.db, &[task.clone(), task]).unwrap();
         assert_eq!(board.queue.len(), 1);
+    }
+
+    /// Queueing five jobs where one of them is empty queues none of them: a refusal that
+    /// half-applied would leave the operator pressing the button again on a list they can no
+    /// longer read off the panel.
+    #[test]
+    fn a_refused_queue_leaves_the_board_exactly_as_it_was() {
+        let crew = stub("partial");
+        let good = job(&crew.db, "Fine", "Do it.");
+        let bare = crate::code_tasks::create(&crew.db, "Nothing in it").unwrap();
+        let refused = queue(&crew.db, &[good.clone(), bare.id]).unwrap_err();
+        assert!(refused.contains("nothing to do"), "{refused}");
+        assert!(
+            board(&crew.db).queue.is_empty(),
+            "the job before the refusal must not be left waiting"
+        );
+    }
+
+    /// Stopping the queue while the loop is picking its next job must not be undone by the
+    /// loop writing back a board it read before the stop. Taking a job and writing down that
+    /// it started is therefore one change under one lock, and this is the test of it: the
+    /// stop and the take are raced against each other, and whenever the stop reports that it
+    /// dropped the job, that job must never have been worked.
+    ///
+    /// Reproduced the hole before fixing it -- with the take and the write as two changes,
+    /// this fails within a few rounds with a job that ran after being dropped.
+    #[test]
+    fn a_stop_during_the_loops_next_job_is_not_undone() {
+        let crew = std::sync::Arc::new(stub("race"));
+        for round in 0..60 {
+            let first = job(&crew.db, &format!("First {round}"), "Do it.");
+            let second = job(&crew.db, &format!("Second {round}"), "Do it.");
+            queue(&crew.db, &[first.clone(), second.clone()]).unwrap();
+            crew.asked.lock().unwrap().clear();
+
+            let worker = {
+                let crew = std::sync::Arc::clone(&crew);
+                std::thread::spawn(move || drain(crew.as_ref() as &dyn Crew))
+            };
+            let dropped = clear_queue(&crew.db).unwrap();
+            worker.join().unwrap();
+
+            let worked = crew.asked.lock().unwrap().len();
+            // Two jobs, and the stop lands somewhere in the loop: it either dropped both,
+            // dropped the one still waiting, or arrived too late to drop either. However it
+            // fell, nothing it reported as dropped may have been worked.
+            assert_eq!(
+                worked + dropped,
+                2,
+                "round {round}: {worked} worked and {dropped} dropped is not the two jobs"
+            );
+            clear_queue(&crew.db).unwrap();
+            for id in [first, second] {
+                crate::code_tasks::delete(&crew.db, &id).unwrap();
+            }
+        }
     }
 
     /// The log is a log. Fifty runs is what the panel can be read in; the journal holds

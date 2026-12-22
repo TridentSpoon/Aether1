@@ -6739,9 +6739,29 @@ document.addEventListener('DOMContentLoaded', () => {
             : `started ${started} — finished, exit ${run.ended.status}`;
     }
 
-    async function loadCodeUnattended() {
+    /* While the panel is open and something is still in flight, it has to come back and ask:
+       the work finishes in a worker thread with nothing to push the news, so without this the
+       board keeps saying "going now" long after the result was written, until the operator
+       closes and reopens it. Found by Codex on #376. One timer only, cancelled the moment
+       nothing is in flight, so an idle panel is not polling. */
+    let codeUnattendedTimer = null;
+
+    function codeUnattendedWatch(board) {
+        if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
         const panel = document.getElementById('code-unattended-panel');
         if (!panel || panel.classList.contains('hidden')) return;
+        const inFlight = (board.queue || []).length > 0
+            || (board.runs || []).some(run => !run.ended);
+        if (!inFlight) return;
+        codeUnattendedTimer = setTimeout(() => loadCodeUnattended(), 4000);
+    }
+
+    async function loadCodeUnattended() {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) {
+            if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+            return;
+        }
         let board;
         try {
             board = IS_TAURI
@@ -6756,6 +6776,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         panel.innerHTML = '';
+        codeUnattendedWatch(board);
 
         const start = document.createElement('button');
         start.type = 'button';
