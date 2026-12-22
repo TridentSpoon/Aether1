@@ -149,6 +149,12 @@ pub fn set_press_only(
     list.retain(|t| t != tool);
     if required {
         list.push(tool.to_string());
+        // Marking a tool takes it off the always-allow list rather than refusing, because
+        // this direction is unambiguous: asking for a press is strictly the tighter of the
+        // two, so the one it replaces can go without asking which was meant.
+        if is_always_allowed(db, tool) {
+            set_always_allowed(db, registry, tool, false)?;
+        }
     }
     list.sort();
     db.set_setting(PRESS_ONLY_SETTING, &serde_json::json!(list))
@@ -181,6 +187,16 @@ pub fn set_always_allowed(
     allowed: bool,
 ) -> Result<(), String> {
     if allowed {
+        // The two marks say opposite things, and a tool carrying both would be a setting
+        // the operator can see and the gate ignores -- the exact failure the paragraph
+        // above is about. Refused rather than silently resolved, because which of the two
+        // they meant is not something to guess at.
+        if is_press_only(db, tool) {
+            return Err(format!(
+                "{tool} may only be approved by a press at this machine, so it cannot also \
+                 run without asking. Clear that first if you have changed your mind"
+            ));
+        }
         match registry.get(tool) {
             None => return Err(format!("no such tool {tool:?}")),
             Some(t) if !t.mutating() => {
@@ -294,9 +310,6 @@ pub fn approve(
         ));
     }
 
-    // Before the tool runs, not after: a call that takes the process down with it must
-    // still leave behind how it came to be running.
-    let _ = ctx.db.set_action_route(id, via.as_str());
     // Claimed before anything runs, in one statement: the read above is only good for the
     // error message, and a second approval that passed it at the same moment stops here.
     if !ctx
@@ -308,6 +321,14 @@ pub fn approve(
             "action {id} was answered a moment ago, so there is nothing to approve"
         ));
     }
+
+    // After the claim, before the tool runs. Both halves matter. After, because the status
+    // read above can be passed by two callers at once and only one of them wins the claim
+    // -- writing the route before it would let the loser name the door, and the log would
+    // credit an execution to an answer that never happened. Before the call, because a tool
+    // that takes the process down with it must still leave behind how it came to be
+    // running.
+    let _ = ctx.db.set_action_route(id, via.as_str());
 
     let Some(tool) = registry.get(&record.tool) else {
         let message = format!("{} is no longer available", record.tool);
@@ -675,6 +696,27 @@ mod tests {
         // ...and off again from anywhere, so there is a way back from a mark set in error.
         set_press_only(&db, &registry, "probe_writer", false, Approval::Api).unwrap();
         assert!(press_only(&db).is_empty());
+    }
+
+    /// The hole a reviewer found in the first cut of this: the mark was enforced in
+    /// `approve`, and a tool on the always-allow list never gets that far -- `tools::run`
+    /// runs it outright. A press-only tool that was also pre-approved therefore ran with
+    /// no press and no card at all, which is the mark meaning nothing.
+    #[test]
+    fn the_two_marks_cannot_be_held_at_once() {
+        let (db, registry) = fixture("both_marks");
+
+        // Pre-approved first, then marked: the mark wins and clears the other, because
+        // asking for a press is the tighter of the two.
+        set_always_allowed(&db, &registry, "probe_writer", true).unwrap();
+        set_press_only(&db, &registry, "probe_writer", true, Approval::Pressed).unwrap();
+        assert!(!is_always_allowed(&db, "probe_writer"));
+        assert!(is_press_only(&db, "probe_writer"));
+
+        // And the other order is refused outright rather than silently resolved.
+        let err = set_always_allowed(&db, &registry, "probe_writer", true).unwrap_err();
+        assert!(err.contains("press"), "{err}");
+        assert!(!is_always_allowed(&db, "probe_writer"));
     }
 
     #[test]

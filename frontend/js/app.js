@@ -3568,6 +3568,18 @@ document.addEventListener('DOMContentLoaded', () => {
             press.appendChild(document.createTextNode(
                 `Only let ${action.tool} be approved here, at this machine`
             ));
+            /* The two say opposite things — one asks for a person every time, the other
+               for nobody ever — and Rust refuses the pair. Shown as mutually exclusive
+               rather than letting the save fail, because a box that ticks and then errors
+               is a worse answer than a box that will not tick. */
+            pressBox.addEventListener('change', () => {
+                if (pressBox.checked && alwaysBox.checked) alwaysBox.checked = false;
+                alwaysBox.disabled = pressBox.checked;
+            });
+            alwaysBox.addEventListener('change', () => {
+                if (alwaysBox.checked && pressBox.checked) pressBox.checked = false;
+                pressBox.disabled = alwaysBox.checked;
+            });
         }
 
         const buttons = document.createElement('div');
@@ -3602,10 +3614,13 @@ document.addEventListener('DOMContentLoaded', () => {
             rejectBtn.disabled = true;
             status.textContent = 'Running…';
             try {
-                if (alwaysAllowable && alwaysBox.checked) await setAlwaysAllowed(action.tool, true);
+                // Press-only first: Rust clears any always-allow row when the mark goes
+                // on, so doing it the other way round would write a setting and then
+                // take it away again in the same click.
                 if (pressBox && pressBox.checked !== pressOnly) {
                     await setPressOnly(action.tool, pressBox.checked, trusted);
                 }
+                if (alwaysAllowable && alwaysBox.checked) await setAlwaysAllowed(action.tool, true);
                 const data = IS_TAURI
                     ? await tauriInvoke('approve_action_rust', { id: action.id, trusted })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });

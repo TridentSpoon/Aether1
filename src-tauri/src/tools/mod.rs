@@ -598,7 +598,15 @@ pub fn run(
         // allowed for all of them. See `Tool::pre_approved`.
         let narrowly_approved = tool.pre_approved(args, ctx);
         let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
-        if every_time.is_some() || !(listed || narrowly_approved) {
+        // "Only a press may let this through" has to mean "there is always something to
+        // press", or it is a mark on a tool that silently never applies. Both standing
+        // exceptions are off the table for a press-only tool: the operator's always-allow
+        // list, and a tool's own narrower record. `set_always_allowed` refuses the
+        // combination outright, so this is the floor under that refusal rather than the
+        // only thing holding it -- a row left in an older database, or a connector that
+        // pre-approved itself, must not be a way past the mark either.
+        let only_by_press = consent::is_press_only(ctx.db, name);
+        if every_time.is_some() || only_by_press || !(listed || narrowly_approved) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -1065,6 +1073,29 @@ mod tests {
         let logged = db.recent_actions(1).unwrap();
         assert_eq!(logged[0].status, ActionStatus::Executed);
         assert_eq!(logged[0].approved_by.as_deref(), Some("always-allow"));
+    }
+
+    /// A press-only tool always has something to press. The mark is enforced in
+    /// `consent::approve`, and a pre-approved tool never reaches it -- so without this,
+    /// a tool carrying both marks ran with no press and no card, and the mark meant
+    /// nothing. `set_always_allowed` refuses the combination, so the row here is written
+    /// straight into the setting: an older database, or a hand edit, must not be a way
+    /// past it either.
+    #[test]
+    fn a_press_only_tool_is_proposed_even_when_the_always_allow_list_says_otherwise() {
+        let db = temp_db("run_press_only");
+        let ctx = ToolContext::new(&db);
+        let mut registry = Registry::new();
+        registry.register(probe("probe_writer", true)).unwrap();
+
+        db.set_setting("tool_always_allow", &json!(["probe_writer"]))
+            .unwrap();
+        db.set_setting("tool_press_only", &json!(["probe_writer"]))
+            .unwrap();
+
+        let reply = run(&registry, &ctx, "probe_writer", &json!({"path": "/tmp"})).unwrap();
+        assert!(reply.starts_with("PROPOSED"), "{reply}");
+        assert_eq!(consent::pending(&db, &registry).len(), 1);
     }
 
     /// The list is advice, not authority. A tool that refuses pre-approval is proposed
