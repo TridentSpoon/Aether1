@@ -18,6 +18,7 @@ pub(crate) mod builtin;
 pub mod connectors;
 pub mod consent;
 pub mod domain;
+pub(crate) mod env_spec;
 mod eventlog;
 pub(crate) mod fs_guard;
 pub mod mutating;

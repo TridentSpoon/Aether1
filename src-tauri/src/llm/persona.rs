@@ -710,6 +710,13 @@ impl Persona {
             // "proposed, waiting" invents the answer instead.
             "find_memory",
             "related_notes",
+            /* And the one that says what is *wrong* with those notes. `review_memory` had
+            been a proposal since the curator shipped, which made the one tool that answers
+            "is my memory in good order" unusable for the question it exists for -- found by
+            driving, the fifth tool in a row to ship gated this way, and the first to ship
+            that way *after* the guard was written. It reads the vault and returns note
+            names and counts; nothing it reports is a privilege the notes are not. */
+            "review_memory",
             "search_web",
             "fetch_url",
             // A program explaining its own failure is not a privilege: every persona
@@ -759,6 +766,13 @@ impl Persona {
             // "proposed, waiting" invents the answer instead.
             "find_memory",
             "related_notes",
+            /* And the one that says what is *wrong* with those notes. `review_memory` had
+            been a proposal since the curator shipped, which made the one tool that answers
+            "is my memory in good order" unusable for the question it exists for -- found by
+            driving, the fifth tool in a row to ship gated this way, and the first to ship
+            that way *after* the guard was written. It reads the vault and returns note
+            names and counts; nothing it reports is a privilege the notes are not. */
+            "review_memory",
             "search_web",
             "fetch_url",
             "self_check",
@@ -805,6 +819,13 @@ impl Persona {
             "search_memory",
             "find_memory",
             "related_notes",
+            /* And the one that says what is *wrong* with those notes. `review_memory` had
+            been a proposal since the curator shipped, which made the one tool that answers
+            "is my memory in good order" unusable for the question it exists for -- found by
+            driving, the fifth tool in a row to ship gated this way, and the first to ship
+            that way *after* the guard was written. It reads the vault and returns note
+            names and counts; nothing it reports is a privilege the notes are not. */
+            "review_memory",
             "search_web",
             "fetch_url",
             "self_check",

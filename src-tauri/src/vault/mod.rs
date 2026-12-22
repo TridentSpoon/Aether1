@@ -998,7 +998,7 @@ pub fn journal_exchange(
             "---\nclass: 600\ndescription: What was said on {date}, word for word\n---\n\
              # {date}\n\nWhat was said on this day, word for word, oldest first. Written \
              automatically; edit or delete any of it freely, and fold what matters into a \
-             note of its own.\n"
+             note of its own.\n\n{CONTENTS_HEADING}\n"
         )
     });
     if !contents.ends_with('\n') {
@@ -1014,10 +1014,14 @@ pub fn journal_exchange(
     Left out entirely when there is no chat note to point at -- an entry with no link is
     merely unlinked, while a link to a note that was never written is a lie the file tells
     every time it is read. Same rule as `dropped_turns_note`. */
-    let belongs_to = match chat_note(db, &root, session_id, &date) {
+    let conversation = chat_note(db, &root, session_id, &date);
+    let belongs_to = match &conversation {
         Some((name, alias)) => format!("\n[[{name}|{alias}]]\n"),
         None => String::new(),
     };
+    if let Some((name, alias)) = &conversation {
+        list_in_contents(&mut contents, &time, name, alias);
+    }
     contents.push_str(&format!(
         "\n## {time}\n{belongs_to}\n**You:** {prompt}\n\n**{agent_name}:** {reply}\n"
     ));
@@ -1111,6 +1115,59 @@ fn chat_note(db: &MemoryDb, root: &Path, session_id: &str, date: &str) -> Option
     std::fs::write(&path, contents).ok()?;
     seal::record(db, &seal_name, "journal");
     Some((name, alias_for(&title)))
+}
+
+/// The heading the day note's contents list sits under.
+///
+/// Matched literally when a line is added, so it is a constant rather than a sentence
+/// written twice.
+const CONTENTS_HEADING: &str = "## What this day holds";
+
+/// Records a conversation in the day note's contents list, once, the first time it says
+/// anything that day.
+///
+/// **Why a list of what is in the note rather than a written summary.** The step this
+/// answers was described as a summary header, and the honest version of it is this: every
+/// line here is a fact the note already contains -- the minute, the conversation, the name
+/// the operator gave it. A model asked to summarise a day would produce prose that can
+/// drift from the words directly beneath it, which is the one thing a verbatim record must
+/// not do, and it would cost a model pass per day. This gives the reader, whether that is
+/// the operator or the companion sent here because a conversation outgrew its window, the
+/// thing a summary was wanted for: what the day holds and which part of it is theirs,
+/// without reading two hundred kilobytes to find out.
+///
+/// Append-only inside its own block, and silent when the block is gone. The heading is
+/// written when the note is created; if the operator has deleted or reworded it, their note
+/// keeps no list and nothing is forced back into it -- the same bargain the chat note's own
+/// heading makes.
+fn list_in_contents(contents: &mut String, time: &str, name: &str, alias: &str) {
+    let Some(heading) = contents.find(CONTENTS_HEADING) else {
+        return;
+    };
+    // Past the end of the heading's own line.
+    let after = heading + CONTENTS_HEADING.len();
+    let Some(newline) = contents[after..].find('\n') else {
+        return;
+    };
+    let list = after + newline + 1;
+
+    // The list is the run of bullets directly under the heading, and ends at the first line
+    // that is not one -- the blank line before the first exchange, on a note with any.
+    let mut end = list;
+    for line in contents[list..].split_inclusive('\n') {
+        if !line.starts_with("- ") {
+            break;
+        }
+        end += line.len();
+    }
+
+    /* A conversation is listed once, at the minute it first spoke today, so the list stays
+    a table of what the day holds rather than a second copy of the transcript's timings. */
+    if contents[list..end].contains(&format!("[[{name}|")) {
+        return;
+    }
+
+    contents.insert_str(end, &format!("- {time} [[{name}|{alias}]]\n"));
 }
 
 /// The note already standing for this conversation, found by the one part of its name that
@@ -1379,7 +1436,17 @@ mod tests {
         assert_eq!(day, same_day, "one note for the day, as before");
 
         let written = std::fs::read_to_string(root.join(&day)).unwrap();
-        let links = reader::links_in(&written);
+        /* The entries themselves, past the contents list the note opens with. Keyed on the
+        second `## ` heading -- the first is the contents list and the rest are entries --
+        and not on the entry's own hour: splitting on `## 0` passed only between midnight
+        and ten in the morning, and silently kept the whole note, contents list included,
+        for the other fourteen hours of the day. */
+        let transcript = written
+            .match_indices("\n## ")
+            .nth(1)
+            .map(|(at, _)| &written[at..])
+            .unwrap_or(&written);
+        let links = reader::links_in(transcript);
         assert_eq!(links.len(), 2, "one link per entry: {written}");
         assert_ne!(links[0], links[1], "and not the same conversation twice");
 
@@ -1501,6 +1568,71 @@ mod tests {
             std::fs::read_dir(&chats).unwrap().count(),
             1,
             "one conversation, one note"
+        );
+    }
+
+    /// The day note says what it holds, before the two hundred kilobytes of what was said.
+    #[test]
+    fn a_day_note_lists_the_conversations_it_holds() {
+        let (db, root) = fixture("contents");
+        ensure(&db).unwrap();
+        a_conversation(&db, "morning", "about the memory palace");
+        a_conversation(&db, "evening", "about the office laptop");
+
+        journal_exchange(&db, "morning", "HALCY", "q one", "a one").unwrap();
+        journal_exchange(&db, "evening", "HALCY", "q two", "a two").unwrap();
+        let day = journal_exchange(&db, "morning", "HALCY", "q three", "a three").unwrap();
+        let written = std::fs::read_to_string(root.join(&day)).unwrap();
+
+        let contents = written
+            .split(CONTENTS_HEADING)
+            .nth(1)
+            .expect("the heading is there")
+            .split("\n## ")
+            .next()
+            .unwrap()
+            .to_string();
+        let bullets: Vec<&str> = contents.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(
+            bullets.len(),
+            2,
+            "two conversations, three exchanges, two lines: {contents}"
+        );
+        assert!(
+            bullets[0].contains("about the memory palace"),
+            "listed by the name the operator reads: {contents}"
+        );
+        assert!(
+            written.find(CONTENTS_HEADING).unwrap() < written.find("**You:** q one").unwrap(),
+            "and it comes before the transcript, which is the point of it"
+        );
+    }
+
+    /// If the operator takes the heading out, their note keeps no list. Nothing is forced
+    /// back into a file they have edited -- the same bargain the chat note's heading makes.
+    #[test]
+    fn a_day_note_whose_heading_was_removed_is_left_without_one() {
+        let (db, root) = fixture("contentsgone");
+        ensure(&db).unwrap();
+        a_conversation(&db, "s", "a question");
+        let day = journal_exchange(&db, "s", "HALCY", "q", "a").unwrap();
+
+        let path = root.join(&day);
+        let stripped = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(CONTENTS_HEADING, "## My own heading");
+        std::fs::write(&path, &stripped).unwrap();
+        seal::record(&db, &day, "operator");
+
+        journal_exchange(&db, "s", "HALCY", "q again", "a again").unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains(CONTENTS_HEADING),
+            "the heading was not put back: {written}"
+        );
+        assert!(
+            written.contains("**You:** q again"),
+            "and the exchange was still written"
         );
     }
 
