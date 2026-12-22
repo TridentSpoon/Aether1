@@ -81,6 +81,7 @@ mod spaces;
 mod speech_words;
 mod terminal;
 mod tools;
+mod turn_mode;
 mod vault;
 mod voice_download;
 mod voice_setup;
@@ -1781,6 +1782,7 @@ fn generate_response_rust(
 /// interleave in the UI), and the whole reply still comes back as the return value. The
 /// frontend renders the deltas and uses the return value as the authoritative final text.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 fn generate_response_streaming_rust(
     app: tauri::AppHandle,
     engine: tauri::State<LlmEngine>,
@@ -1789,6 +1791,9 @@ fn generate_response_streaming_rust(
     session_id: Option<String>,
     stream_id: String,
     media: Option<Vec<llm::providers::MediaAttachment>>,
+    // The piece of work this turn belongs to, when Chat is open on one. A task id, never
+    // a session id -- see `commands::generate_response_streamed_with_media`.
+    code_task: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // A turn is about to go to a model. If the idle watch stopped the local server, this is
     // what brings it back before the request goes out; otherwise it just tells the watch the
@@ -1809,6 +1814,7 @@ fn generate_response_streaming_rust(
         &engine,
         prompt,
         session_id,
+        code_task,
         media.as_deref().unwrap_or(&[]),
         &mut |delta| {
             let _ = app.emit(
