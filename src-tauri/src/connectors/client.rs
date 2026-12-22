@@ -105,6 +105,168 @@ pub struct ServerInfo {
     pub protocol_version: String,
 }
 
+/// What one round of a tool call came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Done(String),
+    Asks(Ask),
+}
+
+/// What a server stopped to ask: one question, one field, in the words it used.
+///
+/// Only the simple form is carried: a single field that is text, a choice, yes/no or a
+/// number. A form with several fields is refused rather than flattened, because a card that
+/// quietly asked for half of it would send the server an answer nobody gave.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Ask {
+    /// The key the server filed the question under; the answer goes back under it.
+    pub key: String,
+    pub message: String,
+    /// The form's one field.
+    pub field: String,
+    pub kind: AskKind,
+    /// The choices, for a choice or yes/no; empty for free text and numbers.
+    pub options: Vec<String>,
+    /// Opaque; echoed back exactly and never read.
+    pub request_state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskKind {
+    Text,
+    Choice,
+    Boolean,
+    Number,
+    Integer,
+}
+
+/// The operator's answer to a round, ready to send with the retry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resume {
+    pub responses: Value,
+    pub request_state: Option<Value>,
+}
+
+impl Ask {
+    fn from_result(result: &Value) -> Result<Ask, String> {
+        let request_state = result.get("requestState").cloned();
+        let requests = result
+            .get("inputRequests")
+            .and_then(Value::as_object)
+            .ok_or(
+                "the connector stopped to ask for something, but not in a form AETHER1 can read",
+            )?;
+        if requests.len() != 1 {
+            return Err(format!(
+                "the connector asked {} questions at once; AETHER1 puts one at a time and cannot \
+                 answer this, so the tool did not run to the end",
+                requests.len()
+            ));
+        }
+        let (key, request) = requests.iter().next().expect("one request");
+        if request.get("method").and_then(Value::as_str) != Some("elicitation/create") {
+            return Err(format!(
+                "the connector asked for something that is not a question to the operator ({}); \
+                 AETHER1 cannot answer it, so the tool did not run to the end",
+                request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            ));
+        }
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let message = params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("The connector has a question.")
+            .to_string();
+        let properties = params
+            .pointer("/requestedSchema/properties")
+            .and_then(Value::as_object)
+            .ok_or("the connector's question has no form AETHER1 can read")?;
+        if properties.len() != 1 {
+            return Err(format!(
+                "the connector asked for a form of {} fields; AETHER1 can put a single field to \
+                 the operator, so the tool did not run to the end",
+                properties.len()
+            ));
+        }
+        let (field, schema) = properties.iter().next().expect("one field");
+        let strings = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let enumerated = strings(schema.get("enum"));
+        let titled: Vec<String> = schema
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("const").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (kind, options) = if !enumerated.is_empty() {
+            (AskKind::Choice, enumerated)
+        } else if !titled.is_empty() {
+            (AskKind::Choice, titled)
+        } else {
+            match schema.get("type").and_then(Value::as_str) {
+                Some("string") => (AskKind::Text, Vec::new()),
+                Some("boolean") => (AskKind::Boolean, vec!["Yes".to_string(), "No".to_string()]),
+                Some("number") => (AskKind::Number, Vec::new()),
+                Some("integer") => (AskKind::Integer, Vec::new()),
+                other => {
+                    return Err(format!(
+                        "the connector asked for a field of a kind AETHER1 cannot put to the \
+                         operator ({}), so the tool did not run to the end",
+                        other.unwrap_or("none")
+                    ))
+                }
+            }
+        };
+        Ok(Ask {
+            key: key.clone(),
+            message,
+            field: field.clone(),
+            kind,
+            options,
+            request_state,
+        })
+    }
+
+    /// Turns the operator's words into what goes back to the server.
+    pub fn resume_with(&self, answer: &str) -> Result<Resume, String> {
+        let content = match self.kind {
+            AskKind::Text | AskKind::Choice => json!(answer),
+            AskKind::Boolean => json!(answer.eq_ignore_ascii_case("yes")),
+            AskKind::Number => json!(answer
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| "the answer has to be a number".to_string())?),
+            AskKind::Integer => json!(answer
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "the answer has to be a whole number".to_string())?),
+        };
+        Ok(Resume {
+            responses: json!({
+                self.key.clone(): {
+                    "action": "accept",
+                    "content": { self.field.clone(): content }
+                }
+            }),
+            request_state: self.request_state.clone(),
+        })
+    }
+}
+
 /// A conversation with one server, over a child process that is already running.
 ///
 /// Built from a `Child` rather than from a command, because what the child is -- confined
@@ -124,6 +286,11 @@ pub struct Session {
     /// Whether this server is spoken to in the per-request-`_meta` shape. Set by whoever
     /// opened it, from what the last probe learned; never guessed from a single reply.
     modern: bool,
+    /// Whether this session tells the server it can put a question to the operator. Off
+    /// unless the caller can actually carry one: a server may not ask for a capability the
+    /// client did not declare, so declaring it without being able to serve it would invite
+    /// the question and then drop it.
+    can_ask: bool,
     /// The tail of the child's standard error, filled by a thread of its own.
     stderr: Arc<Mutex<Vec<u8>>>,
 }
@@ -192,6 +359,7 @@ impl Session {
             lines,
             next_id: 1,
             modern: false,
+            can_ask: false,
             stderr,
         })
     }
@@ -199,6 +367,12 @@ impl Session {
     /// Speak the per-request-`_meta` shape from here on.
     pub fn set_modern(&mut self, modern: bool) {
         self.modern = modern;
+    }
+
+    /// Declare, from here on, that questions can be put to the operator. Only meaningful in
+    /// the modern shape.
+    pub fn set_can_ask(&mut self, can_ask: bool) {
+        self.can_ask = can_ask;
     }
 
     /// What the server wrote to standard error, trimmed, or nothing.
@@ -215,10 +389,15 @@ impl Session {
     /// The `_meta` a modern request carries: which revision it is, and what this client can
     /// do. Capabilities are empty because this client answers nothing a server might ask --
     /// no sampling, no roots, no elicitation.
-    fn modern_meta() -> Value {
+    fn modern_meta(can_ask: bool) -> Value {
+        let capabilities = if can_ask {
+            json!({ "elicitation": { "form": {} } })
+        } else {
+            json!({})
+        };
         json!({
             "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
             "io.modelcontextprotocol/clientInfo": {
                 "name": "AETHER1",
                 "version": env!("CARGO_PKG_VERSION")
@@ -239,7 +418,7 @@ impl Session {
         let deadline = Instant::now() + DISCOVER_TIMEOUT;
         let result = self.exchange(
             "server/discover",
-            json!({ "_meta": Self::modern_meta() }),
+            json!({ "_meta": Self::modern_meta(false) }),
             deadline,
         )?;
         let versions: Vec<&str> = result
@@ -339,12 +518,38 @@ impl Session {
         Ok(tools)
     }
 
-    /// Calls one tool and renders its result as text for the model.
+    /// Calls one tool and renders its result as text for the model. A server that stops to
+    /// ask something is reported as a failure saying so: this entry point has nobody to ask.
+    #[cfg(test)]
     pub fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
-        let result = self.request(
-            "tools/call",
-            json!({ "name": name, "arguments": arguments }),
-        )?;
+        match self.call_tool_step(name, arguments, None)? {
+            Step::Done(text) => Ok(text),
+            Step::Asks(ask) => Err(format!(
+                "the connector stopped to ask for something and AETHER1 cannot answer it here, \
+                 so the tool did not run to the end. It asked: {}",
+                ask.message
+            )),
+        }
+    }
+
+    /// One round of a tool call: it finishes, or the server stops to ask something.
+    ///
+    /// `resume` carries the operator's answer to an earlier round, with the opaque state the
+    /// server gave with its question, echoed exactly as received.
+    pub fn call_tool_step(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        resume: Option<&Resume>,
+    ) -> Result<Step, String> {
+        let mut params = json!({ "name": name, "arguments": arguments });
+        if let Some(resume) = resume {
+            params["inputResponses"] = resume.responses.clone();
+            if let Some(state) = &resume.request_state {
+                params["requestState"] = state.clone();
+            }
+        }
+        let result = self.request("tools/call", params)?;
         // A server reports a tool's own failure in the result rather than as a JSON-RPC
         // error, and the difference matters: a protocol error is the connector being
         // broken, while this is the tool answering "that did not work", which the model
@@ -354,21 +559,9 @@ impl Session {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         // 2026-07-28's way for a server to ask the client something: the call is not finished,
-        // it is waiting for an answer and a retry. This client answers nothing a server asks,
-        // so the honest outcome is to say that, rather than to render the missing content
-        // as an empty success -- which is what it read as before.
+        // it is waiting for an answer and a retry.
         if result.get("resultType").and_then(Value::as_str) == Some("input_required") {
-            return Err(format!(
-                "the connector stopped to ask for something and AETHER1 cannot answer it yet, \
-                 so the tool did not run to the end. It asked: {}",
-                crate::tools::truncate(
-                    &result
-                        .get("inputRequests")
-                        .map(Value::to_string)
-                        .unwrap_or_default(),
-                    1024
-                )
-            ));
+            return Ok(Step::Asks(Ask::from_result(&result)?));
         }
         let mut text = render_content(result.get("content"));
         // `structuredContent` is the result as data. A server may send it alone, or beside
@@ -388,7 +581,7 @@ impl Session {
         if failed {
             Err(text)
         } else {
-            Ok(text)
+            Ok(Step::Done(text))
         }
     }
 
@@ -404,7 +597,7 @@ impl Session {
     fn with_meta(&self, mut params: Value) -> Value {
         if self.modern {
             if let Some(object) = params.as_object_mut() {
-                object.insert("_meta".to_string(), Self::modern_meta());
+                object.insert("_meta".to_string(), Self::modern_meta(self.can_ask));
             }
         }
         params
@@ -807,13 +1000,95 @@ mod tests {
     #[test]
     fn a_server_that_stops_to_ask_is_not_reported_as_returning_nothing() {
         let mut session = with_result(
-            r#"{"resultType":"input_required","inputRequests":[{"method":"elicitation/create","params":{"message":"Which account?"}}]}"#,
+            r#"{"resultType":"input_required","inputRequests":{"q":{"method":"elicitation/create","params":{"message":"Which account?","requestedSchema":{"type":"object","properties":{"acct":{"type":"string"}}}}}},"requestState":"s1"}"#,
         );
         let why = session
             .call_tool("post", &json!({}))
             .expect_err("a call that is waiting is not a success");
         assert!(why.contains("Which account?"), "{why}");
         assert!(why.contains("cannot answer"), "{why}");
+        // Through the entry point that can carry a question, it is a question.
+        let mut session = with_result(
+            r#"{"resultType":"input_required","inputRequests":{"q":{"method":"elicitation/create","params":{"message":"Which account?","requestedSchema":{"type":"object","properties":{"acct":{"type":"string"}}}}}},"requestState":"s1"}"#,
+        );
+        match session.call_tool_step("post", &json!({}), None).unwrap() {
+            Step::Asks(ask) => {
+                assert_eq!(ask.key, "q");
+                assert_eq!(ask.field, "acct");
+                assert_eq!(ask.kind, AskKind::Text);
+                assert_eq!(ask.request_state, Some(json!("s1")));
+            }
+            other => panic!("expected a question, got {other:?}"),
+        }
+    }
+
+    fn asked(schema: &str) -> Result<Ask, String> {
+        Ask::from_result(&serde_json::from_str(&format!(
+            r#"{{"resultType":"input_required","inputRequests":{{"k":{{"method":"elicitation/create","params":{{"message":"m","requestedSchema":{{"type":"object","properties":{schema}}}}}}}}}}}"#
+        )).unwrap())
+    }
+
+    /// What the operator typed goes back typed the way the server's form asked for it, under
+    /// the server's own key, with the opaque state echoed untouched.
+    #[test]
+    fn an_answer_goes_back_in_the_shape_the_form_asked_for() {
+        let ask = asked(r#"{"c":{"enum":["red","blue"]}}"#).unwrap();
+        assert_eq!(ask.kind, AskKind::Choice);
+        assert_eq!(ask.options, vec!["red", "blue"]);
+        let resume = ask.resume_with("blue").unwrap();
+        assert_eq!(
+            resume.responses,
+            json!({"k": {"action": "accept", "content": {"c": "blue"}}})
+        );
+
+        let yes = asked(r#"{"ok":{"type":"boolean"}}"#).unwrap();
+        assert_eq!(yes.options, vec!["Yes", "No"]);
+        assert_eq!(
+            yes.resume_with("Yes").unwrap().responses["k"]["content"]["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            yes.resume_with("No").unwrap().responses["k"]["content"]["ok"],
+            json!(false)
+        );
+
+        let n = asked(r#"{"n":{"type":"integer"}}"#).unwrap();
+        assert_eq!(
+            n.resume_with("7").unwrap().responses["k"]["content"]["n"],
+            json!(7)
+        );
+        assert!(n.resume_with("seven").is_err());
+    }
+
+    /// A form this client cannot put whole is refused, never put in part: a card that asked
+    /// for one field of three would send the server an answer nobody gave.
+    #[test]
+    fn a_question_that_cannot_be_put_whole_is_refused() {
+        let many = asked(r#"{"a":{"type":"string"},"b":{"type":"string"}}"#).unwrap_err();
+        assert!(many.contains("2 fields"), "{many}");
+        let odd = asked(r#"{"a":{"type":"array"}}"#).unwrap_err();
+        assert!(odd.contains("kind AETHER1 cannot"), "{odd}");
+        let not_a_question = Ask::from_result(&json!({
+            "inputRequests": {"s": {"method": "sampling/createMessage", "params": {}}}
+        }))
+        .unwrap_err();
+        assert!(
+            not_a_question.contains("sampling/createMessage"),
+            "{not_a_question}"
+        );
+    }
+
+    /// Declaring that questions can be answered invites them, so it is declared only when the
+    /// caller can carry one.
+    #[test]
+    fn the_capability_to_be_asked_is_declared_only_when_asked_for() {
+        let off = Session::modern_meta(false);
+        assert_eq!(off["io.modelcontextprotocol/clientCapabilities"], json!({}));
+        let on = Session::modern_meta(true);
+        assert_eq!(
+            on["io.modelcontextprotocol/clientCapabilities"],
+            json!({"elicitation": {"form": {}}})
+        );
     }
 
     /// What a program says on its error output is the reason it would not start, and used to

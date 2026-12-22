@@ -544,12 +544,51 @@ fn status_line(server: &Server) -> String {
     line
 }
 
-/// Runs one tool of one connector.
+/// A session left running while its question waits for the operator.
+///
+/// A server's `requestState` is signed or otherwise bound to the process that issued it --
+/// driven against the reference `everything` server, a retry on a *fresh* process was
+/// refused with "Invalid or expired requestState" -- so the answer has to go back to the same
+/// process that asked. It is held, confined and idle, for a few minutes at most, and
+/// stopped when the answer arrives, is declined, or the time runs out.
+const PARK_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+static PARKED: std::sync::Mutex<Vec<(i64, std::time::Instant, client::Session)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds a session for the question with this id. Anything past its time is dropped first,
+/// which stops it.
+pub fn park(id: i64, session: client::Session) {
+    if let Ok(mut parked) = PARKED.lock() {
+        parked.retain(|(_, since, _)| since.elapsed() < PARK_FOR);
+        parked.push((id, std::time::Instant::now(), session));
+    }
+}
+
+/// Takes the session held for this question, if it is still there.
+pub fn take_parked(id: i64) -> Option<client::Session> {
+    let mut parked = PARKED.lock().ok()?;
+    parked.retain(|(_, since, _)| since.elapsed() < PARK_FOR);
+    let at = parked.iter().position(|(held, _, _)| *held == id)?;
+    Some(parked.remove(at).2)
+}
+
+/// One round of a connector call, which may end in a question for the operator, and the
+/// session it ran on -- which stays running, because a question will need it again.
+/// Questions are only invited from a server spoken to the modern way, because a legacy
+/// server asks over a different road that this client does not carry. The capability is
+/// declared only here, where an answer can be carried back.
 ///
 /// Every call starts the server, asks it, and reaps it -- see the note in `client`. The
 /// consent question is not asked here: `tools::connectors` puts the call in front of the
 /// operator, and this runs once it has been approved.
-pub fn call(db: &MemoryDb, name: &str, tool: &str, arguments: &Value) -> Result<String, String> {
+pub fn begin(
+    db: &MemoryDb,
+    name: &str,
+    tool: &str,
+    arguments: &Value,
+    resume: Option<&client::Resume>,
+) -> Result<(client::Step, client::Session), String> {
     let server = get(db, name).ok_or_else(|| format!("no connector called {name}"))?;
     // Checked against what the connector said it offered, so a model cannot reach a tool
     // the operator has never seen listed in the settings pane. A server that has gained a
@@ -571,9 +610,54 @@ pub fn call(db: &MemoryDb, name: &str, tool: &str, arguments: &Value) -> Result<
         ));
     }
     let mut session = open(db, &server)?;
-    session
-        .call_tool(tool, arguments)
-        .map_err(|why| with_network_note(&why))
+    session.set_can_ask(server.protocol == client::MODERN_VERSION);
+    let step = session
+        .call_tool_step(tool, arguments, resume)
+        .map_err(|why| with_network_note(&why))?;
+    Ok((step, session))
+}
+
+/// Gives the operator's answer back to the connector that asked: to the same process when
+/// it is still held, otherwise to a fresh one, which a server whose state is portable
+/// accepts and one whose state is bound to its process refuses in its own words.
+pub fn answer_question(
+    db: &MemoryDb,
+    id: i64,
+    name: &str,
+    tool: &str,
+    arguments: &Value,
+    resume: &client::Resume,
+) -> Result<(client::Step, client::Session), String> {
+    let Some(mut session) = take_parked(id) else {
+        return begin(db, name, tool, arguments, Some(resume));
+    };
+    let step = session
+        .call_tool_step(tool, arguments, Some(resume))
+        .map_err(|why| with_network_note(&why))?;
+    Ok((step, session))
+}
+
+/// The card that puts a connector's question to the operator, carrying what is needed to
+/// run the call again with the answer. The `continuation` is the application's: the question
+/// tool refuses one that comes from the model.
+pub fn question_card(name: &str, tool: &str, arguments: &Value, ask: &client::Ask) -> Value {
+    let question: String = format!("{name} asks: {}", ask.message)
+        .chars()
+        .take(300)
+        .collect();
+    let mut card = json!({
+        "question": question,
+        "continuation": { "connector": name, "tool": tool, "arguments": arguments, "ask": ask }
+    });
+    if !ask.options.is_empty() {
+        card["options"] = json!(ask.options);
+    }
+    card
+}
+
+/// Stops the session held for a question nobody will answer.
+pub fn drop_parked(id: i64) {
+    drop(take_parked(id));
 }
 
 /// Says why a connector cannot reach the outside, when that is what its failure is about.
@@ -657,6 +741,14 @@ pub fn all_tools(db: &MemoryDb) -> Vec<Match> {
 
 #[cfg(test)]
 mod tests {
+    /// A call that has nobody to ask: a question reads as a failure.
+    fn call(db: &MemoryDb, name: &str, tool: &str, arguments: &Value) -> Result<String, String> {
+        match begin(db, name, tool, arguments, None)?.0 {
+            client::Step::Done(text) => Ok(text),
+            client::Step::Asks(ask) => Err(format!("the connector asked: {}", ask.message)),
+        }
+    }
+
     use super::*;
     use crate::llm::MemoryDb;
 

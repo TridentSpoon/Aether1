@@ -232,7 +232,18 @@ pub fn answer(db: &MemoryDb, id: i64, answer: &str, answered_by: &str) -> Result
     {
         return Err("that question was answered a moment ago".to_string());
     }
-    let result = format!("The operator answered: {checked}");
+    let mut result = format!("The operator answered: {checked}");
+    // A connector's question: the answer goes back to the connector by the application, on
+    // a fresh run of the same call, and what the connector then says is the result.
+    if let Some(continuation) = record.args.get("continuation") {
+        result.push_str(&continue_connector(
+            db,
+            id,
+            record.session_id.as_deref(),
+            continuation,
+            &checked,
+        ));
+    }
     db.set_action_outcome(
         id,
         ActionStatus::Executed,
@@ -242,6 +253,55 @@ pub fn answer(db: &MemoryDb, id: i64, answer: &str, answered_by: &str) -> Result
     )
     .map_err(|e| e.to_string())?;
     Ok(result)
+}
+
+/// Runs a connector call again with the operator's answer, and says how it went.
+fn continue_connector(
+    db: &MemoryDb,
+    id: i64,
+    session_id: Option<&str>,
+    continuation: &Value,
+    answer: &str,
+) -> String {
+    use crate::connectors::client::{Ask, Step};
+    let text = |key: &str| continuation.get(key).and_then(Value::as_str);
+    let (Some(connector), Some(tool), Some(arguments), Some(ask)) = (
+        text("connector"),
+        text("tool"),
+        continuation.get("arguments"),
+        continuation
+            .get("ask")
+            .and_then(|a| serde_json::from_value::<Ask>(a.clone()).ok()),
+    ) else {
+        return " The connector call could not be resumed: the record of it is unreadable."
+            .to_string();
+    };
+    let resume = match ask.resume_with(answer) {
+        Ok(r) => r,
+        Err(e) => return format!(" The connector was not told: {e}."),
+    };
+    match crate::connectors::answer_question(db, id, connector, tool, arguments, &resume) {
+        Ok((Step::Done(out), _)) => format!(" The connector then finished:\n{out}"),
+        Ok((Step::Asks(again), session)) => {
+            // Another round. It becomes a card of its own, and the same process is kept for
+            // it, so a long exchange is a chain of questions each answered by the operator.
+            let card = crate::connectors::question_card(connector, tool, arguments, &again);
+            match propose(db, crate::tools::ask::NAME, &card, true, None, session_id) {
+                Ok(next) => {
+                    crate::connectors::park(next, session);
+                    format!(
+                        " The connector then asked another question ({}); it is on the \
+                         operator's screen (id {next}). Do not guess the answer.",
+                        again.message
+                    )
+                }
+                Err(e) => format!(
+                    " The connector then asked another question, and it could not be put: {e}"
+                ),
+            }
+        }
+        Err(e) => format!(" The connector then failed: {e}"),
+    }
 }
 
 /// Reverses an action that ran, using the undo payload it recorded at the time.
@@ -298,6 +358,8 @@ pub fn reject(db: &MemoryDb, id: i64) -> Result<(), String> {
     {
         return Err(format!("action {id} was answered a moment ago"));
     }
+    // A connector may be held, waiting on this very question.
+    crate::connectors::drop_parked(id);
 
     db.set_action_outcome(
         id,
