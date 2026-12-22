@@ -40,6 +40,7 @@ mod code_scratch;
 mod code_setup;
 mod code_tasks;
 mod code_tools;
+mod code_vault;
 mod code_workspace;
 mod commands;
 mod connectors;
