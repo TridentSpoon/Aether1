@@ -490,6 +490,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
+        .route("/api/tools/press-only", post(set_press_only))
         .route("/api/browser/status", get(browser_status))
         .route("/api/browser/take-over", post(browser_take_over))
         .route("/api/browser/stop", post(browser_stop))
@@ -1560,7 +1561,12 @@ async fn approve_action(
         // The approver's own space, so `approve_action` can tell whether the conversation it
         // resumes is theirs; the tool itself runs in the space of whoever asked for it.
         let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
-        commands::approve_action(&engine, id, &approver)
+        // Everything that arrives here arrived over HTTP, and this server cannot tell the
+        // HUD in a browser from a paired phone from a `curl` that read the key out of
+        // `backend/serve_local_token`: all three are the same bytes on the same socket.
+        // So the route says exactly that much and no more. A tool the operator has marked
+        // press-only is refused on this path, which is the point of the mark.
+        commands::approve_action(&engine, id, &approver, crate::tools::consent::Approval::Api)
     })
     .await
     .map_err(internal_error)?
@@ -1714,6 +1720,41 @@ async fn set_always_allowed(
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct PressOnlyRequest {
+    tool: String,
+    required: bool,
+}
+
+/// Marks a tool as answerable only by a press at this machine, or clears the mark.
+///
+/// Reachable over HTTP, which looks odd for a setting about presses until you read which
+/// direction it can move it. Switching it **on** is refused here, by `set_press_only`
+/// itself, because nothing that arrives over HTTP is a press and a program with the key
+/// must not be able to decide what the household may no longer approve from a phone.
+/// Switching it **off** is allowed, so the browser HUD is still a way back from a mark
+/// somebody set and regrets -- it loosens, and loosening is not what the mark guards.
+async fn set_press_only(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<PressOnlyRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Changing where a tool may be approved"),
+        ));
+    }
+    commands::set_press_only(
+        &state.engine,
+        req.tool,
+        req.required,
+        crate::tools::consent::Approval::Api,
+    )
+    .map(|()| StatusCode::NO_CONTENT)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// Aurora's browser holds the owner's logins, so what it is showing, and the controls on

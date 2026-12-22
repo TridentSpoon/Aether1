@@ -3549,6 +3549,27 @@ document.addEventListener('DOMContentLoaded', () => {
                     : `${action.tool} is asked about every time — approving it once would approve every command.`;
         }
 
+        /* The other half of "stop asking": a tool whose answer must come from someone at
+           this machine, not from anything holding its key. Offered only in the desktop
+           window, because switching it on is itself something only a press may do and a
+           checkbox that the backend would refuse is worse than no checkbox. Shown ticked
+           when the mark is already set, so the same box is how it comes off again. */
+        const pressOnly = Array.isArray(studio.settings?.tool_press_only)
+            && studio.settings.tool_press_only.includes(action.tool);
+        let pressBox = null;
+        const press = document.createElement('label');
+        if (IS_TAURI && action.mutating) {
+            press.className = 'flex items-center gap-2 text-[10px] font-mono text-slate-400 mt-1 cursor-pointer';
+            pressBox = document.createElement('input');
+            pressBox.type = 'checkbox';
+            pressBox.className = 'rounded bg-slate-900 border-sky-500 text-sky-400 focus:ring-0';
+            pressBox.checked = pressOnly;
+            press.appendChild(pressBox);
+            press.appendChild(document.createTextNode(
+                `Only let ${action.tool} be approved here, at this machine`
+            ));
+        }
+
         const buttons = document.createElement('div');
         buttons.className = 'flex gap-2 mt-2';
         const approveBtn = document.createElement('button');
@@ -3563,18 +3584,30 @@ document.addEventListener('DOMContentLoaded', () => {
         const settle = (text, tone) => {
             buttons.remove();
             always.remove();
+            press.remove();
             status.className = `text-xs font-mono mt-2 ${tone}`;
             status.textContent = text;
         };
 
-        approveBtn.onclick = async () => {
+        /* `event.isTrusted` is false for a click a script synthesised, and that is the one
+           thing this page knows that Rust cannot: over HTTP every caller looks the same,
+           and on loopback they are all recorded as the owner. Sent only on the Tauri path
+           because the HTTP path is `api` whatever this page believes — see
+           `tools::consent::Approval`. It is not a lock against a script already in the
+           page; it separates a finger from a program, which is what the log was getting
+           wrong. */
+        approveBtn.onclick = async (event) => {
+            const trusted = event?.isTrusted === true;
             approveBtn.disabled = true;
             rejectBtn.disabled = true;
             status.textContent = 'Running…';
             try {
                 if (alwaysAllowable && alwaysBox.checked) await setAlwaysAllowed(action.tool, true);
+                if (pressBox && pressBox.checked !== pressOnly) {
+                    await setPressOnly(action.tool, pressBox.checked, trusted);
+                }
                 const data = IS_TAURI
-                    ? await tauriInvoke('approve_action_rust', { id: action.id })
+                    ? await tauriInvoke('approve_action_rust', { id: action.id, trusted })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
                 /* Asked for in another household member's conversation. The tool ran in
                    their space and the answer went back into their conversation, which is
@@ -3648,6 +3681,7 @@ document.addEventListener('DOMContentLoaded', () => {
         card.appendChild(buttons);
         card.appendChild(notAllowed);
         card.appendChild(always);
+        if (pressBox) card.appendChild(press);
         card.appendChild(status);
         chatContainer.appendChild(card);
         chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -3659,6 +3693,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // The record of what the companion has done, and the only place an action can be
     // taken back. Undo is offered exactly where it exists: a tool that recorded no way
     // back says so rather than showing a button that fails.
+
+    /* How an action's go-ahead reached the machine — `tools::consent::Approval`. A press
+       is the only one that says a person was at the keyboard, so it is the only one drawn
+       in a colour that reads as reassuring; the rest are stated plainly rather than
+       flagged, because none of them is wrong on its own. An unknown value draws nothing,
+       which is also what a row written before the column does. */
+    const ACTION_ROUTES = {
+        pressed: { text: '· pressed here', tone: 'text-emerald-400/70' },
+        window: { text: '· from the window, not a press', tone: 'text-amber-400/70' },
+        api: { text: '· over the API', tone: 'text-sky-400/70' },
+        rule: { text: '· by a standing rule', tone: 'text-slate-500' }
+    };
 
     const ACTION_TONES = {
         executed: 'text-emerald-300 border-emerald-500/30',
@@ -3678,8 +3724,16 @@ document.addEventListener('DOMContentLoaded', () => {
         // refuses an unknown name before anything is written down. Escaped anyway: that
         // is a property of a different file, and this row is the one place a name the
         // model chose would become markup if it ever stopped holding.
+        /* Who, and then how. `approved_by` alone said "Operator" for an answer that came
+           from a program holding this machine's key, because on loopback the caller *is*
+           the owner -- so the log read as if a person had been there. The second half is
+           the door the answer came through, and a row from before the column simply has
+           none rather than being guessed at. */
+        const via = ACTION_ROUTES[action.approved_via];
         head.innerHTML = `<span><strong>${escapeHtml(action.tool)}</strong> — ${escapeHtml(action.status)}${
             action.approved_by ? ` <span class="text-slate-500">(${escapeHtml(action.approved_by)})</span>` : ''
+        }${
+            via ? ` <span class="${via.tone}">${escapeHtml(via.text)}</span>` : ''
         }</span><span class="text-slate-500">${escapeHtml(action.timestamp)}</span>`;
         row.appendChild(head);
 
@@ -3854,6 +3908,27 @@ document.addEventListener('DOMContentLoaded', () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ tool, allowed })
         });
+    }
+
+    /// Marks a tool as answerable only at this machine, or clears the mark. Rust refuses
+    /// to switch it *on* from anywhere but a press, so `trusted` is carried through rather
+    /// than assumed; the HTTP path can only ever clear it.
+    async function setPressOnly(tool, required, trusted) {
+        const stored = studio.settings || {};
+        const list = (Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [])
+            .filter((t) => t !== tool);
+        if (required) list.push(tool);
+        if (IS_TAURI) await tauriInvoke('set_press_only_rust', { tool, required, trusted });
+        else {
+            await toolsApi('/api/tools/press-only', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool, required })
+            });
+        }
+        // Kept in step here rather than by refetching: the next card drawn reads this, and
+        // a box that came back unticked after a successful save reads as a failed save.
+        if (studio.settings) studio.settings.tool_press_only = list.sort();
     }
 
     /// Draws a card for anything still waiting that isn't already on screen. Called after
@@ -13470,6 +13545,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     : 'Nothing that changes this machine runs as a side effect of a conversation.';
                 state.appendChild(sub);
                 rows.push(state);
+
+                /* The other direction, and only when it is in use: a tool nobody may
+                   approve from a phone or a script is a standing fact about this machine,
+                   and the only place it was visible before was the card that set it. */
+                const here = Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [];
+                if (here.length) {
+                    const onlyHere = document.createElement('div');
+                    onlyHere.className = 'chat-chip-menu-item';
+                    onlyHere.setAttribute('role', 'menuitem');
+                    onlyHere.textContent = `${here.length} can only be approved at this machine`;
+                    const where = document.createElement('span');
+                    where.className = 'chat-chip-menu-sub';
+                    where.textContent = `${here.join(', ')} — a card for these is refused over the API, however it signs in.`;
+                    onlyHere.appendChild(where);
+                    rows.push(onlyHere);
+                }
 
                 const open_ = document.createElement('button');
                 open_.type = 'button';

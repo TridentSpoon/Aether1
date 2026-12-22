@@ -661,6 +661,16 @@ fn run_now(
         )
         .ok();
 
+    // Nobody answered this one. Saying so in the route is what keeps the log honest about
+    // the rest: a row with no route at all means "we did not record it", so every path
+    // that runs a tool has to write its own, including the path where the answer was a
+    // rule the operator set earlier rather than a person at the machine now.
+    if let Some(id) = id {
+        let _ = ctx
+            .db
+            .set_action_route(id, consent::Approval::Rule.as_str());
+    }
+
     let outcome = tool.call(args, ctx);
     if let Some(id) = id {
         let _ = match &outcome {
@@ -1255,7 +1265,8 @@ mod tests {
         assert!(first.starts_with("PROPOSED"), "{first}");
         let id = consent::pending(&db, &registry)[0].id;
 
-        let result = consent::approve(&registry, &ctx, id, "operator").unwrap();
+        let result =
+            consent::approve(&registry, &ctx, id, "operator", consent::Approval::Pressed).unwrap();
         assert!(result.starts_with("saw"), "{result}");
         assert!(consent::pending(&db, &registry).is_empty());
 
@@ -1317,7 +1328,8 @@ mod tests {
 
         // And through the approval path, which is the road an elevation takes.
         let id = consent::propose(&db, "read_file", &args, false, Some("elevation"), None).unwrap();
-        let err = consent::approve(registry, &ctx, id, "operator").unwrap_err();
+        let err = consent::approve(registry, &ctx, id, "operator", consent::Approval::Pressed)
+            .unwrap_err();
         assert!(err.contains("off limits"), "{err}");
     }
 

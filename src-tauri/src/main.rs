@@ -2477,10 +2477,15 @@ fn pending_actions_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::ActionRecor
 fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
+    trusted: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     // The window runs on the machine itself, so whoever is at it is the owner -- the same
     // reasoning as the loopback path in `server::CallerOf`.
-    commands::approve_action(&engine, id, &engine.db().owner().name)
+    //
+    // `trusted` is the page's `MouseEvent.isTrusted` for the click that got here. What it
+    // can and cannot vouch for is on `Approval::from_window`.
+    let via = tools::consent::Approval::from_window(trusted);
+    commands::approve_action(&engine, id, &engine.db().owner().name, via)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2558,6 +2563,23 @@ fn set_always_allowed_rust(
     allowed: bool,
 ) -> Result<(), String> {
     commands::set_always_allowed(&engine, tool, allowed)
+}
+
+/// Turns "only at this machine" on or off for one tool. `trusted` is the page's
+/// `MouseEvent.isTrusted`, read the same way as `approve_action_rust`'s.
+#[tauri::command(async)]
+fn set_press_only_rust(
+    engine: tauri::State<LlmEngine>,
+    tool: String,
+    required: bool,
+    trusted: Option<bool>,
+) -> Result<(), String> {
+    commands::set_press_only(
+        &engine,
+        tool,
+        required,
+        tools::consent::Approval::from_window(trusted),
+    )
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4395,6 +4417,7 @@ fn main() {
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,
+            set_press_only_rust,
             persona_access_rust,
             set_persona_access_rust,
             get_messages_rust,
