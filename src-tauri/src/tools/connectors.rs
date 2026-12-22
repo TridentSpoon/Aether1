@@ -251,7 +251,34 @@ impl Tool for UseConnector {
         if !arguments.is_object() {
             return Err("\"arguments\" must be an object".to_string());
         }
-        connectors::call(ctx.db, name, tool, &arguments).map(Outcome::text)
+        let (step, session) = connectors::begin(ctx.db, name, tool, &arguments, None)?;
+        match step {
+            connectors::client::Step::Done(text) => Ok(Outcome::text(text)),
+            connectors::client::Step::Asks(ask) => {
+                // The server stopped to ask. The question goes to the operator as a card of
+                // its own, carrying what is needed to run the call again; the operator's
+                // answer is bound to it by the application, so the model is never the one
+                // who relays it, and cannot make one up.
+                let card = connectors::question_card(name, tool, &arguments, &ask);
+                let id = crate::tools::consent::propose(
+                    ctx.db,
+                    crate::tools::ask::NAME,
+                    &card,
+                    true,
+                    None,
+                    ctx.session_id.as_deref(),
+                )?;
+                connectors::park(id, session);
+                let preview = crate::tools::ask::AskOperator.preview(&card);
+                Ok(Outcome::text(format!(
+                    "ASKED (id {id}): the connector stopped to ask, and {preview} is on the \
+                     operator's screen. Do not guess the answer or carry on as if you had it. \
+                     Say in one short sentence that the connector asked, then stop -- the \
+                     operator's answer goes straight back to the connector and its result \
+                     comes back to you."
+                )))
+            }
+        }
     }
 
     fn preview(&self, args: &Value) -> String {
@@ -579,5 +606,53 @@ mod tests {
             .expect_err("the whole disk is not a folder to hand over");
         assert!(why.contains("whole disk"), "{why}");
         assert!(connectors::load(&db).is_empty());
+    }
+
+    /// A connector's question is answered by the application, not relayed by the model: the
+    /// operator's words go back to the process that asked, under the server's own key, and
+    /// what the server then says is the result. Driven here with a stub that asks once and
+    /// finishes only when it is handed an answer.
+    #[test]
+    fn an_answer_goes_back_to_the_connector_that_asked_and_its_result_comes_back() {
+        use crate::connectors::client::{Ask, AskKind, Session};
+        use std::process::{Command, Stdio};
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"while IFS= read -r line; do
+                     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                     [ -z "$id" ] && continue
+                     case "$line" in
+                       *'"name":"Rory"'*'"requestState":"s1"'*|*'"requestState":"s1"'*'"name":"Rory"'*)
+                         printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"hello Rory"}]}}\n' "$id";;
+                       *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-1,"message":"no answer"}}\n' "$id";;
+                     esac
+                   done"#,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the stub starts");
+        let session = Session::new(child).expect("it has pipes");
+        let db = db();
+        let ask = Ask {
+            key: "who".into(),
+            message: "What is your name?".into(),
+            field: "name".into(),
+            kind: AskKind::Text,
+            options: vec![],
+            request_state: Some(json!("s1")),
+        };
+        let card = crate::connectors::question_card("greeter", "greet", &json!({}), &ask);
+        let id =
+            crate::tools::consent::propose(&db, crate::tools::ask::NAME, &card, true, None, None)
+                .unwrap();
+        crate::connectors::park(id, session);
+        let result = crate::tools::consent::answer(&db, id, "Rory", "operator").unwrap();
+        assert!(result.contains("The operator answered: Rory"), "{result}");
+        assert!(result.contains("hello Rory"), "{result}");
+        // The held process is spent: answering again is refused before anything runs.
+        assert!(crate::connectors::take_parked(id).is_none());
     }
 }
