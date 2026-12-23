@@ -478,6 +478,26 @@ pub fn ask_in_session(
         .get_messages(session_id, HISTORY_TURNS)
         .unwrap_or_default();
 
+    /* A piece of work's transcript can now hold turns from the companion's Chat as well as
+    from this panel -- one transcript per piece of work, each turn tagged with the mode it
+    was said in (`crate::turn_mode`). Keeping them is the point: a Code follow-up to
+    something worked out in Chat has to see what Chat said. Saying *which* of them is which
+    is as necessary, and is why this is not left to the plain sender: an answer the
+    companion gave, handed to a coding model as that model's own previous turn, is a voice
+    it never used and facts it never had. One line in front of it rather than a new role,
+    because the role mapping belongs to each provider (`providers::role_for`) and a turn
+    whose attribution depended on which provider answered would be four truths. */
+    for message in history.iter_mut() {
+        let said_in_chat =
+            crate::turn_mode::of_key(message.mode.as_deref()) == Some(crate::turn_mode::Mode::Chat);
+        if said_in_chat && message.sender != "user" {
+            message.text = format!(
+                "[said in Chat, about this same piece of work]\n{}",
+                message.text
+            );
+        }
+    }
+
     /* The citation record for this turn: what the prompt itself carries is numbered first,
     and every result a tool returns is numbered as it comes back. The same record, audit and
     rule as the companion's answers (#337), because the operator's rule was about Aether1's
@@ -652,11 +672,15 @@ pub fn ask_in_session(
                 sender: "user".to_string(),
                 text: asked,
                 timestamp: String::new(),
+                // This round's own turns, not rows from the database: they were said in
+                // this mode, by construction.
+                mode: Some(crate::turn_mode::Mode::Code.key().to_string()),
             });
             history.push(Message {
                 sender: "assistant".to_string(),
                 text: said,
                 timestamp: String::new(),
+                mode: Some(crate::turn_mode::Mode::Code.key().to_string()),
             });
         };
 
@@ -878,8 +902,18 @@ pub fn ask_in_session(
     // Written down only once it arrived. A turn that failed halfway is not history the next
     // question should be answered against. The stored answer keeps its markers with what
     // each one was beneath, because the numbers mean nothing next turn without them.
-    let _ = db.add_message(session_id, "user", prompt);
-    let _ = db.add_message(session_id, "agent", &sources::for_storage(&text, &cited));
+    let _ = db.add_message_in(
+        session_id,
+        "user",
+        prompt,
+        Some(crate::turn_mode::Mode::Code),
+    );
+    let _ = db.add_message_in(
+        session_id,
+        "agent",
+        &sources::for_storage(&text, &cited),
+        Some(crate::turn_mode::Mode::Code),
+    );
 
     let commands = commands_in(&text);
     Ok(CodeReply {

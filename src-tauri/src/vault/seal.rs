@@ -56,8 +56,9 @@ use sha2::{Digest, Sha256};
 
 use crate::llm::MemoryDb;
 
-/// Where the key is kept, by the name `secrets` files it under.
-const KEY_NAME: &str = "vault_seal_key";
+/// Where the key is kept, by the name `secrets` files it under. Declared sensitive in
+/// `secrets::is_secret_name`, which is what keeps it out of what readers hand out.
+pub const KEY_NAME: &str = "vault_seal_key";
 
 /// Serialises ledger updates. The journal, the tools and the pane can all write at once, and
 /// a read-modify-write of one JSON file is exactly where two of them would lose each other's

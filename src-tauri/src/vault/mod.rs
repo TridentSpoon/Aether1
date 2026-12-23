@@ -1436,16 +1436,15 @@ mod tests {
         assert_eq!(day, same_day, "one note for the day, as before");
 
         let written = std::fs::read_to_string(root.join(&day)).unwrap();
-        /* The entries themselves, past the contents list the note opens with.
-        Found from the contents heading rather than from the first entry's own heading: an
-        entry is headed with the time it was written, so looking for `## 0` only found it
-        between midnight and ten in the morning. The rest of the day the split silently did
-        not happen, the contents list was counted as part of the transcript, and its two
-        links made this four. */
+        /* The entries themselves, past the contents list the note opens with. Keyed on the
+        second `## ` heading -- the first is the contents list and the rest are entries --
+        and not on the entry's own hour: splitting on `## 0` passed only between midnight
+        and ten in the morning, and silently kept the whole note, contents list included,
+        for the other fourteen hours of the day. */
         let transcript = written
-            .split_once(CONTENTS_HEADING)
-            .and_then(|(_, rest)| rest.split_once("\n## "))
-            .map(|(_, rest)| rest)
+            .match_indices("\n## ")
+            .nth(1)
+            .map(|(at, _)| &written[at..])
             .unwrap_or(&written);
         let links = reader::links_in(transcript);
         assert_eq!(links.len(), 2, "one link per entry: {written}");

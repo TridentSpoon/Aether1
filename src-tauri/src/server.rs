@@ -1220,6 +1220,10 @@ struct ChatRequest {
     generate_voice: Option<bool>,
     #[serde(default)]
     media: Vec<crate::llm::providers::MediaAttachment>,
+    /// The piece of work in AETHER CODE this turn belongs to, when Chat is open on one.
+    /// A task id, never a session id -- see `commands::generate_response_streamed_with_media`.
+    #[serde(default)]
+    code_task: Option<String>,
 }
 
 /// Unlike generate_response_rust (the Tauri command, which leaves TTS to a separate
@@ -1241,6 +1245,7 @@ async fn chat(
     let session_id =
         commands::valid_session_id(req.session_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let session_id_for_result = session_id.clone();
+    let code_task = req.code_task;
 
     let mut result = {
         let engine = engine.clone();
@@ -1256,6 +1261,7 @@ async fn chat(
                 &engine,
                 message,
                 Some(session_id),
+                code_task,
                 &media,
                 &mut |_| {},
                 &mut |_| {},
@@ -3907,6 +3913,7 @@ async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Ca
     let engine = state.engine.clone();
     let message = req.message;
     let media = req.media;
+    let code_task = req.code_task;
 
     // The engine is blocking and knows nothing about async, so it runs on a blocking task
     // and pushes deltas through a channel that this task forwards to the socket. Unbounded
@@ -3934,8 +3941,9 @@ async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Ca
                 &engine,
                 message,
                 Some(session_id),
+                code_task,
                 &media,
-                &mut |delta| {
+                &mut |delta: &str| {
                     let _ = tx.send(Chunk::Delta(delta.to_string()));
                 },
                 &mut |delta| {
