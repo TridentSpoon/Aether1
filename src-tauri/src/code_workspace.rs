@@ -854,12 +854,12 @@ fn ceil_char_boundary(text: &str, mut at: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A throwaway home directory, named for the test that asked for it so two running at
     /// once cannot land in each other's.
-    pub(super) fn temp_home(name: &str) -> PathBuf {
+    pub(crate) fn temp_home(name: &str) -> PathBuf {
         let home =
             std::env::temp_dir().join(format!("aether1_workspace_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -868,7 +868,7 @@ mod tests {
     }
 
     /// A database and a project folder inside that home, wired to each other.
-    pub(super) fn workspace(name: &str) -> (MemoryDb, PathBuf, PathBuf) {
+    pub(crate) fn workspace(name: &str) -> (MemoryDb, PathBuf, PathBuf) {
         let home = temp_home(name);
         let project = home.join("project");
         std::fs::create_dir_all(project.join("src")).unwrap();
@@ -884,7 +884,7 @@ mod tests {
     /// `fs_guard` only writes inside the operator's home, so the temp home has to be the
     /// home for the duration. The lock is the one fs_guard's own tests take, because two
     /// tests swapping HOME at once is a race.
-    pub(super) fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
         let _guard = crate::tools::fs_guard::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

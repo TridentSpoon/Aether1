@@ -193,8 +193,15 @@ pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
         )
     };
 
+    // What this project has already been taught, as one fixed sentence rather than a list of
+    // its notes -- `code_vault::prompt_line` says why a generated listing is disallowed here.
+    let notes = match crate::code_vault::prompt_line(db) {
+        Some(line) => format!("\n\n{line}"),
+        None => String::new(),
+    };
+
     format!(
-        "{base}{capabilities}\n\n{rule} {CODE_CITATION_NOTE}\n\nThe house rules of the codebase you are helping with:\n\n{conventions}",
+        "{base}{capabilities}{notes}\n\n{rule} {CODE_CITATION_NOTE}\n\nThe house rules of the codebase you are helping with:\n\n{conventions}",
         rule = sources::CITATION_RULE,
         conventions = crate::code_setup::conventions()
     )
