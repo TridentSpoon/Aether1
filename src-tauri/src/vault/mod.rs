@@ -74,7 +74,14 @@ const IMPORT_FLAG_SETTING: &str = "vault_imported_memories";
 
 /// Notes loaded into every prompt, in this order. Kept deliberately short: this is the
 /// part that costs context on every single turn, and everything else is one read away.
-const ALWAYS_LOADED: &[&str] = &["INDEX.md", "profile.md", "machine.md", "goals.md"];
+const ALWAYS_LOADED: &[&str] = &[
+    "INDEX.md",
+    "profile.md",
+    "machine.md",
+    "goals.md",
+    // The fifth, and the only one that is not about the operator. See `starter_self`.
+    "self.md",
+];
 
 /// How many notes may pile up in `daily/` before priming mentions it.
 ///
@@ -117,7 +124,7 @@ fn starter_index(agent_name: &str) -> String {
          This is {agent_name}'s memory. It is a folder of plain markdown notes: read them, \
          edit them, delete them, keep them in git. Nothing here is a database.\n\n\
          ## How to use this\n\n\
-         {agent_name} reads this file, [[profile]], [[machine]] and [[goals]] at the start of every \
+         {agent_name} reads this file, [[profile]], [[machine]], [[goals]] and [[self]] at the start of every \
          conversation, and reads anything else listed below when the question calls for it. \
          Keep this file short -- it is loaded every single turn, and past 16 KB it is cut \
          off.\n\n\
@@ -131,6 +138,7 @@ fn starter_index(agent_name: &str) -> String {
          - [[profile]] — who the operator is, how they like to work.\n\
          - [[machine]] — what this computer is and what runs on it.\n\
          - [[goals]] — what the operator is working toward.\n\
+         - [[self]] — what {agent_name} has settled about herself.\n\
          - [[memories]] — things the operator asked to be remembered, newest last.\n\
          - `projects/` — one note per project, linked from here as they are created.\n\
          - `daily/` — what happened on a given day.\n\
@@ -143,6 +151,7 @@ fn starter_index(agent_name: &str) -> String {
          | the operator, their preferences, how they work | [[profile]] |\n\
          | this computer, its hardware, what is installed | [[machine]] |\n\
          | what the operator is trying to get done | [[goals]] |\n\
+         | {agent_name}'s own preferences, taste or habits | [[self]] |\n\
          | something the operator told you to remember | [[memories]] |\n\
          | a named project | `projects/<name>.md` |\n\
          | something that happened recently | the newest notes in `daily/` |\n"
@@ -198,6 +207,39 @@ const STARTER_GOALS: &str =
      ## In the way\n\n\
      _Nothing recorded yet._\n";
 
+/// The fifth always-loaded note, and the mirror of [[profile]]: that one is who the operator
+/// is, this one is who *she* is.
+///
+/// Driving the app without it is the argument for it. Asked her favourite colour in one
+/// conversation she answered "teal"; asked the identical question in the next she answered
+/// "crimson", because the prompt carried no record that the first answer had ever been
+/// given. Everything she is was either a name in a settings row or a persona template
+/// compiled into the binary -- configuration, not anything she had settled since. A
+/// companion that cannot hold a preference of its own cannot be referred back to, and a
+/// preference you cannot refer back to is not one.
+///
+/// The exchange was not even lost: it was in `daily/` verbatim, under a class walk that had
+/// no class for her and behind a keyword search she is never told to run about herself.
+/// So the fix is not more storage, it is a place that is *loaded* -- which is why this is
+/// a fifth primed note rather than a note like any other.
+///
+/// One `##` section, not the four `goals.md` has. Empty headings labelled "your tastes",
+/// "your habits" read as a form to fill in, and an invented preference that gets written
+/// down is permanent -- the operator's standing rule, never fabricate, bites harder here
+/// than anywhere else in the vault. `self_note` says so in words in the prompt, and says it
+/// loudest while the note is still empty.
+fn starter_self(agent_name: &str) -> String {
+    format!(
+        "---\nclass: A00\ndescription: What {agent_name} has settled about herself\n---\n# {agent_name}\n\n\
+         What {agent_name} has settled about herself -- her own preferences, taste and habits, \
+         as opposed to the operator's, which are in [[profile]]. She writes here herself. It \
+         is a plain note like any other: edit a line you disagree with, or delete it, and it \
+         stays gone.\n\n\
+         ## Preferences\n\n\
+         _Nothing recorded yet._\n"
+    )
+}
+
 /// Creates the vault if it isn't there, and returns its path. Never overwrites a note that
 /// already exists: an operator's own INDEX.md is theirs, and adopting an existing folder
 /// has to be safe or nobody will point this at one.
@@ -221,6 +263,7 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         ("profile.md", STARTER_PROFILE.to_string()),
         ("machine.md", STARTER_MACHINE.to_string()),
         ("goals.md", STARTER_GOALS.to_string()),
+        ("self.md", starter_self(&agent_name)),
     ] {
         let path = root.join(name);
         if !path.exists() {
@@ -654,7 +697,10 @@ pub fn prime(db: &MemoryDb) -> String {
          everything known about a subject, and search_memory looks by keyword when you know \
          the words to look for. Use one of them rather than concluding you do not know \
          something about this operator. Write with append_note and write_note; both need the \
-         operator's approval, so say what you intend to record and why.\n",
+         operator's approval, so say what you intend to record and why. The one exception is \
+         remember_about_self, which writes a line about *you* into your own note and needs no \
+         approval, because the operator agreeing to your taste is not consent, it is \
+         ceremony.\n",
         root.display()
     );
 
@@ -697,6 +743,7 @@ pub fn prime(db: &MemoryDb) -> String {
     block.push_str(&dewey::class_table());
 
     block.push_str(&goals_note(db));
+    block.push_str(&self_note(db));
     block.push_str(&consolidation_note(&root));
     block
 }
@@ -755,6 +802,76 @@ fn goals_note(db: &MemoryDb) -> String {
      you are about to suggest cuts against one of those goals, say so rather than leaving \
      them to notice.\n"
         .to_string()
+}
+
+/// What to do with the Self note, which -- as with `goals_note` -- the note's presence in
+/// the prompt does not say on its own.
+///
+/// Both branches are needed, and the empty one more than the full one. Full: the note is
+/// what she has already settled, so this turn's answer has to agree with it, and that is the
+/// whole point of keeping it -- a preference the operator can refer back to and build a
+/// request on. Empty: she has settled nothing, and the honest answer to "what is your
+/// favourite colour" is that she has not got one yet, not the first plausible colour. The
+/// line that would otherwise be missing is the one forbidding her to invent one and then
+/// write it down, because writing it down is what makes it permanent.
+///
+/// Unconditional, unlike `goals_note`. A goals note with nothing in it is a feature the
+/// operator has not used; an empty self note is the exact situation the guard-rail is for.
+fn self_note(db: &MemoryDb) -> String {
+    let Some((text, _)) = seal::for_prompt(db, "self.md") else {
+        return String::new();
+    };
+    if has_operator_content(&text) {
+        return "\nThe Self note above is what you have settled about yourself. It is yours \
+                rather than the operator's, and it is in this prompt so that you answer the \
+                same way twice: when a question touches something it records, that is your \
+                answer, and you do not reconsider it mid-conversation because a different \
+                one would fit better. Settle something new about yourself only when it comes \
+                up honestly, and write it down with remember_about_self so the next \
+                conversation has it too.\n"
+            .to_string();
+    }
+    "\nThe Self note above is yours and is still empty: you have not settled anything about \
+     your own preferences or taste. If you are asked about one, say that rather than \
+     choosing something on the spot to have an answer -- a preference invented to fill a \
+     silence is one you will contradict next time. When something is genuinely settled, \
+     because the operator and you arrived at it or because you have held to it, write it \
+     down with remember_about_self.\n"
+        .to_string()
+}
+
+/// Records something she has settled about herself. Appends to `self.md`, under its one
+/// section, and reaches nothing else.
+///
+/// Separate from `remember` for the reason the note is separate from `profile.md`: these are
+/// two different people's facts, and a store that holds both is a store where "my favourite
+/// colour" is ambiguous.
+///
+/// Sealed as `aurora` rather than `operator`, so the ledger shows which lines she wrote and
+/// the Memories pane can offer Keep or Restore over them like any other note she touches.
+pub fn remember_about_self(db: &MemoryDb, fact: &str) -> Result<String, String> {
+    let fact = fact.trim();
+    if fact.is_empty() {
+        return Err("nothing to record".to_string());
+    }
+    let root = ensure(db)?;
+    let path = root.join("self.md");
+    seal::guard(db, "self.md")?;
+
+    let agent_name = db.get_setting_string("agent_name", crate::persona_voice::DEFAULT_NAME);
+    let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| starter_self(&agent_name));
+
+    // The placeholder goes when the first real line arrives, rather than sitting above it
+    // saying the opposite. `has_operator_content` keys the prompt's instruction off exactly
+    // this string, so leaving it would keep the note reading as empty for ever.
+    contents = contents.replace("_Nothing recorded yet._\n", "");
+    let mut contents = contents.trim_end().to_string();
+    contents.push_str(&format!("\n\n- {fact}\n"));
+
+    std::fs::write(&path, &contents)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, "self.md", "aurora");
+    Ok(relative_name(db, &path))
 }
 
 /// The one line of housekeeping the prompt is allowed to carry, and only once there is
@@ -1412,6 +1529,91 @@ mod tests {
         )
         .unwrap();
         (db, dir.join("vault"))
+    }
+
+    /// The fault this whole note was built against, as a test: the same question twice
+    /// across two conversations, answered from the prompt rather than from the model.
+    ///
+    /// There is no model here, so what is asserted is the thing a model could not have got
+    /// wrong -- that the second conversation's prompt carries the first one's answer. Driving
+    /// the real binary before this existed produced "teal" and then "crimson".
+    #[test]
+    fn what_she_settles_about_herself_is_in_every_later_prompt() {
+        let (db, _root) = fixture("self_primed");
+        ensure(&db).unwrap();
+
+        assert!(
+            prime(&db).contains("--- self.md ---"),
+            "the self note must be one of the always-loaded set"
+        );
+        assert!(primed_notes(&db).iter().any(|n| n == "self.md"));
+
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+
+        let block = prime(&db);
+        assert!(block.contains("Favourite colour: teal."), "{block}");
+        assert!(
+            block.contains("answer the same way twice"),
+            "a fact in a prompt is not an instruction to use it: {block}"
+        );
+    }
+
+    /// And the other half, which matters more: with nothing settled, she is told to say so.
+    ///
+    /// An empty note plus no instruction is how a model invents a favourite colour to fill
+    /// the silence -- and `remember_about_self` would then make the invention permanent.
+    #[test]
+    fn an_empty_self_note_forbids_inventing_one() {
+        let (db, _root) = fixture("self_empty");
+        ensure(&db).unwrap();
+
+        let block = prime(&db);
+        assert!(block.contains("still empty"), "{block}");
+        assert!(
+            block.contains("rather than choosing something on the spot"),
+            "{block}"
+        );
+        assert!(
+            !block.contains("answer the same way twice"),
+            "the full-note instruction must not fire over an empty note: {block}"
+        );
+    }
+
+    /// The placeholder has to go when the first real line arrives, because
+    /// `has_operator_content` keys off that exact string -- leave it and the note reads as
+    /// empty for ever, and the prompt goes on telling her she has settled nothing while
+    /// showing her what she settled.
+    #[test]
+    fn recording_about_herself_clears_the_placeholder() {
+        let (db, root) = fixture("self_placeholder");
+        ensure(&db).unwrap();
+
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        let text = std::fs::read_to_string(root.join("self.md")).unwrap();
+        assert!(!text.contains("_Nothing recorded yet._"), "{text}");
+        assert!(has_operator_content(&text), "{text}");
+
+        remember_about_self(&db, "Prefers the short answer first.").unwrap();
+        let text = std::fs::read_to_string(root.join("self.md")).unwrap();
+        assert!(text.contains("Favourite colour: teal."), "{text}");
+        assert!(text.contains("Prefers the short answer first."), "{text}");
+    }
+
+    /// Hers is sealed as hers. The ledger is what lets the operator see which lines she
+    /// wrote and offer Keep or Restore over them, and an author of "operator" on a line she
+    /// wrote herself would be the one claim in the ledger that is false.
+    #[test]
+    fn she_is_recorded_as_the_author_of_her_own_note() {
+        let (db, _root) = fixture("self_author");
+        ensure(&db).unwrap();
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        assert_eq!(seal::view(&db, "self.md").author.as_deref(), Some("aurora"));
+    }
+
+    /// A note the prompt loads every turn may not be archived, and the self note is one.
+    #[test]
+    fn the_self_note_is_a_core_note() {
+        assert!(is_core_note("self.md"));
     }
 
     /// A conversation that exists, so `conversation_identity` has something to answer with.
@@ -2396,7 +2598,13 @@ mod tests {
         ensure(&db).unwrap();
         assert_eq!(
             primed_notes(&db),
-            vec!["INDEX.md", "profile.md", "machine.md", "goals.md"]
+            vec![
+                "INDEX.md",
+                "profile.md",
+                "machine.md",
+                "goals.md",
+                "self.md"
+            ]
         );
 
         // A note the operator deleted is a note that did not load, so it must not be
@@ -2404,7 +2612,7 @@ mod tests {
         std::fs::remove_file(root.join("machine.md")).unwrap();
         assert_eq!(
             primed_notes(&db),
-            vec!["INDEX.md", "profile.md", "goals.md"]
+            vec!["INDEX.md", "profile.md", "goals.md", "self.md"]
         );
     }
 

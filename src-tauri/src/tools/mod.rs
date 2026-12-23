@@ -385,6 +385,7 @@ pub fn registry() -> &'static Registry {
             Box::new(mutating::SetSetting),
             Box::new(mutating::RunCommand),
             Box::new(notes::AppendNote),
+            Box::new(notes::RememberAboutSelf),
             Box::new(notes::WriteNote),
             Box::new(notes::ArchiveNote),
             // Replaces the running program and restarts it, so it is proposed every time
@@ -897,6 +898,16 @@ mod tests {
                 because without one it answered "are you up to date?" out of its training
                 -- see tools/update.rs. */
                 "install_update",
+                /* The one write that does not wait for the operator. It is in this list
+                because it writes a file and the trace, undo record and Memories pane should
+                all treat it as the write it is; it does not stop at a card because
+                `Tool::pre_approved` answers yes, standing. Approving a companion's own
+                favourite colour is ceremony, not consent -- the same reasoning the
+                `remember that ...` shortcut already applies to the operator's own facts,
+                with the parties swapped. Narrow enough to be safe to stand: one line of
+                text, into one note it names itself, with no path to give it. See
+                tools/notes.rs. */
+                "remember_about_self",
                 "run_command",
                 /* It starts the model server, downloads the configured model or voice, or
                 clears the stale proposals -- every one of them a change to the machine, so
