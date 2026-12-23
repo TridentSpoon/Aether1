@@ -97,16 +97,44 @@ pub fn dir(db: &MemoryDb) -> Result<PathBuf, String> {
     Ok(dir_in(&root))
 }
 
-/// The same, for a root already resolved.
+/// The same, for a root already resolved. Says where the folder *should* be, and nothing
+/// about whether what is there is really a folder -- `checked_dir_in` is the one that asks.
 pub fn dir_in(root: &Path) -> PathBuf {
     root.join(crate::code_policy::dir_in(root)).join(DIR_NAME)
+}
+
+/// The notes folder, having checked that it is the notes folder.
+///
+/// A checkout where `.aether/memory` is a link somewhere else is refused here rather than
+/// followed, and this is the only place that decides it, because the first cut put the check
+/// in `resolve` alone and left `list_notes` serving the link's target as this project's notes
+/// -- a linked folder would have presented the project's own `README.md` as a note to read.
+/// `code_workspace::root` has already canonicalized the root, so a directory that resolves to
+/// anywhere but its own literal path has a link standing in it. A folder that is not there
+/// yet is not a fault: that is a project with no notes.
+fn checked_dir_in(root: &Path) -> Result<PathBuf, String> {
+    let dir = dir_in(root);
+    match dir.canonicalize() {
+        Ok(real) if real != dir => Err(format!(
+            "{} is a link to {}, and notes are not followed out of their own folder. \
+             Tell the operator.",
+            dir.display(),
+            real.display()
+        )),
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(format!("{} cannot be opened: {e}", dir.display())),
+    }
 }
 
 /// Whether this project has written anything down. Drives the one sentence in the prompt,
 /// and is deliberately a question about the folder rather than a count: the sentence should
 /// not change when a note is added, only when the first one is.
 pub fn has_notes(db: &MemoryDb) -> bool {
-    let Ok(dir) = dir(db) else {
+    let Ok(root) = crate::code_workspace::root(db) else {
+        return false;
+    };
+    let Ok(dir) = checked_dir_in(&root) else {
         return false;
     };
     notes_in(&dir).map(|n| !n.is_empty()).unwrap_or(false)
@@ -205,14 +233,18 @@ fn note_name(raw: &str) -> Result<String, String> {
 /// out of the project resolves to where it really goes and is then refused. The folder
 /// itself may not exist yet, which is why the folder is what gets canonicalized when it
 /// does and the name is laid on top.
+///
+/// **And the folder has to be the folder.** Canonicalizing it and then trusting the result as
+/// the boundary is the move that looks right and is not: a checkout where `.aether/memory` is
+/// a link to the project root makes the project root the boundary, and `write_note
+/// {"name": "README.md"}` then passes containment and replaces the project's own file.
+/// `code_workspace::root` has already canonicalized the root, so the notes directory resolving
+/// to anywhere but its own literal path means a link stands somewhere in `.aether/memory`, and
+/// that is refused rather than followed. Found by Codex on #378; the same shape as the symlink
+/// finding on #319, where the vault's reader canonicalized and its writer did not.
 fn resolve(root: &Path, name: &str) -> Result<PathBuf, String> {
     let name = note_name(name)?;
-    let dir = dir_in(root);
-    let base = match dir.canonicalize() {
-        Ok(real) => real,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => dir.clone(),
-        Err(e) => return Err(format!("{} cannot be opened: {e}", dir.display())),
-    };
+    let base = checked_dir_in(root)?;
     let candidate = base.join(&name);
     if let Ok(real) = candidate.canonicalize() {
         if !real.starts_with(&base) {
@@ -233,12 +265,28 @@ fn resolve(root: &Path, name: &str) -> Result<PathBuf, String> {
 /// project's life. `None` when there is nothing true to say -- no project folder, or neither
 /// grant, in which case the tools are not in the catalog either and a sentence about them
 /// would be an instruction to call something that is not there.
+///
+/// **Whether notes exist is not the same question as whether this turn may read them**, and
+/// folding the two together told the model a project with notes had none whenever System was
+/// off and Edit was on -- then invited it to write, where the default is replace. Found by
+/// Codex on #378. The state has a sentence of its own now, and `write_note` refuses the
+/// replacement outright, because a model cannot be asked to take care over a file it has no
+/// way to read.
 pub fn prompt_line(db: &MemoryDb) -> Option<String> {
     let can_read = crate::code_perms::granted(db, crate::code_perms::Grant::System);
     let can_write = crate::code_perms::granted(db, crate::code_perms::Grant::Edit);
     let dir = dir(db).ok()?;
     let relative = display_dir(db, &dir);
-    match (can_read && has_notes(db), can_write) {
+    let notes = has_notes(db);
+    if notes && !can_read && can_write {
+        return Some(format!(
+            "This project has notes of its own, in {relative}, but you cannot read them: the \
+             operator has System off, so list_notes and read_note are not available to you. \
+             write_note can only add to a note here, never replace one, because replacing a \
+             file you cannot read would throw away what it said."
+        ));
+    }
+    match (can_read && notes, can_write) {
         (true, true) => Some(format!(
             "This project has notes of its own, in {relative}, written while earlier pieces \
              of work were done on it. Call list_notes before working out something about the \
@@ -267,7 +315,8 @@ pub fn prompt_line(db: &MemoryDb) -> Option<String> {
 
 /// `list_notes {}` -- what this project has written down.
 pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
-    let dir = dir(db)?;
+    let root = crate::code_workspace::root(db)?;
+    let dir = checked_dir_in(&root)?;
     let names = notes_in(&dir)?;
     if names.is_empty() {
         return Ok(format!(
@@ -405,6 +454,20 @@ pub fn write_note(db: &MemoryDb, args: &Value) -> Result<String, String> {
     let name = note_name(&name)?;
 
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
+
+    // Replacing a note the model has no way to read throws away text nobody looked at. With
+    // System off, `read_note` is not in the catalog, so an existing name has to mean append.
+    if !existing.is_empty()
+        && !append
+        && !crate::code_perms::granted(db, crate::code_perms::Grant::System)
+    {
+        return Err(format!(
+            "{name} already has something in it, and you cannot read it: the operator has \
+             System off. Call this again with \"append\": true to add to it, or tell them \
+             what you want to replace."
+        ));
+    }
+
     let text = if append && !existing.is_empty() {
         let joined = format!("{}\n{}\n", existing.trim_end(), content.trim_end());
         if joined.len() > MAX_NOTE_BYTES {
@@ -594,6 +657,82 @@ mod tests {
             .unwrap();
             let read = read_note(&db, &serde_json::json!({"name": ".aether/memory/build.md"}));
             assert!(read.is_ok(), "{read:?}");
+        });
+    }
+
+    /// Codex, #378: a `.aether/memory` that is a link to somewhere else *inside* the project
+    /// would make that somewhere the boundary, and `README.md` would then pass containment
+    /// and replace the project's own file.
+    #[test]
+    #[cfg(unix)]
+    fn a_notes_folder_that_is_a_link_is_refused_rather_than_followed() {
+        let (db, root, home) = workspace("vault_dirlink");
+        with_home(&home, || {
+            let readme = root.join("README.md");
+            std::fs::write(&readme, "the project's own readme").unwrap();
+            std::fs::create_dir_all(root.join(crate::code_policy::DIR)).unwrap();
+            std::os::unix::fs::symlink(&root, dir_in(&root)).unwrap();
+
+            let wrote = write_note(
+                &db,
+                &serde_json::json!({"name": "README.md", "content": "not the readme"}),
+            );
+            assert!(
+                wrote.is_err(),
+                "the project's README was writable: {wrote:?}"
+            );
+            assert!(
+                wrote.unwrap_err().contains("is a link to"),
+                "the refusal should name why"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&readme).unwrap(),
+                "the project's own readme"
+            );
+            assert!(read_note(&db, &serde_json::json!({"name": "README.md"})).is_err());
+            assert!(list_notes(&db).is_err());
+        });
+    }
+
+    /// Codex, #378: with System off and Edit on, folding "are there notes" together with "may
+    /// this turn read them" told the model a project with notes had none, and then invited a
+    /// write whose default is replace.
+    #[test]
+    fn with_reads_off_the_prompt_says_so_and_a_replacement_is_refused() {
+        let (db, _root, home) = workspace("vault_blindwrite");
+        with_home(&home, || {
+            crate::code_perms::set(&db, crate::code_perms::Grant::System, true).unwrap();
+            crate::code_perms::set(&db, crate::code_perms::Grant::Edit, true).unwrap();
+            write_note(
+                &db,
+                &serde_json::json!({"name": "build.md", "content": "the thing worth keeping"}),
+            )
+            .unwrap();
+
+            crate::code_perms::set(&db, crate::code_perms::Grant::System, false).unwrap();
+            let line = prompt_line(&db).expect("Edit is on, so there is something to say");
+            assert!(
+                !line.contains("no notes of its own"),
+                "the model was told a project with notes had none: {line}"
+            );
+            assert!(line.contains("cannot read them"), "{line}");
+
+            let refused = write_note(
+                &db,
+                &serde_json::json!({"name": "build.md", "content": "something else"}),
+            );
+            assert!(refused.is_err(), "a blind replacement went through");
+            let kept = std::fs::read_to_string(dir(&db).unwrap().join("build.md")).unwrap();
+            assert!(kept.contains("the thing worth keeping"), "{kept}");
+
+            // Appending is still fair: it adds without needing to have read anything.
+            write_note(
+                &db,
+                &serde_json::json!({"name": "build.md", "content": "and this", "append": true}),
+            )
+            .unwrap();
+            let both = std::fs::read_to_string(dir(&db).unwrap().join("build.md")).unwrap();
+            assert!(both.contains("the thing worth keeping") && both.contains("and this"));
         });
     }
 

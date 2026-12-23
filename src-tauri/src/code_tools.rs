@@ -206,7 +206,11 @@ pub fn call(db: &MemoryDb, name: &str, args: &Value) -> Result<String, String> {
 
     // Before the first thing that changes anything, a way back. See code_checkpoint.rs for
     // why this replaced the table of refused `git` subcommands rather than joining it.
-    if matches!(name, "edit_file" | "create_file" | "run") {
+    // `write_note` is here because its default is *replace*, not append: a note written over
+    // loses what it said, and that is exactly what a checkpoint is for. Left out of the first
+    // cut on the reasoning that a note is additive, which was wrong about the default. Found
+    // by Codex on #378.
+    if matches!(name, "edit_file" | "create_file" | "run" | "write_note") {
         checkpoint_if_due(db);
     }
 
