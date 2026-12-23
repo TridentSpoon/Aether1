@@ -196,15 +196,36 @@ pub fn git_present() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this folder is a git repository, **asked without running git**.
+///
+/// Trident, 2026-12-23: *"Can she not just run it on her own systems using the Git Local
+/// system... and being compatible to upload/clone to Github."* She can: `gix` is a git
+/// implementation in Rust, linked into this binary rather than fetched, and it reads and
+/// writes the same on-disk format -- driven, a repository written with no git binary present
+/// is read by `git log`, passes `git fsck`, pushes to a remote and clones back intact.
+///
+/// This is the first thing to move onto it, because it is the question whose old answer was
+/// *wrong* on a machine without git: spawning `git rev-parse` there fails, and a folder that
+/// plainly was a repository came back as "not a git repository".
+///
+/// What has **not** moved is the network: gitoxide's own crate-status has `clone` and `fetch`
+/// ticked and `push` unticked, at the porcelain and the protocol layer both (checked
+/// 2026-12-23). Pushing stays with the operator's git, behind the approval it already has.
+pub fn is_repo_without_git(root: &Path) -> bool {
+    gix::open(root).is_ok()
+}
+
 /// Why a checkpoint can or cannot be taken here.
+///
+/// The two questions are asked separately -- *is this a repository* and *is git here* --
+/// because conflating them is the fault this replaced, and because only the first of them
+/// still needs an answer when git is absent.
 pub fn readiness(root: &Path) -> Readiness {
-    if !git_present() {
-        return Readiness::NoGit;
-    }
-    if git(root, &["rev-parse", "--git-dir"], None).is_ok() {
-        Readiness::Ready
-    } else {
-        Readiness::NotARepo
+    let repo = is_repo_without_git(root);
+    match (repo, git_present()) {
+        (true, true) => Readiness::Ready,
+        (_, false) => Readiness::NoGit,
+        (false, true) => Readiness::NotARepo,
     }
 }
 
