@@ -4204,6 +4204,10 @@ fn open_llm_engine() -> LlmEngine {
             // different answer -- build and test tools, confined to one project folder,
             // and inert until the operator turns the `run` permission on.
             code_workspace::seed_starter_allowlist(&db);
+            // And the skill that ships with the program, copied into the operator's
+            // skills folder once so that `compose_song` has the language to hand. See
+            // tools::skills::seed_bundled for why it is copied rather than read in place.
+            tools::skills::seed_bundled(&db);
             // Any provider key still sitting in the settings table as plain text moves
             // into the system credential store here, once, rather than on the day its
             // owner happens to press Save in Settings again -- which for a key typed in

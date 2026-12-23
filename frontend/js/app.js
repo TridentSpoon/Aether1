@@ -19399,6 +19399,59 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     setInterval(describeSoundtrack, 1000);
 
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 

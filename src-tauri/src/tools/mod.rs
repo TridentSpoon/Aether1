@@ -15,6 +15,7 @@
 pub mod ask;
 pub mod browser;
 pub(crate) mod builtin;
+pub mod compose;
 pub mod connectors;
 pub mod consent;
 pub mod domain;
@@ -401,6 +402,11 @@ pub fn registry() -> &'static Registry {
             // A question for the operator. Mutating so that it is always put to them, and
             // never pre-approvable: its answer is a person's, and cannot be produced by running it.
             Box::new(ask::AskOperator),
+            /* Aurora writing a piece of music. Mutating because it leaves a file behind,
+            which also puts the song in front of the operator on a card before it is saved;
+            and because a song is code, it is compiled in the sandbox and never in the
+            window. See tools/compose.rs. */
+            Box::new(compose::ComposeSong),
         ] {
             registry
                 .register(tool)
@@ -890,6 +896,13 @@ mod tests {
                 in the owner's own conversations -- `Tool::pre_approved` again, never the
                 always-allow list. See tools/browser.rs. */
                 "browser",
+                /* Writes two files into the application's own data folder and nothing
+                else: a song's source and the score compiled from it. It changes the machine
+                in the narrowest way a tool here does, and it is on this side of the line
+                for one reason -- the compiler runs the source, so the operator should see
+                what she is about to run before it runs. Nothing is overwritten without the
+                undo keeping the old copy. See tools/compose.rs. */
+                "compose_song",
                 /* It replaces the running program with a newer build of itself and
                 restarts it, which is the most far-reaching change in this list and the
                 only one whose side effect is that the conversation asking for it ends.

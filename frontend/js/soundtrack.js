@@ -66,6 +66,7 @@
     let answering = false;
     let lastLoad = 0;
     let failure = null;         // why it is not playing, for the Settings pane to show
+    let playing = null;         // one of the companion's own songs, in place of the mode's
 
     function currentMode() {
         const attribute = (global.document.documentElement.getAttribute('data-theme') || '')
@@ -74,6 +75,10 @@
     }
 
     function target() {
+        /* One of her own songs plays in full. The load dial is for music nobody asked for;
+           a song somebody pressed play on is not that, and hearing two of its four layers
+           because the machine happens to be idle would be hearing a different song. */
+        if (playing) return 1;
         const span = LOAD_CEILING - LOAD_FLOOR;
         const fromLoad = Math.min(1, Math.max(0, (smoothed - LOAD_FLOOR) / span));
         return Math.max(fromLoad, answering ? ANSWERING_FLOOR : 0);
@@ -155,6 +160,7 @@
         context = null;
         output = null;
         mode = null;
+        playing = null;
         sent = -1;
     }
 
@@ -167,6 +173,7 @@
         context = null;
         output = null;
         mode = null;
+        playing = null;
         sent = -1;
         /* Let the fade finish before the engine goes, or switching it off clicks. */
         global.setTimeout(() => {
@@ -181,7 +188,7 @@
        so Cyberpunk becomes Goth on the beat rather than with a gap. */
     async function followMode() {
         const now = currentMode();
-        if (!player || now === mode) return;
+        if (!player || now === mode || playing) return;
         mode = now;
         try {
             await player.update(await scoreFor(now));
@@ -197,8 +204,47 @@
             { attributes: true, attributeFilter: ['data-theme'] });
     }
 
+    /* One of the companion's own songs, played in place of the mode's until it is stopped.
+       Through the same player and the same `update()` as a mode change, so starting one is
+       a swap at the next bar rather than a stop and a start -- and so a song she wrote is
+       heard under exactly the conditions a mode score is, intensity and all. The engine is
+       started if the soundtrack was off: pressing play on a song is asking to hear it.
+
+       The score arrives from the caller rather than being fetched here, because fetching it
+       means attaching the server's token and `apiFetch` in app.js is deliberately the only
+       place that does -- see the comment above it. */
+    async function playSong(name, score) {
+        if (!settings.enabled) {
+            settings.enabled = true;
+            watchMode();
+        }
+        await start();
+        if (!player) return false;
+        await player.update(score);
+        playing = name;
+        /* Her songs are written to be heard, not to sit under a desktop at idle: every
+           layer, whatever the machine is doing. The mode's own intensity comes back with
+           the mode. */
+        pushIntensity();
+        return true;
+    }
+
+    /* Back to whatever the mode is, which may have changed while the song was playing. */
+    async function stopSong() {
+        playing = null;
+        if (!player) return;
+        mode = null;
+        sent = -1;
+        await followMode();
+        pushIntensity();
+    }
+
     const api = {
         MODES: MODES,
+        playSong: playSong,
+        stopSong: stopSong,
+        /** The companion's song that is playing, or null. */
+        nowPlaying: function () { return playing; },
 
         /** Settings, from the pane or from the saved settings at boot. */
         configure: function (next) {
@@ -253,6 +299,7 @@
                 volume: settings.volume,
                 playing: !!player,
                 mode: mode,
+                song: playing,
                 intensity: sent < 0 ? 0 : sent,
                 load: lastLoad,
                 answering: answering,

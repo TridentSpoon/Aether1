@@ -494,6 +494,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/voice/downloads", get(voice_download_status))
         .route("/api/voice/download/forget", post(forget_voice_download))
         .route("/api/audio/devices", get(audio_devices))
+        // The songs the companion has written, and the score of one. Read-only, and the
+        // only way the window ever sees them: `compose_song` writes them outside the
+        // frontend folder on purpose, so nothing is served by walking a directory.
+        .route("/api/songs", get(songs))
+        .route("/api/songs/{name}/score", get(song_score))
         .route("/api/desktop/theme", get(desktop_theme))
         .route("/api/setup/start-server", post(start_local_server))
         .route("/api/tools", get(get_tools))
@@ -2879,6 +2884,83 @@ async fn voice_download_status() -> Json<serde_json::Value> {
 
 async fn forget_voice_download(Query(q): Query<VoiceQuery>) -> Json<serde_json::Value> {
     Json(commands::forget_voice_download(q.voice.unwrap_or_default()))
+}
+
+/// The songs `compose_song` has saved, newest first.
+///
+/// Each one is read for its title and shape rather than listed by filename: a song is
+/// something the operator picks from a list, and "night-shift" says less than "Night shift,
+/// 4 bars at 92 bpm". A score that cannot be read is left out rather than listed as broken
+/// -- the file it was compiled from is still there, and the companion can compile it again.
+async fn songs() -> Json<serde_json::Value> {
+    let Some(dir) = crate::tools::compose::root() else {
+        return Json(serde_json::json!({ "songs": [] }));
+    };
+    let mut found: Vec<serde_json::Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".score.json"))
+            else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(score) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let written = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            found.push(serde_json::json!({
+                "name": name,
+                "title": score.get("title").and_then(serde_json::Value::as_str).unwrap_or(name),
+                "bars": score.get("bars"),
+                "bpm": score.get("bpm"),
+                "seconds": score.get("seconds"),
+                "written": written,
+            }));
+        }
+    }
+    found.sort_by_key(|song| {
+        std::cmp::Reverse(
+            song.get("written")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+    });
+    Json(serde_json::json!({ "songs": found }))
+}
+
+/// One song's score, for the player.
+///
+/// The name is checked against the same rule `compose_song` writes under rather than
+/// trusted and joined: this is a path built out of something that arrived over HTTP, and
+/// `get_audio` two functions down is here because that exact shape needed fixing once.
+async fn song_score(Path(name): Path<String>) -> Result<Json<serde_json::Value>, StatusCode> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let dir = crate::tools::compose::root().ok_or(StatusCode::NOT_FOUND)?;
+    let text = tokio::fs::read_to_string(dir.join(format!("{name}.score.json")))
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let score: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(score))
 }
 
 async fn audio_devices() -> Json<serde_json::Value> {
