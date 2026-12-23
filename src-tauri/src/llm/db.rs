@@ -1403,6 +1403,59 @@ impl MemoryDb {
         rows.collect()
     }
 
+    /// The documents this conversation has read only part of, oldest first, as the marker
+    /// line each read wrote.
+    ///
+    /// Read back out of the step record rather than kept anywhere new: `action_log` has
+    /// held every executed call's result since it was written, and a truncated read is
+    /// already in there with its session id. The same reasoning as `web_reads_since`
+    /// above -- what vouches for a claim about what was read is the row that did the
+    /// reading.
+    ///
+    /// Only this conversation's: another one reading the same file in another window has
+    /// its own budget and its own cut, and telling this model about that one would be a
+    /// fact about a document it has not seen.
+    pub fn partial_reads_in(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT result FROM action_log \
+             WHERE session_id = ?1 AND status = 'executed' AND result LIKE ?2 \
+             ORDER BY id ASC",
+        )?;
+        let marker = format!("%{}%", crate::tools::PARTIAL_MARKER);
+        let rows = stmt.query_map(params![session_id, marker], |row| {
+            row.get::<_, Option<String>>(0)
+        })?;
+        /* Newest wins and the order is kept: the same document read twice is one fact, and
+        the second read is the one that says how much of it this conversation has. A
+        `BTreeMap` would sort by path and lose the order the reads happened in, which is the
+        order the operator remembers them in. */
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for result in rows {
+            let Some(result) = result? else { continue };
+            let Some(line) = crate::tools::partial_line_in(&result) else {
+                continue;
+            };
+            let subject = crate::tools::partial_subject(line)
+                .unwrap_or(line)
+                .to_string();
+            let line = line.to_string();
+            match seen.iter_mut().find(|(s, _)| *s == subject) {
+                Some(slot) => slot.1 = line,
+                None => seen.push((subject, line)),
+            }
+        }
+        // The newest few, in the order they happened. A conversation that has read twenty
+        // documents in part has a bigger problem than this block can state, and twenty
+        // lines of prompt is the budget this exists to protect.
+        let from = seen.len().saturating_sub(limit);
+        Ok(seen[from..].iter().map(|(_, line)| line.clone()).collect())
+    }
+
     pub fn get_action(&self, id: i64) -> rusqlite::Result<Option<ActionRecord>> {
         self.connect()?
             .query_row(

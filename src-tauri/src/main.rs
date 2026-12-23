@@ -4315,6 +4315,14 @@ fn main() {
             argv,
         ));
     }
+    /* The PDF parser, in the same place and for the same reason as the relay above: no
+    tray, no database, no window, and nothing of the app's own setup. It parses one file,
+    prints the pages as JSON and exits -- and if the parser aborts on a damaged document,
+    the process that dies is this one rather than the companion. See
+    `tools::document::pdf_pages_in_child`. */
+    if let cli::Invocation::ReadPdf { path } = &invocation {
+        std::process::exit(tools::document::read_pdf_entry_point(path));
+    }
     let open_face_at_launch = matches!(invocation, cli::Invocation::Face);
     let open_ask_at_launch = matches!(invocation, cli::Invocation::Ask);
     match invocation {

@@ -283,6 +283,12 @@ pub enum Invocation {
         model_socket: Option<String>,
         argv: Vec<String>,
     },
+    /// `--read-pdf <path>`: AETHER1 re-entering itself to parse one PDF and print its
+    /// pages as JSON. Never typed by a person; see `tools::document::pdf_pages_in_child`
+    /// for why the parsing happens in a child at all.
+    ReadPdf {
+        path: String,
+    },
     /// `code level`: how much this project is trusted with, printed or set.
     CodeLevel {
         level: Option<String>,
@@ -632,6 +638,23 @@ pub fn parse(argv: &[String]) -> Invocation {
             net_socket: value_of("--net-socket"),
             model_socket: value_of("--model-socket"),
             argv: dashes.map(|at| args[at + 1..].to_vec()).unwrap_or_default(),
+        };
+    }
+
+    /* The PDF parser's own entry point, beside the relay's and for the same kind of
+    reason: it is this program re-entering itself to do one job in a process that may die
+    doing it. One positional path and nothing else, so there is no argument whose meaning
+    depends on what else is present. */
+    if let Some(at) = args
+        .iter()
+        .position(|a| a == crate::tools::document::READ_PDF_FLAG)
+    {
+        return match args.get(at + 1) {
+            Some(path) => Invocation::ReadPdf { path: path.clone() },
+            // A flag with no path is a bug in the caller rather than something to guess at.
+            None => Invocation::ReadPdf {
+                path: String::new(),
+            },
         };
     }
 
@@ -3378,6 +3401,9 @@ pub fn run(invocation: Invocation) -> i32 {
         } => run_code_share(path, write, remove),
         // Handled in main before this point; listed so the match stays exhaustive.
         Invocation::NetRelay { .. } => Ok(String::new()),
+        // Both of these are handled in `main` before anything else this program does, so
+        // reaching here means a caller built one by hand. Nothing to print.
+        Invocation::ReadPdf { .. } => Ok(String::new()),
         Invocation::CodeRunAllow { program, add } => run_code_run_allow(program, add),
         Invocation::Models { persona, model } => run_models(persona, model),
         Invocation::Reasoning { level } => run_reasoning(level.as_deref()),

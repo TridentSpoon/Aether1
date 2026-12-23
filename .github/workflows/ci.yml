@@ -474,3 +474,11 @@ jobs:
       # device has to ask one declaration rather than guess from the shape of a name.
       - name: Check every stored secret's name is declared
         run: ./scripts/check_secret_names.sh
+
+      # A document read in part has to stay a document read in part. The marker that says so
+      # is written by tools::partial_line and found again in action_log by
+      # MemoryDb::partial_reads_in, which is a string agreement across two files: a tool that
+      # truncates and writes its own sentence instead is invisible to the reader, and the
+      # conversation goes quietly back to characterising documents it read a third of.
+      - name: Check the partial-read marker has one writer and one reader
+        run: ./scripts/check_partial_marker.sh

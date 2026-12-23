@@ -17,6 +17,7 @@ pub mod browser;
 pub(crate) mod builtin;
 pub mod connectors;
 pub mod consent;
+pub mod document;
 pub mod domain;
 pub(crate) mod env_spec;
 mod eventlog;
@@ -24,6 +25,7 @@ pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
 pub mod protocol;
+pub mod reader;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
@@ -409,6 +411,58 @@ pub fn registry() -> &'static Registry {
         registry
     });
     &REGISTRY
+}
+
+/// The first line of a result that holds only part of what was asked for.
+///
+/// **The fault this exists for, driven on 2026-12-23.** A 167,069-byte document was read on
+/// a paid provider: the turn's request carried the first 65,536 bytes and the word
+/// `[truncated]`, and the claim the operator's question was actually about sat on page 31,
+/// past the cut. That much is a size limit doing its job. What is not is the turn *after*:
+/// a tool result is not carried into later turns, so the only record that two thirds of the
+/// document were never read went with it, and one question later a document read 38% of was
+/// indistinguishable, in the model's own context, from one read in full. The operator's
+/// standing rule is "never fabricate", and that is a fabrication path with nothing marking it.
+///
+/// So the fact is written in one machine-stable shape, by this function and nowhere else,
+/// and read back out of `action_log` by `MemoryDb::partial_reads_in` -- which is also why
+/// the marker is a constant rather than a sentence each caller writes. The step record was
+/// already on disk; nothing read it back. (Same lesson as [[aether1-langgraph]].)
+pub const PARTIAL_MARKER: &str = "[PARTIAL READ]";
+
+/// The marker line: what was read, how much of it, and what that means for the answer.
+///
+/// `subject` is the thing read, spelled as the operator would recognise it -- a path, a URL.
+/// Both figures are in the unit the caller cut by, named, because "first 12000 of 48213" is
+/// a different fact in bytes and in characters and the model is entitled to know which.
+pub fn partial_line(subject: &str, shown: usize, total: u64, unit: &str) -> String {
+    format!(
+        "{PARTIAL_MARKER} {subject}{PARTIAL_JOIN}{shown} {unit} of {total}. The rest was not \
+         read. Do not describe, summarise or characterise the part you were not given, and say \
+         which part of it you are answering from."
+    )
+}
+
+/// How `partial_line` joins the subject to the figures. Split on by `partial_subject`, so
+/// the two halves of the round trip are the same string.
+const PARTIAL_JOIN: &str = " -- you have the first ";
+
+/// The marker line out of a stored result, whole, or None when there is none. What goes in
+/// front of the model on later turns -- see `llm::partly_read_block`.
+pub fn partial_line_in(result: &str) -> Option<&str> {
+    result.lines().find(|line| line.starts_with(PARTIAL_MARKER))
+}
+
+/// What a marker line says was read, for telling two of them apart. The same document read
+/// twice in a conversation is one fact, not two.
+///
+/// Paired with `partial_line` in one place so the two cannot drift; the round trip is
+/// tested in `the_partial_marker_survives_the_round_trip`.
+pub fn partial_subject(line: &str) -> Option<&str> {
+    line.strip_prefix(PARTIAL_MARKER)
+        .and_then(|rest| rest.trim_start().split(PARTIAL_JOIN).next())
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())
 }
 
 /// Cuts `text` to at most `limit` bytes, saying so when it does.
