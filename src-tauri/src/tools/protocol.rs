@@ -680,8 +680,18 @@ pub fn malformed_trace(reasons: &[String]) -> String {
 /// Wraps an already-rendered description as a trace line. Newlines are flattened: the
 /// trace is one line of inline code in the chat, and a tool argument containing a whole
 /// file would otherwise break out of it.
+///
+/// A backtick in the argument breaks out of it in exactly the same way, and for the same
+/// reason it is replaced rather than escaped: this line is a preview, truncated already, and
+/// the thing it has to be is one unbroken chip. **Found in a screenshot** -- the text
+/// assertions were all green while the chip had come apart around a note whose markdown
+/// contained `cargo build`. Markdown is what notes are written in, so arguments carrying
+/// backticks stopped being an edge case the day `write_note` existed.
 pub fn trace_of(description: &str) -> String {
-    format!("\n`⚙ {}`\n", description.replace('\n', " ").trim())
+    format!(
+        "\n`⚙ {}`\n",
+        description.replace('\n', " ").replace('`', "'").trim()
+    )
 }
 
 /// The reply with its trace lines taken out, for storing rather than for showing.
@@ -1255,6 +1265,24 @@ mod tests {
             2,
             "only the wrapping newlines: {trace:?}"
         );
+    }
+
+    /// A note is markdown, so its text carries backticks, and a trace line is one inline
+    /// code span. Found in a screenshot of the coding panel, where the chip had come apart
+    /// around a `write_note` whose content quoted a command.
+    #[test]
+    fn a_trace_line_survives_an_argument_full_of_backticks() {
+        let call = ToolCall {
+            tool: "write_note".to_string(),
+            arguments: json!({"name": "build.md", "content": "Run `cargo build` first"}),
+        };
+        let trace = trace_line(&call);
+        assert_eq!(
+            trace.matches('`').count(),
+            2,
+            "the wrapping pair and no others: {trace:?}"
+        );
+        assert!(trace.contains("cargo build"), "{trace:?}");
     }
 
     #[test]

@@ -10,6 +10,10 @@ edition = "2021"
 tauri-build = { version = "2" }
 
 [dependencies]
+# A git implementation in Rust, so a checkpoint does not need the git binary. Narrow
+# features on purpose: no network, no worktree checkout -- what is wanted here is the object
+# store, the index and refs. See code_checkpoint.
+gix = { version = "0.91", default-features = false, features = ["basic", "index", "revision", "sha1", "dirwalk"] }
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
