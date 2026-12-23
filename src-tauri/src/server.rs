@@ -443,6 +443,9 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route("/api/code/unattended", get(code_unattended))
+        .route("/api/code/unattended/start", post(code_unattended_start))
+        .route("/api/code/unattended/stop", post(code_unattended_stop))
         .route("/api/code/plan", post(code_plan))
         .route("/api/code/plan/mint", post(code_plan_mint))
         .route(
@@ -2366,6 +2369,46 @@ async fn code_task_delete(
         .map_err(internal_error)?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// What is waiting to run on its own, and what has already run.
+async fn code_unattended(State(state): State<AppState>) -> Json<crate::code_unattended::Board> {
+    Json(
+        tokio::task::spawn_blocking(move || commands::code_unattended_board(&state.engine))
+            .await
+            .expect("code_unattended panicked"),
+    )
+}
+
+/// Sets pieces of work going on their own.
+async fn code_unattended_start(
+    State(state): State<AppState>,
+    Json(req): Json<UnattendedRequest>,
+) -> Result<Json<crate::code_unattended::Board>, (StatusCode, String)> {
+    let board = tokio::task::spawn_blocking(move || {
+        commands::code_unattended_start(&state.engine, &req.tasks)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(board))
+}
+
+async fn code_unattended_stop(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let dropped =
+        tokio::task::spawn_blocking(move || commands::code_unattended_stop(&state.engine))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "dropped": dropped })))
+}
+
+/// The pieces of work to set going, by id.
+#[derive(Deserialize)]
+struct UnattendedRequest {
+    tasks: Vec<String>,
 }
 
 /// Breaks a goal into jobs. Creates nothing -- `code_plan_mint` does that, once the

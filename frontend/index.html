@@ -788,6 +788,10 @@
                     <!-- The foreman: a goal becomes a list of jobs, and nothing reaches the
                          board until the operator says so. See src-tauri/src/code_foreman.rs. -->
                     <button type="button" id="btn-code-plan" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Break a goal into pieces of work">plan</button>
+                    <!-- Unattended work: what is waiting to run on its own and what already
+                         ran. There is no "running" row, on purpose -- see
+                         src-tauri/src/code_unattended.rs. -->
+                    <button type="button" id="btn-code-unattended" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Set pieces of work going on their own, and see what has run">on its own</button>
                     <button type="button" id="btn-code-chat-clear" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Forget what was said in this task; the task itself stays in the list">clear this task</button>
                 </div>
                 <!-- A new project in ~/Projects, the operator's chosen place for them, made the
@@ -802,6 +806,8 @@
                 <!-- Drawn by loadCodePlan. The jobs a model wrote: read, edited and kept or
                      dropped by the operator before any of them becomes a task. -->
                 <div id="code-plan-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodeUnattended. -->
+                <div id="code-unattended-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <!-- What this task is for, when the foreman wrote it down rather than the
                      operator. Shown rather than typed into the box: words nobody said should
                      not sit in the composer as though they had been. Drawn by paintCodeTaskBrief. -->
