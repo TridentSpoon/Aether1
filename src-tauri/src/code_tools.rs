@@ -277,8 +277,33 @@ fn checkpoint_if_due(db: &MemoryDb) {
         Ok(None) => true,
         Err(_) => false,
     };
-    if due {
-        let _ = crate::code_checkpoint::take(&root, "before AETHER CODE changed anything");
+    if !due {
+        return;
+    }
+    // Best effort still, but no longer *silent*. Driven 2026-12-23: on a machine where git
+    // has no `user.name`, `commit-tree` refuses and every checkpoint failed -- and because
+    // this line was `let _ =`, the only trace was an empty checkpoint list, which reads
+    // exactly like "none taken yet". A way back that is not there has to say so somewhere
+    // the operator can look, and Activity is where this panel's other actions already go.
+    match crate::code_checkpoint::take(&root, "before AETHER CODE changed anything") {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            let why = crate::code_checkpoint::readiness(&root)
+                .why_not()
+                .unwrap_or_else(|| {
+                    "git is here and this is a repository, but the checkpoint could not be \
+                     taken, so there is no way back from this change."
+                        .to_string()
+                });
+            let _ = db.log_action(
+                "code.checkpoint_missing",
+                &serde_json::json!({ "why": why }),
+                false,
+                crate::llm::ActionStatus::Failed,
+                None,
+                None,
+            );
+        }
     }
 }
 

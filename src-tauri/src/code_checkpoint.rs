@@ -147,18 +147,101 @@ pub fn revert_if_unchanged(
     revert(root, Some(reference))
 }
 
+/// What this machine says when a checkpoint cannot be taken, told apart.
+///
+/// Before this there was one answer -- `is_repo` returned false -- and it meant *either*
+/// that the folder is not a repository *or* that git is not on this machine at all. Driven
+/// 2026-12-23: with git off the PATH, a folder that plainly was a repository reported no
+/// checkpoints, and the module header's promise that a folder without one "is told so" was
+/// false in a way nothing on screen could show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum Readiness {
+    /// Git is here and the folder is a repository. Checkpoints work.
+    Ready,
+    /// Git is not installed, or not on this process's PATH.
+    NoGit,
+    /// Git is here; this folder is not a repository.
+    NotARepo,
+}
+
+/// Where an operator gets git, said once. Trident sent this link on 2026-12-23.
+pub const WHERE_GIT_COMES_FROM: &str = "https://git-scm.com/install/";
+
+impl Readiness {
+    /// The sentence to put in front of the operator, or `None` when all is well.
+    pub fn why_not(&self) -> Option<String> {
+        match self {
+            Readiness::Ready => None,
+            Readiness::NoGit => Some(format!(
+                "git is not installed on this machine, so there is no way back from a change \
+                 AETHER CODE makes. Install it from {WHERE_GIT_COMES_FROM} and checkpoints \
+                 start working on their own."
+            )),
+            Readiness::NotARepo => Some(
+                "this project folder is not a git repository, so there is no way back from a \
+                 change AETHER CODE makes. `git init` in it is enough."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Whether git is on this machine at all. Cheap, and asked of git rather than of the
+/// filesystem: `which` answers about a path, `git --version` answers about the program.
+pub fn git_present() -> bool {
+    crate::paths::quiet_command("git")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Why a checkpoint can or cannot be taken here.
+pub fn readiness(root: &Path) -> Readiness {
+    if !git_present() {
+        return Readiness::NoGit;
+    }
+    if git(root, &["rev-parse", "--git-dir"], None).is_ok() {
+        Readiness::Ready
+    } else {
+        Readiness::NotARepo
+    }
+}
+
 /// Runs a git command in the workspace and returns its stdout, or a readable error.
+///
+/// **The identity is Aurora1's own, passed per command.** A checkpoint is this program's
+/// commit, not the operator's, and `git commit-tree` refuses with *"Author identity
+/// unknown"* on any machine where `user.name` and `user.email` have never been set -- a
+/// fresh install, a new machine, a CI container. Driven 2026-12-23: on such a machine
+/// every checkpoint failed, `checkpoint_if_due` dropped the error, and
+/// `aether1 code checkpoints` listed nothing, which reads exactly like "none taken yet".
+/// So the operator believed there was a way back and there was none. Setting it here also
+/// means taking a checkpoint can never depend on, or be confused with, their own config.
 fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
     let mut cmd = crate::paths::quiet_command("git");
-    cmd.arg("-C").arg(root).args(args);
+    cmd.arg("-C")
+        .arg(root)
+        .arg("-c")
+        .arg(format!("user.name={CHECKPOINT_AUTHOR_NAME}"))
+        .arg("-c")
+        .arg(format!("user.email={CHECKPOINT_AUTHOR_EMAIL}"))
+        .args(args);
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
     // Aether1's own operation, not the model's, so it runs on the host -- but with the
     // workspace as its only subject, and never with anything the model wrote as a flag.
-    let out = cmd
-        .output()
-        .map_err(|e| format!("git could not be run: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "git is not installed on this machine, so no checkpoint can be taken. \
+                 Install it from {WHERE_GIT_COMES_FROM}."
+            )
+        } else {
+            format!("git could not be run: {e}")
+        }
+    })?;
     if !out.status.success() {
         return Err(format!(
             "git {} failed: {}",
@@ -169,8 +252,14 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String, Strin
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Who a checkpoint commit is by. Not the operator: these commits are the program's, they
+/// live outside `refs/heads`, and an operator reading `git log` on one should see at a
+/// glance that they did not write it.
+const CHECKPOINT_AUTHOR_NAME: &str = "Aurora1";
+const CHECKPOINT_AUTHOR_EMAIL: &str = "aurora1@localhost";
+
 /// Whether this folder is a git repository, which is what decides if a checkpoint is
-/// possible at all.
+/// possible at all. `readiness` is the one to call when the *reason* matters.
 pub fn is_repo(root: &Path) -> bool {
     git(root, &["rev-parse", "--git-dir"], None).is_ok()
 }
@@ -332,6 +421,57 @@ mod tests {
         git(&dir, &["add", "-A"], None).unwrap();
         git(&dir, &["commit", "-qm", "first"], None).unwrap();
         dir
+    }
+
+    /// A checkpoint is Aurora1's commit and carries Aurora1's name, whatever the operator
+    /// has configured -- which is the same thing as saying it does not *need* them to have
+    /// configured anything. Driven 2026-12-23 on a machine with no `user.name` at all:
+    /// `commit-tree` refused with "Author identity unknown" and every checkpoint silently
+    /// failed. `repo()` above sets an identity, which is exactly why no test saw it.
+    #[test]
+    fn a_checkpoint_is_authored_by_aurora1_and_not_by_the_operator() {
+        let dir = repo("identity");
+        std::fs::write(dir.join("kept.txt"), "work in flight\n").unwrap();
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+
+        let author = git(
+            &dir,
+            &["log", "-1", "--format=%an <%ae>", &made.reference],
+            None,
+        )
+        .expect("the checkpoint commit can be read back");
+        assert_eq!(
+            author,
+            format!("{CHECKPOINT_AUTHOR_NAME} <{CHECKPOINT_AUTHOR_EMAIL}>"),
+            "the operator's own identity (Test) must not be what signs a checkpoint"
+        );
+    }
+
+    /// Before this, both of these were one answer -- `is_repo` said false -- so an operator
+    /// without git saw "not a git repository" about a folder that plainly was one.
+    #[test]
+    fn a_folder_that_is_not_a_repository_says_which_of_the_two_it_is() {
+        let plain = std::env::temp_dir().join(format!(
+            "aether1_ckpt_plain_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+
+        assert_eq!(readiness(&plain), Readiness::NotARepo);
+        let said = readiness(&plain).why_not().expect("a reason to show");
+        assert!(said.contains("git init"), "{said}");
+        assert!(!said.contains("not installed"), "{said}");
+
+        assert_eq!(readiness(&repo("ready")), Readiness::Ready);
+        assert!(readiness(&repo("ready2")).why_not().is_none());
+
+        // The reason an operator with no git gets, with somewhere to go about it.
+        let missing = Readiness::NoGit.why_not().unwrap();
+        assert!(missing.contains(WHERE_GIT_COMES_FROM), "{missing}");
     }
 
     /// The whole promise, in one test: uncommitted work, a model that ruins it in every way
