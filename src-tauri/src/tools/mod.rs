@@ -24,6 +24,7 @@ pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
 pub mod protocol;
+pub mod prune;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
@@ -403,6 +404,7 @@ pub fn registry() -> &'static Registry {
             Box::new(notes::AppendNote),
             Box::new(notes::WriteNote),
             Box::new(notes::ArchiveNote),
+            Box::new(prune::PruneConversation),
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
@@ -914,6 +916,15 @@ mod tests {
                 because without one it answered "are you up to date?" out of its training
                 -- see tools/update.rs. */
                 "install_update",
+                /* It stops part of its own conversation from being sent, which is a change
+                to what the companion remembers and so belongs on this list. **It is also
+                the only entry here that runs without a card**, and what buys that is not a
+                judgement about the model: `vault::archive` writes the messages word for
+                word into a sealed note attributed to `aurora` before any of them is set
+                aside, the rows and the `daily/` journal are untouched, and one undo puts
+                them back. `pre_approved` is conditional on that archive being writable and
+                returns nothing when it is not -- see tools/prune.rs. */
+                "prune_conversation",
                 "run_command",
                 /* It starts the model server, downloads the configured model or voice, or
                 clears the stale proposals -- every one of them a change to the machine, so
