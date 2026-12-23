@@ -133,7 +133,7 @@ test -f "$MEMBERS" || { echo "check_member_authority: $MEMBERS is not there"; ex
 # `may_write_settings`. The handlers below must call the first one.
 # Saying how old somebody is, the house rules and the flags are the owner's too: they decide
 # whose messages are checked and who hears about it.
-HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device set_member_age save_house_rules household_flags dismiss_household_flag child_sessions child_messages child_notes child_note"
+HOUSEHOLD_HANDLERS="add_member rename_member set_member_authority remove_member set_device_owner revoke_device set_member_age set_member_shares save_house_rules household_flags dismiss_household_flag child_sessions child_messages child_notes child_note"
 
 for handler in $HOUSEHOLD_HANDLERS; do
   body=$(awk -v fn="async fn $handler(" '

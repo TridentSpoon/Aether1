@@ -63,7 +63,17 @@ if [ -z "$names" ]; then
 fi
 
 for name in $names; do
-  if [[ "$starter_block" != *"\"$name\""* ]]; then
+  # Either the name itself, or a constant in this file whose value is that name -- the self
+  # note is written through `SELF_NOTE`, and a guard that only knew about string literals
+  # would fail on correct code, which is worse than not having one.
+  constant=$(sed -n "s/^pub const \([A-Z_]*\): &str = \"$name\";\$/\1/p" "$VAULT")
+  if [[ "$starter_block" == *"\"$name\""* ]]; then
+    continue
+  fi
+  if [ -n "$constant" ] && [[ "$starter_block" == *"$constant"* ]]; then
+    continue
+  fi
+  if true; then
     echo "check_always_loaded_notes_are_created: $name is primed but never created" >&2
     echo "  vault::prime loads it into every prompt; vault::ensure does not write it." >&2
     echo "  A missing note is skipped in silence -- seal::for_prompt returns None and the" >&2

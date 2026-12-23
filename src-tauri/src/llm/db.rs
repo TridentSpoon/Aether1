@@ -397,6 +397,17 @@ impl MemoryDb {
                 [],
             )?;
         }
+        // Whether this person shares the household's companion instead of having one of
+        // their own -- see `spaces::Space::self_space`. Everybody has their own until the
+        // owner says otherwise, which is what the default says for every existing row: the
+        // conservative direction, because switching a person to the shared one makes what
+        // their companion settled about herself readable by everyone in the house.
+        if !member_columns.iter().any(|c| c == "shares_aurora") {
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN shares_aurora INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         // How long the operator actually waited, per model. Rows written before this
         // column have 0 and are reported as having no figure rather than as instant: a
@@ -853,6 +864,53 @@ impl MemoryDb {
         let changed = self.connect()?.execute(
             "UPDATE members SET age_group = ?2 WHERE id = ?1",
             params![id, group.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Whether this person shares the household's companion rather than having one of
+    /// their own.
+    ///
+    /// Unlike `age_group`, the owner is not special-cased: a household that wants one
+    /// companion for everybody wants the owner in it too, and there is nothing about
+    /// sharing a note of settled preferences that the owner needs protecting from.
+    ///
+    /// Somebody who is not a member any more shares nothing, which is the same answer as
+    /// `age_group` gives and for the same reason: their row is gone, so there is nothing to
+    /// read, and the safe reading of nothing is the narrower one.
+    pub fn member_shares_aurora(&self, id: &str) -> bool {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT shares_aurora FROM members WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|flag| flag != 0)
+    }
+
+    /// Who shares, by id, for the Household list.
+    pub fn members_sharing_aurora(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<String, bool>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT id, shares_aurora FROM members")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })?;
+        rows.collect()
+    }
+
+    /// Says whether this person shares the household's companion, and answers whether a row
+    /// changed -- `false` for somebody who does not live here.
+    pub fn set_member_shares_aurora(&self, id: &str, shares: bool) -> rusqlite::Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE members SET shares_aurora = ?2 WHERE id = ?1",
+            params![id, i64::from(shares)],
         )?;
         Ok(changed > 0)
     }

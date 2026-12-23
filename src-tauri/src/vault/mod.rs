@@ -118,6 +118,13 @@ pub fn vault_path(db: &MemoryDb) -> PathBuf {
     }
 }
 
+/// The one note whose home depends on who is speaking.
+///
+/// A space that shares the household's companion (`spaces::Space::self_space`) reads and
+/// writes this note out of the household's vault instead of its own, so two people who share
+/// a companion share what she has settled about herself. Nothing else a space holds moves.
+pub const SELF_NOTE: &str = "self.md";
+
 fn starter_index(agent_name: &str) -> String {
     format!(
         "---\nclass: 000\ndescription: How this memory is organised, and which note answers which question\n---\n# Index\n\n\
@@ -263,7 +270,7 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         ("profile.md", STARTER_PROFILE.to_string()),
         ("machine.md", STARTER_MACHINE.to_string()),
         ("goals.md", STARTER_GOALS.to_string()),
-        ("self.md", starter_self(&agent_name)),
+        (SELF_NOTE, starter_self(&agent_name)),
     ] {
         let path = root.join(name);
         if !path.exists() {
@@ -854,9 +861,42 @@ pub fn remember_about_self(db: &MemoryDb, fact: &str) -> Result<String, String> 
     if fact.is_empty() {
         return Err("nothing to record".to_string());
     }
+    let note = append_to_self_note(db, fact)?;
+
+    /* And into everybody who shares this companion, so what she settles with one person is
+    settled for all of them -- which is what sharing one means.
+
+    Carried as a line into each space's own note rather than by pointing several spaces at
+    one file. A vault is per space by construction (`crate::spaces`): the seal's ledger is
+    keyed on the vault's path, the filesystem fence is the speaker's own folder, and the
+    class walk, the search, the graph and the Memories pane all scan that folder. One file
+    read by several spaces would have to be taught to every one of those, and a reader that
+    was missed would quietly open a different note of the same name. A line written into
+    each is the same arrangement the rest of the vault already is.
+
+    The cost, stated rather than hidden: a note edited by hand in one vault no longer agrees
+    with the others. That is allowed on purpose -- these are the operator's files and editing
+    one is how a preference gets corrected.
+
+    Each copy is written inside a guard for its own space, so it is sealed in that space's
+    own ledger. Without the guard it would be written with no seal record at all and the
+    next turn there would read it as planted from outside and withhold it. Best-effort per
+    space: a companion that could not write one person's copy has still settled the thing
+    with the person in front of her. */
+    if crate::spaces::current().shares_aurora(db) {
+        for space in others_sharing(db) {
+            let _guard = crate::spaces::Speaking::begin(space, db);
+            let _ = append_to_self_note(db, fact);
+        }
+    }
+    Ok(note)
+}
+
+/// One line into the speaking space's own self note.
+fn append_to_self_note(db: &MemoryDb, fact: &str) -> Result<String, String> {
     let root = ensure(db)?;
-    let path = root.join("self.md");
-    seal::guard(db, "self.md")?;
+    let path = root.join(SELF_NOTE);
+    seal::guard(db, SELF_NOTE)?;
 
     let agent_name = db.get_setting_string("agent_name", crate::persona_voice::DEFAULT_NAME);
     let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| starter_self(&agent_name));
@@ -870,8 +910,30 @@ pub fn remember_about_self(db: &MemoryDb, fact: &str) -> Result<String, String> 
 
     std::fs::write(&path, &contents)
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    seal::record(db, "self.md", "aurora");
-    Ok(relative_name(db, &path))
+    seal::record(db, SELF_NOTE, "aurora");
+    Ok(SELF_NOTE.to_string())
+}
+
+/// Every space that shares the household's companion, except the one speaking.
+///
+/// The household's space is always among them: it is the shared companion, and a wall screen
+/// that nobody has ticked a box for still answers as her.
+fn others_sharing(db: &MemoryDb) -> Vec<crate::spaces::Space> {
+    use crate::spaces::Space;
+    let speaking = crate::spaces::current();
+    let mut out = vec![Space::Household];
+    for member in db.members().unwrap_or_default() {
+        let space = if member.id == crate::members::OWNER_ID {
+            Space::Owner
+        } else {
+            Space::Member(member.id.clone())
+        };
+        if space.shares_aurora(db) {
+            out.push(space);
+        }
+    }
+    out.retain(|space| *space != speaking);
+    out
 }
 
 /// The one line of housekeeping the prompt is allowed to carry, and only once there is
@@ -1608,6 +1670,90 @@ mod tests {
         ensure(&db).unwrap();
         remember_about_self(&db, "Favourite colour: teal.").unwrap();
         assert_eq!(seal::view(&db, "self.md").author.as_deref(), Some("aurora"));
+    }
+
+    /// Sharing a companion, which is the whole point of the switch: a thing she settles
+    /// with one person is settled with everybody who shares her.
+    ///
+    /// Built in a database with a real household rather than against the function in
+    /// isolation, because the part that can break is the walk over who shares.
+    #[test]
+    fn what_she_settles_with_one_sharer_is_settled_with_all_of_them() {
+        let (db, root) = fixture("self_shared");
+        let mum = db.add_member("Mum").unwrap();
+        let kid = db.add_member("Leo").unwrap();
+        let alone = db.add_member("Sam").unwrap();
+        db.set_member_shares_aurora(&mum.id, true).unwrap();
+        db.set_member_shares_aurora(&kid.id, true).unwrap();
+
+        {
+            let _speaking =
+                crate::spaces::Speaking::begin(crate::spaces::Space::Member(mum.id.clone()), &db);
+            ensure(&db).unwrap();
+            remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        }
+
+        let note_of = |space: crate::spaces::Space| -> String {
+            let root = space.vault_root(&db).unwrap();
+            std::fs::read_to_string(root.join(SELF_NOTE)).unwrap_or_default()
+        };
+        assert!(
+            note_of(crate::spaces::Space::Member(mum.id.clone())).contains("teal"),
+            "the person she was talking to"
+        );
+        assert!(
+            note_of(crate::spaces::Space::Member(kid.id.clone())).contains("teal"),
+            "the other person who shares her"
+        );
+        assert!(
+            note_of(crate::spaces::Space::Household).contains("teal"),
+            "the household's own, which a shared screen answers as"
+        );
+        assert!(
+            !note_of(crate::spaces::Space::Member(alone.id.clone())).contains("teal"),
+            "somebody with a companion of their own is left alone"
+        );
+        // And the owner, who did not tick the box either.
+        assert!(
+            !std::fs::read_to_string(root.join(SELF_NOTE))
+                .unwrap_or_default()
+                .contains("teal"),
+            "the owner's own note is not touched by a member's turn"
+        );
+    }
+
+    /// The fault `scripts/check_shared_self_is_sealed.sh` exists for, as a test: each copy
+    /// has to be sealed in its own space's ledger.
+    ///
+    /// Without the guard around the write, `seal::record` books it against whoever was
+    /// speaking, the copy gets no entry of its own, and the next turn in that space reads
+    /// its own note as planted from outside and withholds it -- so the person who shares the
+    /// companion would find her unable to see what she just settled.
+    #[test]
+    fn each_sharers_copy_is_sealed_as_their_own() {
+        let (db, _root) = fixture("self_shared_seal");
+        let mum = db.add_member("Mum").unwrap();
+        let kid = db.add_member("Leo").unwrap();
+        db.set_member_shares_aurora(&mum.id, true).unwrap();
+        db.set_member_shares_aurora(&kid.id, true).unwrap();
+
+        {
+            let _speaking =
+                crate::spaces::Speaking::begin(crate::spaces::Space::Member(mum.id.clone()), &db);
+            ensure(&db).unwrap();
+            remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        }
+
+        let _speaking =
+            crate::spaces::Speaking::begin(crate::spaces::Space::Member(kid.id.clone()), &db);
+        assert_eq!(
+            seal::check(&db, SELF_NOTE),
+            seal::State::Sealed,
+            "the copy written into their vault must be sealed as theirs, not planted"
+        );
+        let (text, notice) = seal::for_prompt(&db, SELF_NOTE).expect("their note");
+        assert!(text.contains("teal"), "{text}");
+        assert!(notice.is_none(), "nothing to warn them about: {notice:?}");
     }
 
     /// A note the prompt loads every turn may not be archived, and the self note is one.
