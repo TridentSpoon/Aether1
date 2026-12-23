@@ -12,9 +12,10 @@
 //!
 //! A checkpoint is a real commit object holding the whole working tree -- tracked files,
 //! untracked files, staged and unstaged alike -- parented on HEAD and pointed at by a ref
-//! under `refs/aether1/checkpoints/`. It is built through a **temporary index**, so taking
-//! one does not stage anything, does not touch HEAD, does not move a branch and is invisible
-//! to `git status`. Nothing the operator had in flight is disturbed by being backed up.
+//! under `refs/aether1/checkpoints/`. Taking one does not stage anything, does not touch
+//! HEAD, does not move a branch and is invisible to `git status`: the snapshot is assembled
+//! in memory and the operator's own index is never opened for writing. Nothing they had in
+//! flight is disturbed by being backed up.
 //!
 //! Restoring is deliberately additive: files the checkpoint held are written back, and files
 //! that did not exist then are left alone and named in the report. A revert that deleted
@@ -22,6 +23,26 @@
 //!
 //! A folder that is not a git repository gets no checkpoint and is told so rather than
 //! quietly going unprotected.
+//!
+//! ## None of this runs git
+//!
+//! Trident, 2026-12-23: *"Can she not just run it on her own systems using the Git Local
+//! system ... and being compatible to upload/clone to Github or other git based sites."*
+//!
+//! Every object, tree, commit and ref here is written by **`gix` (gitoxide), a git
+//! implementation compiled into this binary** -- so an operator who has never installed git
+//! still has a way back, which is the whole reason it moved: the git-binary version failed
+//! outright on such a machine and reported no checkpoints, which reads exactly like "none
+//! taken yet". The format is not a lookalike. Driven 2026-12-23: a repository written with
+//! no git present is read by `git log`, passes `git fsck --strict`, pushes to a real remote
+//! and clones back with history intact, and the tests here use real git as the oracle for
+//! exactly that reason.
+//!
+//! **What did not move is the network.** gitoxide's own crate-status has `clone` and `fetch`
+//! ticked and `push` unticked, at the porcelain and the protocol layer both (checked
+//! 2026-12-23), so pushing stays with the operator's git behind the approval it already has
+//! in `code_workspace`. That is the split Trident chose on 2026-12-23: *pure Rust local,
+//! system git to push*.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -67,69 +88,69 @@ fn selected(root: &Path, reference: Option<&str>) -> Result<Checkpoint, String> 
 
 pub fn preview(root: &Path, reference: Option<&str>) -> Result<Preview, String> {
     let target = selected(root, reference)?;
-    let held = git(
-        root,
-        &["ls-tree", "-r", "--name-only", &target.reference],
-        None,
-    )?;
-    let held: Vec<String> = held.lines().map(str::to_string).collect();
-    let changed = git(
-        root,
-        &["diff", "--name-only", &target.reference, "--"],
-        None,
-    )?;
-    let now = git(
-        root,
-        &["ls-files", "--cached", "--others", "--exclude-standard"],
-        None,
-    )?;
-    let leave_alone = now
-        .lines()
-        .filter(|path| !held.iter().any(|old| old == path))
-        .map(str::to_string)
+    let repo = open(root)?;
+    let held = held_by(&repo, &target.reference)?;
+    let now = staged_blobs(&repo, root, Store::HashOnly)?;
+
+    // `git diff --name-only <ref> --` in two lines: a path the checkpoint held whose content
+    // on disk now hashes to something else, or which is gone.
+    let held_by_path: std::collections::BTreeMap<&str, gix::ObjectId> = held
+        .iter()
+        .map(|(path, oid)| (path.as_str(), *oid))
         .collect();
-    let fingerprint = workspace_fingerprint(root, &target.reference)?;
+    let now_by_path: std::collections::BTreeMap<String, gix::ObjectId> = now
+        .iter()
+        .filter_map(|(path, _, oid)| {
+            Some((
+                gix::bstr::ByteSlice::to_str(path.as_slice())
+                    .ok()?
+                    .to_string(),
+                *oid,
+            ))
+        })
+        .collect();
+
+    let changed_files: Vec<String> = held_by_path
+        .iter()
+        .filter(|(path, oid)| now_by_path.get(**path) != Some(oid))
+        .map(|(path, _)| path.to_string())
+        .collect();
+    let leave_alone: Vec<String> = now_by_path
+        .keys()
+        .filter(|path| !held_by_path.contains_key(path.as_str()))
+        .cloned()
+        .collect();
+
+    let fingerprint = workspace_fingerprint(&target.reference, &now_by_path);
     Ok(Preview {
         reference: target.reference,
         when: target.when,
         restore_files: held.len(),
-        changed_files: changed.lines().map(str::to_string).collect(),
+        changed_files,
         leave_alone,
         fingerprint,
     })
 }
 
-/// Bind a preview to the working tree it described, including untracked file contents.
-fn workspace_fingerprint(root: &Path, reference: &str) -> Result<String, String> {
+/// Binds a preview to the working tree it described.
+///
+/// Every path and the id of its content, so this moves when a byte of any file moves --
+/// including a file git is not tracking, which is the case the old `git diff` version had to
+/// hash separately. The ids are already computed by then, so this is a hash of hashes.
+fn workspace_fingerprint(
+    reference: &str,
+    now: &std::collections::BTreeMap<String, gix::ObjectId>,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(reference.as_bytes());
-    hash.update(git(root, &["diff", "--binary", reference, "--"], None)?.as_bytes());
-    let untracked = git(
-        root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        None,
-    )?;
-    for relative in untracked.split('\0').filter(|path| !path.is_empty()) {
-        let path = root.join(relative);
-        hash.update(relative.as_bytes());
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("{} changed during checkpoint preview: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            hash.update(
-                std::fs::read_link(&path)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-                    .as_bytes(),
-            );
-        } else if meta.is_file() {
-            hash.update(std::fs::read(&path).map_err(|e| e.to_string())?);
-        }
+    for (path, oid) in now {
+        hash.update(path.as_bytes());
+        hash.update(oid.as_bytes());
     }
-    Ok(hash
-        .finalize()
+    hash.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect())
+        .collect()
 }
 
 pub fn revert_if_unchanged(
@@ -147,20 +168,22 @@ pub fn revert_if_unchanged(
     revert(root, Some(reference))
 }
 
-/// What this machine says when a checkpoint cannot be taken, told apart.
+/// Whether a checkpoint can be taken here.
 ///
-/// Before this there was one answer -- `is_repo` returned false -- and it meant *either*
-/// that the folder is not a repository *or* that git is not on this machine at all. Driven
-/// 2026-12-23: with git off the PATH, a folder that plainly was a repository reported no
-/// checkpoints, and the module header's promise that a folder without one "is told so" was
-/// false in a way nothing on screen could show.
+/// **This used to have a third answer, `NoGit`, and it is gone because it is no longer
+/// true.** Taking, listing, previewing and restoring a checkpoint are all done by `gix`
+/// now, so a machine with no git takes checkpoints like any other and telling the operator
+/// that there is "no way back" there would be false. The one question left is whether the
+/// folder is a repository at all.
+///
+/// Git is still what *pushes* -- gitoxide cannot (its own crate-status has `push` unticked
+/// at the porcelain and protocol layers both, checked 2026-12-23) -- but pushing is the
+/// operator's own approved call in `code_workspace`, not this module's business.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Readiness {
-    /// Git is here and the folder is a repository. Checkpoints work.
+    /// The folder is a repository. Checkpoints work -- **with or without git installed**.
     Ready,
-    /// Git is not installed, or not on this process's PATH.
-    NoGit,
-    /// Git is here; this folder is not a repository.
+    /// The folder is not a repository, so there is nowhere to put a checkpoint.
     NotARepo,
 }
 
@@ -172,16 +195,18 @@ impl Readiness {
     pub fn why_not(&self) -> Option<String> {
         match self {
             Readiness::Ready => None,
-            Readiness::NoGit => Some(format!(
-                "git is not installed on this machine, so there is no way back from a change \
-                 AETHER CODE makes. Install it from {WHERE_GIT_COMES_FROM} and checkpoints \
-                 start working on their own."
-            )),
-            Readiness::NotARepo => Some(
+            Readiness::NotARepo if git_present() => Some(
                 "this project folder is not a git repository, so there is no way back from a \
                  change AETHER CODE makes. `git init` in it is enough."
                     .to_string(),
             ),
+            // Worth saying separately: the advice above is a command they do not have. It is
+            // the only remaining place in this module where git's absence changes anything.
+            Readiness::NotARepo => Some(format!(
+                "this project folder is not a git repository, so there is no way back from a \
+                 change AETHER CODE makes. Making it one needs git, which is not installed \
+                 here -- it comes from {WHERE_GIT_COMES_FROM}."
+            )),
         }
     }
 }
@@ -198,6 +223,10 @@ pub fn git_present() -> bool {
 
 /// Whether this folder is a git repository, **asked without running git**.
 ///
+/// There is one of these now. Until the port it shared the job with a version that spawned
+/// `git rev-parse`, and that one was the fault: on a machine with no git it answered "not a
+/// repository" about a folder that plainly was one.
+///
 /// Trident, 2026-12-23: *"Can she not just run it on her own systems using the Git Local
 /// system... and being compatible to upload/clone to Github."* She can: `gix` is a git
 /// implementation in Rust, linked into this binary rather than fetched, and it reads and
@@ -211,25 +240,30 @@ pub fn git_present() -> bool {
 /// What has **not** moved is the network: gitoxide's own crate-status has `clone` and `fetch`
 /// ticked and `push` unticked, at the porcelain and the protocol layer both (checked
 /// 2026-12-23). Pushing stays with the operator's git, behind the approval it already has.
-pub fn is_repo_without_git(root: &Path) -> bool {
+pub fn is_repo(root: &Path) -> bool {
     gix::open(root).is_ok()
 }
 
 /// Why a checkpoint can or cannot be taken here.
 ///
-/// The two questions are asked separately -- *is this a repository* and *is git here* --
-/// because conflating them is the fault this replaced, and because only the first of them
-/// still needs an answer when git is absent.
+/// One question now, where it used to be two. *Is git here* was the second, and the answer
+/// stopped mattering the moment `gix` took over taking, listing and restoring -- it survives
+/// only in `why_not`, to keep from advising `git init` to someone who has no git to run it
+/// with.
 pub fn readiness(root: &Path) -> Readiness {
-    let repo = is_repo_without_git(root);
-    match (repo, git_present()) {
-        (true, true) => Readiness::Ready,
-        (_, false) => Readiness::NoGit,
-        (false, true) => Readiness::NotARepo,
+    match is_repo(root) {
+        true => Readiness::Ready,
+        false => Readiness::NotARepo,
     }
 }
 
 /// Runs a git command in the workspace and returns its stdout, or a readable error.
+///
+/// **`#[cfg(test)]`, and that is the point.** Nothing in the checkpoint path runs git any
+/// more, and the compiler is what holds that: if any of `take`, `list`, `preview` or
+/// `revert` reached for this again, the build would fail rather than a machine without git
+/// finding out at runtime. What is left here is the *oracle* -- real git reading back what
+/// `gix` wrote, which is the only check worth having on a format this one does not own.
 ///
 /// **The identity is Aurora1's own, passed per command.** A checkpoint is this program's
 /// commit, not the operator's, and `git commit-tree` refuses with *"Author identity
@@ -239,6 +273,7 @@ pub fn readiness(root: &Path) -> Readiness {
 /// `aether1 code checkpoints` listed nothing, which reads exactly like "none taken yet".
 /// So the operator believed there was a way back and there was none. Setting it here also
 /// means taking a checkpoint can never depend on, or be confused with, their own config.
+#[cfg(test)]
 fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
     let mut cmd = crate::paths::quiet_command("git");
     cmd.arg("-C")
@@ -279,49 +314,300 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String, Strin
 const CHECKPOINT_AUTHOR_NAME: &str = "Aurora1";
 const CHECKPOINT_AUTHOR_EMAIL: &str = "aurora1@localhost";
 
-/// Whether this folder is a git repository, which is what decides if a checkpoint is
-/// possible at all. `readiness` is the one to call when the *reason* matters.
-pub fn is_repo(root: &Path) -> bool {
-    git(root, &["rev-parse", "--git-dir"], None).is_ok()
+/// This project's repository, opened by `gix` rather than by spawning git.
+fn open(root: &Path) -> Result<gix::Repository, String> {
+    gix::open(root).map_err(|e| format!("{} is not a git repository: {e}", root.display()))
+}
+
+/// Whether looking at the working tree should leave anything behind in the object store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    /// Taking a checkpoint: the content has to be in the store for the commit to mean
+    /// anything.
+    Write,
+    /// Answering a question about the project: compute the same ids and store nothing.
+    HashOnly,
+}
+
+/// Everything a checkpoint holds, as `(path, blob id)`, read with `gix`.
+fn held_by(
+    repo: &gix::Repository,
+    reference: &str,
+) -> Result<Vec<(String, gix::ObjectId)>, String> {
+    use gix::bstr::ByteSlice;
+
+    let commit = repo
+        .rev_parse_single(reference)
+        .map_err(|e| format!("{reference} cannot be read: {e}"))?
+        .object()
+        .and_then(|object| object.try_into_commit())
+        .map_err(|e| format!("{reference} is not a checkpoint: {e}"))?;
+    let tree = commit
+        .tree()
+        .map_err(|e| format!("{reference} has no files: {e}"))?;
+
+    let mut recorder = gix::traverse::tree::Recorder::default();
+    tree.traverse()
+        .breadthfirst(&mut recorder)
+        .map_err(|e| format!("{reference} cannot be walked: {e}"))?;
+
+    Ok(recorder
+        .records
+        .into_iter()
+        .filter(|entry| !entry.mode.is_tree())
+        .filter_map(|entry| Some((entry.filepath.to_str().ok()?.to_string(), entry.oid)))
+        .collect())
+}
+
+/// Every path a checkpoint should hold, with its content already written to the object
+/// store: exactly what `git add -A` would stage.
+///
+/// Built from two sources because that is what `add -A` is. **Tracked** paths come from the
+/// index, and are read from the *working tree*, so a file edited and not staged is
+/// checkpointed as it is on disk and one deleted is dropped. **Untracked** paths come from
+/// the gitignore-aware walk, so a build directory the operator ignores is not swept into a
+/// snapshot, and `.git` is never descended into.
+fn staged_blobs(
+    repo: &gix::Repository,
+    root: &Path,
+    store: Store,
+) -> Result<
+    Vec<(
+        gix::bstr::BString,
+        gix::objs::tree::EntryKind,
+        gix::ObjectId,
+    )>,
+    String,
+> {
+    use gix::bstr::{BString, ByteSlice};
+
+    let index = repo
+        .index_or_empty()
+        .map_err(|e| format!("this repository's index cannot be read: {e}"))?;
+
+    let mut paths: Vec<BString> = index
+        .entries()
+        .iter()
+        .map(|entry| BString::from(entry.path(&index).to_vec()))
+        .collect();
+
+    let walk = repo
+        .dirwalk_iter(
+            index.clone(),
+            None::<BString>,
+            Default::default(),
+            repo.dirwalk_options()
+                .map_err(|e| format!("this repository's ignore rules cannot be read: {e}"))?,
+        )
+        .map_err(|e| format!("this project's files cannot be listed: {e}"))?;
+    for entry in walk {
+        let entry = entry.map_err(|e| format!("this project's files cannot be listed: {e}"))?;
+        if matches!(
+            entry.entry.status,
+            gix::dir::entry::Status::Untracked | gix::dir::entry::Status::Tracked
+        ) {
+            paths.push(entry.entry.rela_path);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    let mut out = Vec::with_capacity(paths.len());
+    for relative in paths {
+        let Ok(text) = relative.to_str() else {
+            continue;
+        };
+        let on_disk = root.join(text);
+        // A tracked file deleted since the last commit simply is not in the snapshot, which
+        // is what staging it would have done.
+        let Ok(meta) = std::fs::symlink_metadata(&on_disk) else {
+            continue;
+        };
+        let (kind, bytes) = if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&on_disk).map_err(|e| e.to_string())?;
+            (
+                gix::objs::tree::EntryKind::Link,
+                target.to_string_lossy().as_bytes().to_vec(),
+            )
+        } else if meta.is_file() {
+            let kind = if is_executable(&meta) {
+                gix::objs::tree::EntryKind::BlobExecutable
+            } else {
+                gix::objs::tree::EntryKind::Blob
+            };
+            (kind, std::fs::read(&on_disk).map_err(|e| e.to_string())?)
+        } else {
+            // A directory, or a submodule's checkout. Neither is a blob, and a submodule is
+            // its own repository with its own way back.
+            continue;
+        };
+        let oid = match store {
+            Store::Write => repo
+                .write_blob(bytes)
+                .map_err(|e| format!("{} could not be stored: {e}", on_disk.display()))?
+                .detach(),
+            // A preview only needs to *name* the content. Hashing without writing keeps a
+            // question about the project from leaving loose objects behind in it.
+            Store::HashOnly => {
+                gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes)
+                    .map_err(|e| format!("{} could not be read: {e}", on_disk.display()))?
+            }
+        };
+        out.push((relative, kind, oid));
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    // Windows has no executable bit, and git's own answer there is the same: everything is
+    // 100644 unless the index already said otherwise.
+    false
+}
+
+/// Writes the tree objects for a flat list of paths, returning the root tree.
+///
+/// Written here rather than taken from a library because `gix-index` has no index-to-tree
+/// writer. The part worth being careful about is the **ordering**: git sorts tree entries by
+/// name, with a directory comparing as though its name ended in `/`. A tree sorted any other
+/// way is still readable but `git fsck` calls it out, which is why a driven test runs `fsck`
+/// over what this writes.
+fn write_tree(
+    repo: &gix::Repository,
+    entries: &[(
+        gix::bstr::BString,
+        gix::objs::tree::EntryKind,
+        gix::ObjectId,
+    )],
+    prefix: &str,
+) -> Result<gix::ObjectId, String> {
+    use gix::bstr::{BString, ByteSlice};
+    use std::collections::BTreeMap;
+
+    let mut files: Vec<(BString, gix::objs::tree::EntryKind, gix::ObjectId)> = Vec::new();
+    let mut folders: BTreeMap<
+        String,
+        Vec<(
+            gix::bstr::BString,
+            gix::objs::tree::EntryKind,
+            gix::ObjectId,
+        )>,
+    > = BTreeMap::new();
+
+    for (path, kind, oid) in entries {
+        let Ok(text) = path.to_str() else { continue };
+        let rest = match text.strip_prefix(prefix) {
+            Some(rest) => rest,
+            None => continue,
+        };
+        match rest.split_once('/') {
+            None => files.push((BString::from(rest), *kind, *oid)),
+            Some((folder, _)) => {
+                folders
+                    .entry(folder.to_string())
+                    .or_default()
+                    .push((path.clone(), *kind, *oid))
+            }
+        }
+    }
+
+    let mut all: Vec<gix::objs::tree::Entry> = files
+        .into_iter()
+        .map(|(filename, mode, oid)| gix::objs::tree::Entry {
+            mode: mode.into(),
+            filename,
+            oid,
+        })
+        .collect();
+    for (folder, inside) in folders {
+        let sub = write_tree(repo, &inside, &format!("{prefix}{folder}/"))?;
+        all.push(gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Tree.into(),
+            filename: BString::from(folder),
+            oid: sub,
+        });
+    }
+
+    // Git's own order: by name, a tree compared as if it ended in '/'.
+    all.sort_by_key(sort_key);
+
+    Ok(repo
+        .write_object(gix::objs::Tree { entries: all })
+        .map_err(|e| format!("a checkpoint tree could not be written: {e}"))?
+        .detach())
+}
+
+fn sort_key(entry: &gix::objs::tree::Entry) -> Vec<u8> {
+    let mut key = entry.filename.to_vec();
+    if entry.mode.is_tree() {
+        key.push(b'/');
+    }
+    key
 }
 
 /// Takes a checkpoint of the whole working tree. `Ok(None)` when the folder is not a git
 /// repository, which is a fact to report rather than an error to fail on.
+///
+/// **No git binary is involved.** The operator's machine may not have one -- that is the
+/// whole reason this moved -- and nothing here needs it: the objects, the tree and the ref
+/// are all written by `gix`. It is also no longer building its snapshot through a temporary
+/// index file on disk, because there is no `git add` to hand one to; the staging happens in
+/// memory and the operator's own index is untouched for the simpler reason that it is never
+/// opened for writing.
 pub fn take(root: &Path, why: &str) -> Result<Option<Checkpoint>, String> {
-    if !is_repo(root) {
+    let Ok(repo) = open(root) else {
         return Ok(None);
-    }
-    // A temporary index, so `git add -A` here stages nothing in the operator's own index.
-    // Named for the process so two Aether1s on one machine cannot collide.
-    let index = std::env::temp_dir().join(format!(
-        "aether1_checkpoint_index_{}_{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&index);
-    let result = (|| {
-        git(root, &["add", "-A"], Some(&index))?;
-        let tree = git(root, &["write-tree"], Some(&index))?;
-        // Parented on HEAD when there is one. A repository with no commits yet has none,
-        // and a parentless checkpoint is still a complete snapshot of the tree.
-        let head = git(root, &["rev-parse", "HEAD"], None).ok();
-        let message = format!("aether1 checkpoint: {why}");
-        let mut args: Vec<&str> = vec!["commit-tree", &tree, "-m", &message];
-        if let Some(head) = head.as_deref() {
-            args.push("-p");
-            args.push(head);
-        }
-        let commit = git(root, &args, None)?;
-        let stamp = stamp();
-        let reference = format!("{REF_PREFIX}/{stamp}");
-        git(root, &["update-ref", &reference, &commit], None)?;
-        Ok(Checkpoint {
-            reference,
-            when: stamp,
+    };
+
+    let entries = staged_blobs(&repo, root, Store::Write)?;
+    let tree = write_tree(&repo, &entries, "")?;
+
+    // Parented on HEAD when there is one. A repository with no commits yet has none, and a
+    // parentless checkpoint is still a complete snapshot of the tree.
+    let parents: Vec<gix::ObjectId> = repo
+        .head_id()
+        .ok()
+        .map(|head| vec![head.detach()])
+        .unwrap_or_default();
+
+    let signature = gix::actor::Signature {
+        name: CHECKPOINT_AUTHOR_NAME.into(),
+        email: CHECKPOINT_AUTHOR_EMAIL.into(),
+        time: gix::date::Time::now_utc(),
+    };
+    let commit = repo
+        .write_object(gix::objs::Commit {
+            tree,
+            parents: parents.into(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            message: format!("aether1 checkpoint: {why}").into(),
+            extra_headers: vec![],
         })
-    })();
-    let _ = std::fs::remove_file(&index);
-    result.map(Some)
+        .map_err(|e| format!("a checkpoint could not be written: {e}"))?
+        .detach();
+
+    let stamp = stamp();
+    let reference = format!("{REF_PREFIX}/{stamp}");
+    repo.reference(
+        reference.as_str(),
+        commit,
+        gix::refs::transaction::PreviousValue::Any,
+        format!("aether1 checkpoint: {why}"),
+    )
+    .map_err(|e| format!("a checkpoint ref could not be written: {e}"))?;
+
+    Ok(Some(Checkpoint {
+        reference,
+        when: stamp,
+    }))
 }
 
 /// A sortable, readable name: the refs list in order because the names do.
@@ -347,29 +633,50 @@ fn stamp() -> String {
 
 /// Every checkpoint in this workspace, newest first.
 pub fn list(root: &Path) -> Result<Vec<Checkpoint>, String> {
-    if !is_repo(root) {
+    let Ok(repo) = open(root) else {
         return Ok(Vec::new());
-    }
-    let out = git(
-        root,
-        &[
-            "for-each-ref",
-            "--sort=-refname",
-            "--format=%(refname)%09%(creatordate:iso)",
-            REF_PREFIX,
-        ],
-        None,
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|line| {
-            let (reference, when) = line.split_once('\t')?;
-            Some(Checkpoint {
-                reference: reference.to_string(),
-                when: when.to_string(),
-            })
+    };
+    let refs = repo
+        .references()
+        .map_err(|e| format!("this repository's refs cannot be read: {e}"))?;
+    let mut out: Vec<Checkpoint> = refs
+        .prefixed(format!("{REF_PREFIX}/").as_str())
+        .map_err(|e| format!("this project's checkpoints cannot be listed: {e}"))?
+        .filter_map(Result::ok)
+        .map(|mut reference| {
+            let name = reference.name().as_bstr().to_string();
+            // What the operator reads in this column. Driven 2026-12-23 on a machine with
+            // no git: the first cut of the port put the ref's *stamp* here, because that is
+            // what the name carries, and the list came out as a twenty-digit number twice --
+            // where `git for-each-ref --format=%(creatordate:iso)` had given a date. Nothing
+            // in the tests saw it; they assert on the reference. So the time is read off the
+            // commit, as it was before, and the stamp is only the fallback for a ref whose
+            // commit has been garbage-collected out from under it.
+            let when = reference
+                .peel_to_commit()
+                .ok()
+                .and_then(|commit| commit.time().ok())
+                .and_then(readable)
+                .unwrap_or_else(|| {
+                    name.rsplit_once('/')
+                        .map(|(_, s)| s.to_string())
+                        .unwrap_or_default()
+                });
+            Checkpoint {
+                reference: name,
+                when,
+            }
         })
-        .collect())
+        .collect();
+    // Newest first, as `--sort=-refname` gave: the stamp sorts because it was built to.
+    out.sort_by(|a, b| b.reference.cmp(&a.reference));
+    Ok(out)
+}
+
+/// A commit's time as the operator should read it, in their own zone -- the same shape
+/// `git log --date=iso` gives, which is what this column held before the port.
+fn readable(time: gix::date::Time) -> Option<String> {
+    time.format(gix::date::time::format::ISO8601).ok()
 }
 
 /// The newest checkpoint, which is what `revert` uses when it is not told which one.
@@ -384,40 +691,42 @@ pub fn latest(root: &Path) -> Result<Option<Checkpoint>, String> {
 /// lose an afternoon, and the whole point of this module is that there is now exactly one
 /// direction work can go.
 pub fn revert(root: &Path, reference: Option<&str>) -> Result<String, String> {
-    let target = selected(root, reference)?;
+    let looked = preview(root, reference)?;
+    let repo = open(root)?;
+    let held = held_by(&repo, &looked.reference)?;
 
-    // What exists now that the checkpoint did not hold, whether staged or untracked.
-    // Worked out before the restore, and reported rather than removed.
-    let now = git(
-        root,
-        &["ls-files", "--cached", "--others", "--exclude-standard"],
-        None,
-    )?;
-    let then = git(
-        root,
-        &["ls-tree", "-r", "--name-only", &target.reference],
-        None,
-    )?;
-    let held: Vec<&str> = then.lines().collect();
-    let added: Vec<&str> = now
-        .lines()
-        .filter(|path| !held.contains(path))
-        .take(20)
-        .collect();
-
-    git(root, &["checkout", &target.reference, "--", "."], None)?;
+    // Written file by file rather than by `git checkout <ref> -- .`, for the same reason the
+    // rest of this moved: there may be no git here. The operator's index and HEAD are not
+    // touched either way -- a checkpoint is a snapshot to copy back, not a branch to move to.
+    for (path, oid) in &held {
+        let on_disk = root.join(path);
+        if let Some(parent) = on_disk.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("{} could not be made: {e}", parent.display()))?;
+        }
+        let blob = repo
+            .find_object(*oid)
+            .map_err(|e| format!("{path} cannot be read out of the checkpoint: {e}"))?;
+        std::fs::write(&on_disk, &blob.data)
+            .map_err(|e| format!("{} could not be written: {e}", on_disk.display()))?;
+    }
 
     let mut report = format!(
         "Put back to the checkpoint from {} ({}).\n{} file(s) restored.\n",
-        target.when,
-        target.reference,
+        looked.when,
+        looked.reference,
         held.len()
     );
+    let added: Vec<&String> = looked.leave_alone.iter().take(20).collect();
     if !added.is_empty() {
         report.push_str(&format!(
             "\nLeft alone, because the checkpoint predates them -- delete any you do not \
              want:\n  {}\n",
-            added.join("\n  ")
+            added
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join("\n  ")
         ));
     }
     Ok(report)
@@ -470,8 +779,138 @@ mod tests {
         );
     }
 
-    /// Before this, both of these were one answer -- `is_repo` said false -- so an operator
-    /// without git saw "not a git repository" about a folder that plainly was one.
+    /// The column the operator actually reads. The port broke this and every test stayed
+    /// green, because they all assert on the *reference*: the list came out as the ref's
+    /// twenty-digit stamp twice over, where it had been a date. Found by running the real
+    /// binary, 2026-12-23.
+    #[test]
+    fn the_checkpoint_list_shows_a_date_and_not_a_ref_stamp() {
+        let dir = repo("readable");
+        let made = take(&dir, "test").unwrap().expect("a checkpoint");
+        let listed = list(&dir).unwrap();
+        let only = listed.first().expect("the checkpoint is listed");
+
+        assert_eq!(only.reference, made.reference);
+        assert!(
+            only.when.starts_with("20") && only.when.contains(':'),
+            "the operator reads this column, so it has to be a time: {:?}",
+            only.when
+        );
+        assert!(
+            !only.when.contains(&made.reference),
+            "the ref's stamp is not a date: {:?}",
+            only.when
+        );
+    }
+
+    /// A file the checkpoint held and the agent deleted is the case the whole module exists
+    /// for, and the one a restore that only overwrites would quietly miss.
+    #[test]
+    fn a_deleted_file_comes_back() {
+        let dir = repo("deleted");
+        std::fs::write(dir.join("untracked.txt"), "never committed\n").unwrap();
+        take(&dir, "test").unwrap().expect("a checkpoint");
+
+        std::fs::remove_file(dir.join("kept.txt")).unwrap();
+        std::fs::remove_file(dir.join("untracked.txt")).unwrap();
+        revert(&dir, None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kept.txt")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("untracked.txt")).unwrap(),
+            "never committed\n",
+            "a file git was not tracking is exactly the work with nowhere else to come from"
+        );
+    }
+
+    /// A new folder full of new files is the ordinary shape of work in flight, and the
+    /// gitignore-aware walk this now uses reports an untracked *directory* by default
+    /// rather than the files in it -- so the first thing to check about the port is that a
+    /// checkpoint is not quietly missing everything written since the last commit.
+    #[test]
+    fn a_checkpoint_holds_files_inside_a_folder_that_is_new() {
+        let dir = repo("nested");
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::write(dir.join("src/deep/new.txt"), "written since the commit\n").unwrap();
+        std::fs::write(dir.join("src/top.txt"), "also new\n").unwrap();
+
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+        let listed = git(
+            &dir,
+            &["ls-tree", "-r", "--name-only", &made.reference],
+            None,
+        )
+        .expect("the checkpoint tree can be read back");
+        let listed: Vec<&str> = listed.lines().collect();
+
+        assert!(
+            listed.contains(&"src/deep/new.txt"),
+            "a file two folders down must be in the snapshot, got {listed:?}"
+        );
+        assert!(listed.contains(&"src/top.txt"), "got {listed:?}");
+        assert!(listed.contains(&"kept.txt"), "got {listed:?}");
+    }
+
+    /// The other half of that walk: what the operator ignores stays out. A checkpoint that
+    /// swept `target/` in would be gigabytes, and restoring it would overwrite a build.
+    #[test]
+    fn a_checkpoint_leaves_out_what_the_operator_ignores() {
+        let dir = repo("ignored");
+        std::fs::write(dir.join(".gitignore"), "build/\n*.log\n").unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out.bin"), "artifact\n").unwrap();
+        std::fs::write(dir.join("noise.log"), "noise\n").unwrap();
+        std::fs::write(dir.join("real.txt"), "work\n").unwrap();
+
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+        let listed = git(
+            &dir,
+            &["ls-tree", "-r", "--name-only", &made.reference],
+            None,
+        )
+        .unwrap();
+        let listed: Vec<&str> = listed.lines().collect();
+
+        assert!(listed.contains(&"real.txt"), "got {listed:?}");
+        assert!(listed.contains(&".gitignore"), "got {listed:?}");
+        assert!(
+            !listed.iter().any(|p| p.starts_with("build/")),
+            "an ignored folder must stay out of a checkpoint, got {listed:?}"
+        );
+        assert!(!listed.contains(&"noise.log"), "got {listed:?}");
+    }
+
+    /// Git sorts tree entries by name with a directory comparing as though it ended in
+    /// `/`. These trees are written here rather than by a library, so the thing that
+    /// proves the ordering is git's own checker.
+    #[test]
+    fn git_itself_finds_nothing_wrong_with_what_was_written() {
+        let dir = repo("fsck");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        // Names chosen so that the file/folder order is wrong under a plain byte sort:
+        // "src" < "src.rs" by bytes, "src/" > "src.rs" with the slash.
+        std::fs::write(dir.join("src.rs"), "a\n").unwrap();
+        std::fs::write(dir.join("src/b.rs"), "b\n").unwrap();
+        take(&dir, "test").unwrap().expect("a checkpoint");
+
+        let report = git(&dir, &["fsck", "--strict", "--no-progress"], None)
+            .expect("git fsck runs over the objects gix wrote");
+        assert!(
+            !report.contains("Sorted") && !report.to_lowercase().contains("error"),
+            "git fsck complained about objects written without git: {report}"
+        );
+    }
+
+    /// A folder that is not a repository is the only thing left that stops a checkpoint,
+    /// and it says so with the command that fixes it. Git's absence no longer appears here
+    /// at all, because it no longer stops anything.
     #[test]
     fn a_folder_that_is_not_a_repository_says_which_of_the_two_it_is() {
         let plain = std::env::temp_dir().join(format!(
@@ -484,15 +923,13 @@ mod tests {
 
         assert_eq!(readiness(&plain), Readiness::NotARepo);
         let said = readiness(&plain).why_not().expect("a reason to show");
+        // This machine has git, so the advice is the command, and the install link would
+        // only be noise. On a machine without it the other arm names the link instead.
         assert!(said.contains("git init"), "{said}");
-        assert!(!said.contains("not installed"), "{said}");
+        assert!(!said.contains(WHERE_GIT_COMES_FROM), "{said}");
 
         assert_eq!(readiness(&repo("ready")), Readiness::Ready);
         assert!(readiness(&repo("ready2")).why_not().is_none());
-
-        // The reason an operator with no git gets, with somewhere to go about it.
-        let missing = Readiness::NoGit.why_not().unwrap();
-        assert!(missing.contains(WHERE_GIT_COMES_FROM), "{missing}");
     }
 
     /// The whole promise, in one test: uncommitted work, a model that ruins it in every way

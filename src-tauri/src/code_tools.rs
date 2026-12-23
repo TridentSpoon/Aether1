@@ -287,24 +287,41 @@ fn checkpoint_if_due(db: &MemoryDb) {
     // the operator can look, and Activity is where this panel's other actions already go.
     match crate::code_checkpoint::take(&root, "before AETHER CODE changed anything") {
         Ok(Some(_)) => {}
-        Ok(None) | Err(_) => {
+        Ok(None) => {
             let why = crate::code_checkpoint::readiness(&root)
                 .why_not()
                 .unwrap_or_else(|| {
-                    "git is here and this is a repository, but the checkpoint could not be \
-                     taken, so there is no way back from this change."
+                    "this is a repository, but the checkpoint could not be taken, so there \
+                     is no way back from this change."
                         .to_string()
                 });
-            let _ = db.log_action(
-                "code.checkpoint_missing",
-                &serde_json::json!({ "why": why }),
-                false,
-                crate::llm::ActionStatus::Failed,
-                None,
-                None,
+            log_missing_checkpoint(db, &why);
+        }
+        // Carried through rather than re-derived: since checkpoints stopped shelling out to
+        // git, a failure here is a specific one -- an unreadable file, a full disk, an
+        // object store that cannot be written -- and the operator can act on which.
+        Err(e) => {
+            let why = format!(
+                "no checkpoint was taken before this change, so there is no way back from \
+                 it: {e}"
             );
+            log_missing_checkpoint(db, &why);
         }
     }
+}
+
+/// Puts a missing way back where the operator can see it. Activity is where this panel's
+/// other actions already go, and an empty checkpoint list is indistinguishable from a
+/// project that has simply not needed one yet.
+fn log_missing_checkpoint(db: &crate::llm::MemoryDb, why: &str) {
+    let _ = db.log_action(
+        "code.checkpoint_missing",
+        &serde_json::json!({ "why": why }),
+        false,
+        crate::llm::ActionStatus::Failed,
+        None,
+        None,
+    );
 }
 
 /// Hands a call to one of the companion's own read-only tools.
