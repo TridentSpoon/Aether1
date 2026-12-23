@@ -1674,6 +1674,7 @@ const PANE_SETTINGS: &[&str] = &[
     "quiet_hours_enabled",
     "quiet_hours_end",
     "quiet_hours_start",
+    "review_rounds",
     "stt_language",
     "stt_model_path",
     "tools_enabled",
@@ -4033,6 +4034,20 @@ pub fn code_engine_run(
     // the status is non-zero, because what the engine said before it gave up is the most
     // useful thing on the screen.
     let text = done.output.trim().to_string();
+    // An engine that exits having printed nothing on either pipe is a real ending and used
+    // to be stored as an empty reply: the operator came back to a transcript ending in a
+    // blank bubble, with the exit code only on the unattended board and nothing joining the
+    // two. Driven while building the review loop, where it is worse -- a loop puts one blank
+    // between every round. What is known is said instead, which is all that was ever
+    // available here.
+    let text = if text.is_empty() {
+        match done.status {
+            0 => "The engine finished without saying anything.".to_string(),
+            status => format!("The engine stopped with exit {status} and said nothing."),
+        }
+    } else {
+        text
+    };
     let _ = engine.db().add_message(&task.session(), "user", prompt);
     let _ = engine.db().add_message(&task.session(), "agent", &text);
 
@@ -4238,6 +4253,29 @@ impl crate::code_unattended::Crew for EngineCrew {
         let said: llm::Sink = &mut nowhere;
         code_engine_run(&self.engine, prompt, Some(task), said).map(|reply| reply.status)
     }
+
+    fn review(
+        &self,
+        task: &str,
+        since: Option<&str>,
+    ) -> Result<crate::code_review::Review, String> {
+        let task = crate::code_tasks::resolve(self.engine.db(), Some(task))?;
+        crate::code_review::review_task(self.engine.db(), &task, since)
+    }
+}
+
+/// Marks what a piece of work has changed, now, because the operator asked.
+///
+/// The same pass the unattended loop runs after a job, reachable without queueing anything:
+/// Titus's workflow starts with a person typing "review loop" at work that is already done,
+/// and a loop that can only be entered by setting something going unattended would not meet
+/// that. Nothing is sent back from here -- this answers, and the operator decides.
+pub fn code_review_now(
+    engine: &LlmEngine,
+    task: Option<&str>,
+) -> Result<crate::code_review::Review, String> {
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    crate::code_review::review_task(engine.db(), &task, None)
 }
 
 /// What is waiting and what has run, with anything an earlier process left behind put right.

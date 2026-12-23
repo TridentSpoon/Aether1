@@ -267,6 +267,69 @@ pub fn latest(root: &Path) -> Result<Option<Checkpoint>, String> {
     Ok(list(root)?.into_iter().next())
 }
 
+/// Which files have changed since a checkpoint, by path, relative to the workspace root.
+///
+/// Here rather than in `code_review` because this is the one module that runs `git`: a
+/// second place shelling out to it is a second place to get the argument handling wrong, and
+/// the rule that nothing the model wrote is ever passed as a flag is easier to keep in one
+/// file than in two. Untracked files are included -- a job whose whole output is a new file
+/// would otherwise be read as having done nothing at all.
+///
+/// The reference is resolved through `selected`, so an unknown one is an error here rather
+/// than an argument handed to git.
+pub fn changed_files(root: &Path, reference: &str) -> Result<Vec<String>, String> {
+    let target = selected(root, Some(reference))?;
+    let tracked = git(
+        root,
+        &["diff", "--name-only", &target.reference, "--"],
+        None,
+    )?;
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard"], None)?;
+    let mut files: Vec<String> = tracked
+        .lines()
+        .chain(untracked.lines())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// What changed in one file since a checkpoint, as a unified diff.
+///
+/// `--` before the path, so a file whose name begins with a dash is a file and not a flag.
+/// A path that has not changed produces an empty string rather than an error, which is the
+/// honest answer about it.
+pub fn diff_of(root: &Path, reference: &str, path: &str) -> Result<String, String> {
+    let target = selected(root, Some(reference))?;
+    let changed = git(
+        root,
+        &["diff", "--no-color", &target.reference, "--", path],
+        None,
+    )?;
+    if !changed.trim().is_empty() {
+        return Ok(changed);
+    }
+    // Nothing in the diff means either nothing changed or the file is untracked, and those
+    // are different answers. `--no-index` reads an untracked file against nothing, and it
+    // *exits non-zero whenever it finds a difference* -- which here is the ordinary case --
+    // so its output is taken rather than its status. Everything else about the call is the
+    // same, including that the path is behind `--`.
+    if !root.join(path).is_file() {
+        return Ok(String::new());
+    }
+    let mut cmd = crate::paths::quiet_command("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(["diff", "--no-color", "--no-index", "--", "/dev/null", path]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Puts the working tree back to a checkpoint, additively: everything the checkpoint held is
 /// written back, and anything created since is left where it is and named in the report.
 ///
