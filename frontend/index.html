@@ -788,6 +788,10 @@
                     <!-- The foreman: a goal becomes a list of jobs, and nothing reaches the
                          board until the operator says so. See src-tauri/src/code_foreman.rs. -->
                     <button type="button" id="btn-code-plan" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Break a goal into pieces of work">plan</button>
+                    <!-- Unattended work: what is waiting to run on its own and what already
+                         ran. There is no "running" row, on purpose -- see
+                         src-tauri/src/code_unattended.rs. -->
+                    <button type="button" id="btn-code-unattended" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Set pieces of work going on their own, and see what has run">on its own</button>
                     <button type="button" id="btn-code-chat-clear" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Forget what was said in this task; the task itself stays in the list">clear this task</button>
                 </div>
                 <!-- A new project in ~/Projects, the operator's chosen place for them, made the
@@ -802,6 +806,8 @@
                 <!-- Drawn by loadCodePlan. The jobs a model wrote: read, edited and kept or
                      dropped by the operator before any of them becomes a task. -->
                 <div id="code-plan-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodeUnattended. -->
+                <div id="code-unattended-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <!-- What this task is for, when the foreman wrote it down rather than the
                      operator. Shown rather than typed into the box: words nobody said should
                      not sit in the composer as though they had been. Drawn by paintCodeTaskBrief. -->
@@ -2975,6 +2981,31 @@
                         <input id="setting-sfx" type="checkbox" checked class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
                         <label for="setting-sfx" class="text-xs font-mono text-slate-300">Interface sound effects (clicks, alerts)</label>
                     </div>
+
+                    <!-- The soundtrack. Off until asked for: a desktop program that starts
+                         playing music the first time it is opened is one somebody closes.
+                         See js/soundtrack.js for why a mode's music is text and not a file. -->
+                    <div class="flex items-center gap-2">
+                        <input id="setting-soundtrack" type="checkbox" class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
+                        <label for="setting-soundtrack" class="text-xs font-mono text-slate-300">Soundtrack: let the mode play its own music</label>
+                    </div>
+                    <div class="space-y-1 pl-6">
+                        <label for="setting-soundtrack-volume" class="text-[10px] font-mono text-cyan-300 block">SOUNDTRACK VOLUME</label>
+                        <input id="setting-soundtrack-volume" type="range" min="0" max="100" step="1" value="50" class="w-full">
+                        <p id="setting-soundtrack-note" class="text-[10px] font-mono text-slate-400 leading-snug">
+                            Each mode has its own score, a few hundred bytes of text in
+                            <span class="text-cyan-300">frontend/soundtrack/</span>, played here rather than
+                            recorded. It rises and falls with what the machine is doing.
+                        </p>
+                    </div>
+
+                    <!-- What the companion has written, when she has written anything.
+                         Hidden until there is something in it rather than shown empty:
+                         compose_song is a tool she may never be asked to use. -->
+                    <div id="setting-songs-wrap" class="space-y-1 pl-6 hidden">
+                        <label class="text-[10px] font-mono text-cyan-300 block">WHAT AURORA HAS WRITTEN</label>
+                        <div id="setting-songs" class="space-y-1"></div>
+                    </div>
                         </div>
                     </details>
 
@@ -4118,6 +4149,9 @@
     <script src="js/hologram/avatar-loader.js?v=1"></script>
     <script src="js/hologram/animate.js?v=41"></script>
     <script src="js/voice.js?v=20"></script>
+    <!-- The soundtrack. A plain script that imports the engine only once the
+         setting is on, so an install with it off fetches none of it. -->
+    <script src="js/soundtrack.js?v=1"></script>
     <script src="js/notes-graph.js?v=1"></script>
     <script src="vendor/xterm/xterm.js?v=1"></script>
     <script src="vendor/xterm/addon-fit.js?v=1"></script>

@@ -40,6 +40,8 @@ mod code_scratch;
 mod code_setup;
 mod code_tasks;
 mod code_tools;
+mod code_unattended;
+mod code_vault;
 mod code_workspace;
 mod commands;
 mod connectors;
@@ -2102,6 +2104,53 @@ fn code_task_pin_rust(
 #[tauri::command(async)]
 fn code_task_delete_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
     commands::code_task_delete(&engine, &id)
+}
+
+/// The desktop app's crew for unattended work.
+///
+/// An app handle rather than an `Arc<LlmEngine>`, because the engine is Tauri-managed state
+/// and what `state()` hands back is borrowed from the handle. That is the whole reason
+/// `Crew` lends its database instead of returning one. See `code_unattended`.
+struct AppCrew {
+    app: tauri::AppHandle,
+}
+
+impl code_unattended::Crew for AppCrew {
+    fn with_db(&self, hand: &mut dyn FnMut(&llm::MemoryDb)) {
+        let engine = self.app.state::<LlmEngine>();
+        hand(engine.db());
+    }
+
+    fn work(&self, task: &str, prompt: &str) -> Result<i32, String> {
+        let engine = self.app.state::<LlmEngine>();
+        let mut nowhere = |_line: &str| {};
+        commands::code_engine_run(&engine, prompt, Some(task), &mut nowhere)
+            .map(|reply| reply.status)
+    }
+}
+
+/// What is waiting to run on its own, and what has already run.
+#[tauri::command(async)]
+fn code_unattended_rust(engine: tauri::State<LlmEngine>) -> code_unattended::Board {
+    commands::code_unattended_board(&engine)
+}
+
+/// Sets pieces of work going on their own, one after another.
+#[tauri::command(async)]
+fn code_unattended_start_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    tasks: Vec<String>,
+) -> Result<code_unattended::Board, String> {
+    let board = commands::code_unattended_queue(&engine, &tasks)?;
+    code_unattended::go(AppCrew { app });
+    Ok(board)
+}
+
+/// Takes everything off the queue. Anything already going finishes.
+#[tauri::command(async)]
+fn code_unattended_stop_rust(engine: tauri::State<LlmEngine>) -> Result<usize, String> {
+    commands::code_unattended_stop(&engine)
 }
 
 /// Breaks a goal into jobs and shows them. Creates nothing. See `code_foreman`.
@@ -4204,6 +4253,10 @@ fn open_llm_engine() -> LlmEngine {
             // different answer -- build and test tools, confined to one project folder,
             // and inert until the operator turns the `run` permission on.
             code_workspace::seed_starter_allowlist(&db);
+            // And the skill that ships with the program, copied into the operator's
+            // skills folder once so that `compose_song` has the language to hand. See
+            // tools::skills::seed_bundled for why it is copied rather than read in place.
+            tools::skills::seed_bundled(&db);
             // Any provider key still sitting in the settings table as plain text moves
             // into the system credential store here, once, rather than on the day its
             // owner happens to press Save in Settings again -- which for a key typed in
@@ -4482,6 +4535,9 @@ fn main() {
             code_task_brief_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_unattended_rust,
+            code_unattended_start_rust,
+            code_unattended_stop_rust,
             code_plan_rust,
             code_plan_mint_rust,
             code_scratch_list_rust,

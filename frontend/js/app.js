@@ -2343,6 +2343,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.loaded) renderHubChips();
 
         const cpuPct = data.cpu ? data.cpu.total_percent : 0;
+        /* The soundtrack's intensity is this machine's load. Every other app that embeds a
+           music engine has to invent that number out of its own state; this one is already
+           reading it for the meter two lines down. */
+        window.Aether1Soundtrack?.setLoad(cpuPct);
         setChinStat(elCpuCell, elCpuVal, elCpuMeter, `${cpuPct}%`, cpuPct, loadLevel(cpuPct),
             `Processor load: ${cpuPct}%`);
 
@@ -4240,6 +4244,10 @@ document.addEventListener('DOMContentLoaded', () => {
         supersedeSpeech();
 
         isWaitingForResponse = true;
+        /* The soundtrack lifts while she is working, even on a cloud model that costs this
+           machine no load at all -- the question "is it doing something?" is the one the
+           music is answering. */
+        window.Aether1Soundtrack?.setAnswering(true);
         setAvatarState('THINKING');
         if (voiceEngine.onStateChange) voiceEngine.onStateChange('THINKING');
 
@@ -4432,6 +4440,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // transport -- leaves the counter running. This is the backstop.
             stopWaiting();
             isWaitingForResponse = false;
+            window.Aether1Soundtrack?.setAnswering(false);
         }
     }
 
@@ -6719,6 +6728,139 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         panel.appendChild(make);
     }
+
+    /* Unattended work, as the operator meets it when they come back.
+
+       There is no "running" line anywhere in here, and that is the design rather than an
+       omission: a run only ever says when it started and, once it is over, how it ended. A
+       run AETHER1 was killed in the middle of says so in those words, with the time it was
+       noticed rather than an ending nobody saw. See src-tauri/src/code_unattended.rs. */
+    function codeRunSays(run) {
+        const started = new Date(run.started_at * 1000).toLocaleString();
+        if (!run.ended) return `started ${started} — going now`;
+        if (run.ended.how === 'unknown') {
+            const seen = new Date((run.ended_at || 0) * 1000).toLocaleString();
+            return `started ${started} — Aurora1 stopped while this was going; gone by ${seen}`;
+        }
+        if (run.ended.how === 'failed') return `started ${started} — did not run: ${run.ended.why}`;
+        return run.ended.status === 0
+            ? `started ${started} — finished`
+            : `started ${started} — finished, exit ${run.ended.status}`;
+    }
+
+    /* While the panel is open and something is still in flight, it has to come back and ask:
+       the work finishes in a worker thread with nothing to push the news, so without this the
+       board keeps saying "going now" long after the result was written, until the operator
+       closes and reopens it. Found by Codex on #376. One timer only, cancelled the moment
+       nothing is in flight, so an idle panel is not polling. */
+    let codeUnattendedTimer = null;
+
+    function codeUnattendedWatch(board) {
+        if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) return;
+        const inFlight = (board.queue || []).length > 0
+            || (board.runs || []).some(run => !run.ended);
+        if (!inFlight) return;
+        codeUnattendedTimer = setTimeout(() => loadCodeUnattended(), 4000);
+    }
+
+    async function loadCodeUnattended() {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) {
+            if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+            return;
+        }
+        let board;
+        try {
+            board = IS_TAURI
+                ? await tauriInvoke('code_unattended_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/unattended');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read what has run');
+            return;
+        }
+        panel.innerHTML = '';
+        codeUnattendedWatch(board);
+
+        const start = document.createElement('button');
+        start.type = 'button';
+        start.className = 'cyber-btn px-2 py-1 text-xs rounded';
+        start.textContent = 'Set this task going on its own';
+        start.addEventListener('click', async () => {
+            if (!codeTaskId) return;
+            try {
+                if (IS_TAURI) await tauriInvoke('code_unattended_start_rust', { tasks: [codeTaskId] });
+                else {
+                    const response = await apiFetch('/api/code/unattended/start', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tasks: [codeTaskId] }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                const said = document.createElement('div');
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be set going');
+                panel.appendChild(said);
+                return;
+            }
+            loadCodeUnattended();
+        });
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        head.appendChild(start);
+        if (board.queue && board.queue.length) {
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'text-slate-500 hover:text-amber-300';
+            stop.textContent = 'stop after this one';
+            stop.title = 'Takes everything off the queue. Anything already going finishes.';
+            stop.addEventListener('click', async () => {
+                try {
+                    if (IS_TAURI) await tauriInvoke('code_unattended_stop_rust');
+                    else await apiFetch('/api/code/unattended/stop', { method: 'POST' });
+                } catch (err) { /* reported by the reload below */ }
+                loadCodeUnattended();
+            });
+            head.appendChild(stop);
+        }
+        panel.appendChild(head);
+
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        waiting.textContent = (board.queue && board.queue.length)
+            ? `${board.queue.length} waiting`
+            : 'Nothing is waiting.';
+        panel.appendChild(waiting);
+
+        const runs = (board.runs || []).slice().reverse();
+        if (!runs.length) {
+            const none = document.createElement('div');
+            none.className = 'py-1 text-slate-500';
+            none.textContent = 'Nothing has run on its own yet. A task needs a brief, or one question asked in it, before it can be set going.';
+            panel.appendChild(none);
+            return;
+        }
+        for (const run of runs) {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10 font-mono';
+            row.textContent = `${run.title || run.task} — ${codeRunSays(run)}`;
+            panel.appendChild(row);
+        }
+    }
+
+    document.getElementById('btn-code-unattended')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeUnattended();
+    });
 
     document.getElementById('btn-code-plan')?.addEventListener('click', () => {
         const panel = document.getElementById('code-plan-panel');
@@ -17056,6 +17198,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // allowed to change -- since before anything read it: the HUD beeped either
             // way. Now the saved value reaches the engine that does the beeping.
             applySfx(s.enable_sfx !== false);
+            /* The soundtrack. Off unless it has been asked for, so an untouched install is
+               silent; the volume is a part of one here and a percentage in the control. */
+            applySoundtrack(s.soundtrack_enabled === true,
+                typeof s.soundtrack_volume === 'number' ? s.soundtrack_volume : 0.5);
             // Likewise color_theme: set_aether_setting has been able to write it all
             // along, and the HUD only ever read the browser's own copy, so asking the
             // companion to change its colours changed nothing anyone could see.
@@ -17256,6 +17402,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .split(',').map(p => p.trim()).filter(Boolean),
                 auto_speak: document.getElementById('setting-autospeak').checked,
                 enable_sfx: document.getElementById('setting-sfx')?.checked !== false,
+                soundtrack_enabled: document.getElementById('setting-soundtrack')?.checked === true,
+                soundtrack_volume:
+                    Number(document.getElementById('setting-soundtrack-volume')?.value ?? 50) / 100,
                 // The theme lives in the browser's own storage, which is where it has to
                 // live for the page to paint before any request completes. Saved here as
                 // well so the two agree -- otherwise the companion's own writes to it are
@@ -19335,6 +19484,107 @@ document.addEventListener('DOMContentLoaded', () => {
         if (box) box.checked = on;
     }
 
+    /* The soundtrack switch and its volume, kept in step the same way the SFX switch is:
+       the controls, the saved setting and the thing making the sound are one state, not
+       three. js/soundtrack.js does the work; this is only the wiring. */
+    function applySoundtrack(on, volume) {
+        const box = document.getElementById('setting-soundtrack');
+        if (box) box.checked = on;
+        const slider = document.getElementById('setting-soundtrack-volume');
+        if (slider && typeof volume === 'number') slider.value = String(Math.round(volume * 100));
+        window.Aether1Soundtrack?.configure({
+            enabled: on,
+            volume: typeof volume === 'number'
+                ? volume
+                : Number(slider?.value ?? 50) / 100
+        });
+    }
+
+    /* What the soundtrack is actually doing, under its volume slider, refreshed only while
+       that part of Settings is on screen.
+       It says the sound and not the switch on purpose. "Playing" is a claim about what was
+       started; every way this can go quiet -- the content security policy refusing the
+       engine inside the audio worklet, a browser that has had no click yet, a volume at
+       zero -- leaves the switch on and the pane would otherwise say everything is fine.
+       The level comes off the engine's own analyser, so the line is reporting sound. */
+    const SOUNDTRACK_NOTE = 'Each mode has its own score, a few hundred bytes of text in '
+        + 'frontend/soundtrack/, played here rather than recorded. It rises and falls with '
+        + 'what the machine is doing.';
+    function describeSoundtrack() {
+        const note = document.getElementById('setting-soundtrack-note');
+        if (!note || note.offsetParent === null) return;
+        const state = window.Aether1Soundtrack?.state();
+        if (!state || !state.enabled) { note.textContent = SOUNDTRACK_NOTE; return; }
+        if (state.failure) {
+            note.textContent = `The soundtrack could not start: ${state.failure}`;
+            return;
+        }
+        if (state.waitingForGesture) {
+            note.textContent = 'Loaded and waiting for a click: a browser will not start '
+                + 'audio until the page has been touched.';
+            return;
+        }
+        if (!state.playing) { note.textContent = 'Starting\u2026'; return; }
+        const heard = state.level > 0.002 ? '' : ' \u2014 but nothing is coming out of it';
+        note.textContent = `Playing ${state.mode}, intensity `
+            + `${Math.round(state.intensity * 100)}% at ${Math.round(state.load * 100)}% `
+            + `processor load${heard}.`;
+    }
+    setInterval(describeSoundtrack, 1000);
+
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 
@@ -19890,6 +20140,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('setting-sfx')?.addEventListener('change', (e) => {
         applySfx(e.target.checked);
+    });
+
+    /* Both take effect as they are moved rather than on Save: music you cannot hear while
+       choosing its volume is a control you have to guess at. Save still writes them. */
+    document.getElementById('setting-soundtrack')?.addEventListener('change', (e) => {
+        applySoundtrack(e.target.checked);
+    });
+    document.getElementById('setting-soundtrack-volume')?.addEventListener('input', (e) => {
+        window.Aether1Soundtrack?.configure({ volume: Number(e.target.value) / 100 });
     });
 
     document.querySelectorAll('.quick-chip').forEach(chip => {
