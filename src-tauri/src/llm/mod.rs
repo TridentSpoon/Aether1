@@ -1823,6 +1823,12 @@ impl LlmEngine {
     ) -> Result<String, String> {
         let provider = Provider::from_key(provider_key);
 
+        /* The key here came straight from the pane, before any Save, so it has never been
+        through `secrets::load` and the scrub would not know it. A probe is also the most
+        likely moment for a gateway to echo a key back: it is what the operator presses
+        *because* something is wrong with the address or the key. */
+        crate::secrets::remember(api_key);
+
         if provider == Provider::Offline {
             return Ok(
                 "Offline mode needs no connection -- it never leaves this machine.".to_string(),

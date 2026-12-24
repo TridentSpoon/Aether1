@@ -483,6 +483,15 @@ jobs:
       - name: Check every stored secret's name is declared
         run: ./scripts/check_secret_names.sh
 
+      # The other half of the same question. Knowing which rows are secret keeps a key out
+      # of what AETHER1 *hands out*; it does nothing about a key arriving back from
+      # somewhere else. A gateway that quotes the request it refused puts the operator's
+      # own key in a 400 body, which `llm::providers::checked` passes through to the chat,
+      # the log and the messages table on purpose, because that body is the only useful
+      # thing a failed turn carries. So the funnel scrubs by value before any of that.
+      - name: Check provider refusals are scrubbed at the funnel
+        run: ./scripts/check_error_body_scrubbed.sh
+
       # A document read in part has to stay a document read in part. The marker that says so
       # is written by tools::partial_line and found again in action_log by
       # MemoryDb::partial_reads_in, which is a string agreement across two files: a tool that

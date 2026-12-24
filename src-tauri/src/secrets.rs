@@ -123,9 +123,85 @@ fn from_keychain(name: &str) -> Option<String> {
 /// for good.
 pub fn load(db: &MemoryDb, name: &str) -> String {
     if let Some(secret) = from_keychain(name) {
+        remember(&secret);
         return secret;
     }
-    db.get_setting_string(name, "")
+    let secret = db.get_setting_string(name, "");
+    remember(&secret);
+    secret
+}
+
+/// What a scrubbed secret reads as. Not [`SAVED`]: that one means "a key is set and you may
+/// not see it", which is a true thing to say about a settings box and a misleading thing to
+/// say in the middle of a provider's refusal, where the operator needs to know that
+/// something was taken out of what they are reading.
+pub const SCRUBBED: &str = "[key removed by AETHER1]";
+
+/// The shortest value worth remembering. A two-character key is not a key, and scrubbing
+/// one would black out every ordinary word that happens to contain it.
+const MIN_SCRUB_LEN: usize = 8;
+
+/// Every secret value this process has read, for [`scrub`] to find again in text going out.
+///
+/// Values rather than names. The names are already declared once in [`is_secret_name`], and
+/// that declaration is the right shape for a *reader* deciding what to withhold. It is the
+/// wrong shape for text arriving from somewhere else: a provider echoing a key back does
+/// not label it, and nothing downstream can tell `sk-ant-api03-...` from any other word.
+/// What AETHER1 has that a pattern-matcher does not is the value itself, so the check here
+/// is equality, not a guess at what a key looks like.
+static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Treats `value` as a secret of this machine's from now on, so [`scrub`] takes it out of
+/// anything shown, logged or stored.
+///
+/// [`load`] calls this for everything it reads, which covers every provider key, the
+/// gateway key and the vault seal key on their way to a request. A key handed straight from
+/// the page to a connectivity probe never passes through `load`, so `test_connection`
+/// remembers its own; so does [`store`], for the save that precedes the first read.
+pub fn remember(value: &str) {
+    let value = value.trim();
+    if value.len() < MIN_SCRUB_LEN || is_sentinel(value) {
+        return;
+    }
+    let Ok(mut seen) = SEEN.lock() else {
+        return;
+    };
+    if !seen.iter().any(|known| known == value) {
+        seen.push(value.to_string());
+    }
+}
+
+/// `text` with every secret this machine holds replaced by [`SCRUBBED`].
+///
+/// Longest first, because one key can be a prefix of another -- a gateway key pasted twice
+/// with a suffix added, say -- and replacing the short one first would leave the tail of
+/// the long one in the clear.
+///
+/// Everything else in `text` survives on purpose. A provider's refusal is the most useful
+/// thing a failed turn carries, which is why `providers::checked` passes the body through
+/// rather than paraphrasing it; a request id, a model name and the sentence saying what was
+/// wrong are all still there afterwards.
+pub fn scrub(text: &str) -> String {
+    let Ok(seen) = SEEN.lock() else {
+        return text.to_string();
+    };
+    let mut values: Vec<&String> = seen.iter().collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let mut out = text.to_string();
+    for value in values {
+        if out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), SCRUBBED);
+        }
+    }
+    out
+}
+
+/// Empties the remembered set, so one test's key cannot scrub another's text.
+#[cfg(test)]
+pub fn forget_all_for_test() {
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.clear();
+    }
 }
 
 /// Writes one secret, and says where it landed.
@@ -138,6 +214,7 @@ pub fn store(db: &MemoryDb, name: &str, secret: &str) -> Storage {
         clear(db, name);
         return Storage::None;
     }
+    remember(secret);
     if let Some(entry) = entry(name) {
         if entry.set_password(secret).is_ok() {
             let _ = db.delete_setting(name);
@@ -256,5 +333,73 @@ pub fn migrate(db: &MemoryDb) {
             continue;
         }
         store(db, &name, &secret);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Driven first at `0aa6825` against the real binary with a stand-in gateway: a 400
+    /// whose body quoted `Authorization: Bearer <key>` put the operator's key in the chat
+    /// reply, in `[AETHER1] LLM Engine Error` on stderr, and in a `messages` row -- and
+    /// from there into the body of every following request, including the one sent after
+    /// the gateway URL and key were changed to a different service.
+    #[test]
+    fn a_provider_echoing_a_key_back_does_not_get_it_shown() {
+        forget_all_for_test();
+        remember("sk-ant-api03-TRIDENTSECRET9f2b7c1d4e");
+        let echoed = "http status: 400 -- {\"error\": {\"message\": \"upstream rejected GET \
+                      /v1/chat/completions?key=sk-ant-api03-TRIDENTSECRET9f2b7c1d4e (headers: \
+                      {'Authorization': 'Bearer sk-ant-api03-TRIDENTSECRET9f2b7c1d4e'})\", \
+                      \"request_id\": \"req_abc123\"}}";
+        let safe = scrub(echoed);
+        assert!(
+            !safe.contains("TRIDENTSECRET"),
+            "the key survived the scrub: {safe}"
+        );
+        assert_eq!(
+            safe.matches(SCRUBBED).count(),
+            2,
+            "both copies should be replaced, not just the first: {safe}"
+        );
+        // The refusal is still worth reading afterwards -- that is the whole reason
+        // `providers::checked` passes a body through rather than paraphrasing it.
+        assert!(safe.contains("400"), "the status went with it: {safe}");
+        assert!(
+            safe.contains("req_abc123"),
+            "the request id is what an operator quotes to support: {safe}"
+        );
+    }
+
+    /// One key being a prefix of another is not unusual: the same key pasted into the
+    /// gateway box with a suffix, or a project-scoped key derived from an account one.
+    /// Replacing the short one first would leave the tail of the long one in the clear.
+    #[test]
+    fn the_longer_of_two_overlapping_keys_is_replaced_whole() {
+        forget_all_for_test();
+        remember("sk-abcdefgh");
+        remember("sk-abcdefgh-project-42");
+        let safe = scrub("refused: sk-abcdefgh-project-42");
+        assert!(
+            !safe.contains("project-42"),
+            "the tail of the longer key stayed readable: {safe}"
+        );
+    }
+
+    /// A short value is not a key, and scrubbing one would black out ordinary words. The
+    /// sentinel is not a key either -- it is what the page is *given* in place of one, and
+    /// an operator who presses Save without touching the box sends it straight back.
+    #[test]
+    fn a_short_value_and_the_sentinel_are_not_remembered() {
+        forget_all_for_test();
+        remember("abc");
+        remember(SAVED);
+        let text = format!("the model said abc, and the box shows {SAVED}");
+        assert_eq!(
+            scrub(&text),
+            text,
+            "something that is not a key was scrubbed"
+        );
     }
 }

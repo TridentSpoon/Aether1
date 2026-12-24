@@ -296,16 +296,32 @@ fn checked(
     provider: Provider,
     response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let mut response = response.map_err(|e| e.to_string())?;
+    /* A transport error carries the address it failed to reach, and Gemini's address has
+    the key in its query string (`?key=...`), so the scrub belongs on this arm too and not
+    only on the body. */
+    let mut response = response.map_err(|e| crate::secrets::scrub(&e.to_string()))?;
     note_headroom(provider, response.headers());
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
 
+    /* The scrub goes here, before the body becomes a string anything else reads, because
+    this is the one funnel: the operator's copy, the `eprintln!` in `llm::mod`, the
+    assistant turn written to `messages` and every later request that replays that turn as
+    history all come from what this function returns. Scrubbing at any of those instead
+    would be four places to get right, and `messages` is the one that matters most -- a key
+    written there outlives `secrets::clear`, and goes back out in the body of every
+    following request, to whichever provider is selected by then.
+
+    A gateway echoing the request it refused is the case this is about, and it is not
+    hypothetical: an OpenAI-compatible gateway quoting `Authorization: Bearer ...` or a
+    `?key=` query back inside `error.message` is a shape several of them ship with. Scrubbed
+    by value, not by pattern -- see `secrets::scrub`. */
     let body = response
         .body_mut()
         .read_to_string()
+        .map(|body| crate::secrets::scrub(&body))
         .unwrap_or_else(|_| String::new());
     let body = body.trim();
     if body.is_empty() {
@@ -3775,8 +3791,11 @@ fn parse_judgment(text: &str) -> Result<Value, String> {
     }
 }
 
-/// The front of a model's answer, for an error message that has to fit on a line.
+/// The front of a model's answer, for an error message that has to fit on a line. Scrubbed
+/// for the same reason `checked` scrubs a refusal: this quotes a server's own words back,
+/// and a server that is echoing the request is the one most likely to be unparseable.
 fn first_line(text: &str) -> String {
+    let text = crate::secrets::scrub(text);
     text.trim()
         .lines()
         .next()
