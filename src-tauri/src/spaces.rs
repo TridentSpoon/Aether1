@@ -148,6 +148,20 @@ impl Space {
         }
     }
 
+    /// Whether this space shares the household's companion rather than having one of its
+    /// own.
+    ///
+    /// The household's space is the shared companion, so it shares by definition and is not
+    /// a row anyone has to tick. The owner's space reads the owner's row like anybody
+    /// else's: a house with one companion for everybody includes whoever runs it.
+    pub fn shares_aurora(&self, db: &MemoryDb) -> bool {
+        match self {
+            Space::Household => true,
+            Space::Owner => db.member_shares_aurora(OWNER_ID),
+            Space::Member(id) => db.member_shares_aurora(id),
+        }
+    }
+
     /// Who this space belongs to, in words, for a sentence an operator reads.
     pub fn describe(&self, db: &MemoryDb) -> String {
         match self {
