@@ -172,9 +172,11 @@ impl Tool for RememberAboutSelf {
         true
     }
 
-    /// Standing, and the reason is in the struct's doc comment.
-    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
-        true
+    /// Standing, and the reason is in the struct's doc comment. The gate names itself, so
+    /// the action log says what let the call through rather than attributing every standing
+    /// yes to the connector allow-list.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        Some("its own note")
     }
 
     fn preview(&self, args: &Value) -> String {

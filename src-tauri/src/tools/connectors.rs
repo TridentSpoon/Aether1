@@ -228,14 +228,16 @@ impl Tool for UseConnector {
         false
     }
 
-    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> bool {
+    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> Option<&'static str> {
         let (Some(name), Some(tool)) = (
             args.get("connector").and_then(Value::as_str),
             args.get("tool").and_then(Value::as_str),
         ) else {
-            return false;
+            return None;
         };
-        connectors::get(ctx.db, name).is_some_and(|server| server.pre_approved(tool))
+        connectors::get(ctx.db, name)
+            .is_some_and(|server| server.pre_approved(tool))
+            .then_some("connector allow-list")
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
@@ -484,20 +486,28 @@ mod tests {
         connectors::save(&db, &[server]).expect("it saves");
         let ctx = ToolContext::new(&db);
 
-        assert!(UseConnector.pre_approved(
-            &json!({ "connector": "desk", "tool": "create_ticket" }),
-            &ctx
-        ));
+        assert_eq!(
+            UseConnector.pre_approved(
+                &json!({ "connector": "desk", "tool": "create_ticket" }),
+                &ctx
+            ),
+            Some("connector allow-list"),
+            "the gate that let it through is the one named in the record"
+        );
         // A different tool of the same connector was not what the operator agreed to.
-        assert!(!UseConnector.pre_approved(
-            &json!({ "connector": "desk", "tool": "delete_board" }),
-            &ctx
-        ));
+        assert!(UseConnector
+            .pre_approved(
+                &json!({ "connector": "desk", "tool": "delete_board" }),
+                &ctx
+            )
+            .is_none());
         // Nor a connector that does not exist.
-        assert!(!UseConnector.pre_approved(
-            &json!({ "connector": "ghost", "tool": "create_ticket" }),
-            &ctx
-        ));
+        assert!(UseConnector
+            .pre_approved(
+                &json!({ "connector": "ghost", "tool": "create_ticket" }),
+                &ctx
+            )
+            .is_none());
     }
 
     #[test]

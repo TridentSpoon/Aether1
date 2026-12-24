@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use crate::llm::MemoryDb;
 
+pub mod archive;
 pub mod consulted;
 pub mod curator;
 pub mod dewey;

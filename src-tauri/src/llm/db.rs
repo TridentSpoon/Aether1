@@ -459,6 +459,23 @@ impl MemoryDb {
             )?;
         }
 
+        // Where a message went when the companion set it aside, and when. A pruned message
+        // is left exactly where it is -- its text untouched, its row in place, its position
+        // in the conversation unchanged -- and simply stops being sent. The column holds the
+        // name of the vault note it was archived into, so the operator can always read back
+        // what was taken out and who took it. Rows written before it have NULL, which is
+        // every message of every conversation that was never pruned.
+        let message_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !message_columns.iter().any(|c| c == "pruned_at") {
+            conn.execute("ALTER TABLE messages ADD COLUMN pruned_at TEXT", [])?;
+        }
+        if !message_columns.iter().any(|c| c == "pruned_into") {
+            conn.execute("ALTER TABLE messages ADD COLUMN pruned_into TEXT", [])?;
+        }
+
         // What the house-rule check found, for the owner to read in Household. A flag
         // carries who, when, which rule and one line -- never the conversation -- because
         // that is the whole of what Trident asked a teen's flag to be.
@@ -574,13 +591,13 @@ impl MemoryDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let total: usize = tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND pruned_at IS NULL",
             params![session_id],
             |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
         )?;
         let mut stmt = tx.prepare(
             "SELECT sender, text, timestamp, metadata FROM messages \
-             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+             WHERE session_id = ?1 AND pruned_at IS NULL ORDER BY id DESC LIMIT ?2",
         )?;
         let mut rows: Vec<Message> = stmt
             .query_map(params![session_id, limit], |row| {
@@ -598,6 +615,110 @@ impl MemoryDb {
         rows.reverse(); // oldest first, as `get_messages` returns them
         let before = total.saturating_sub(rows.len());
         Ok((rows, before))
+    }
+
+    /// The oldest messages of a conversation that are still being sent, for the companion
+    /// to set aside. Oldest first, with the row ids, so the caller can archive exactly what
+    /// it is about to stop sending.
+    ///
+    /// **Whole exchanges only, and that is what the trailing trim is for.** A conversation
+    /// is pairs, and a question archived without its answer -- or worse, an answer whose
+    /// question is gone -- reads as the companion having said something unprompted. So a
+    /// run that would end on a question gives the question back.
+    pub fn oldest_unpruned(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<(i64, Message)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, text, timestamp, metadata FROM messages \
+             WHERE session_id = ?1 AND pruned_at IS NULL ORDER BY id ASC LIMIT ?2",
+        )?;
+        let mut rows: Vec<(i64, Message)> = stmt
+            .query_map(params![session_id, limit], |row| {
+                let metadata: Option<String> = row.get(4)?;
+                Ok((
+                    row.get(0)?,
+                    Message {
+                        sender: row.get(1)?,
+                        text: row.get(2)?,
+                        timestamp: row.get(3)?,
+                        mode: crate::turn_mode::of(metadata.as_deref())
+                            .map(|mode| mode.key().to_string()),
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        while rows
+            .last()
+            .is_some_and(|(_, m)| m.sender.eq_ignore_ascii_case("user"))
+        {
+            rows.pop();
+        }
+        Ok(rows)
+    }
+
+    /// Stop sending these messages, and write down where they were archived.
+    ///
+    /// **Nothing is deleted.** The text stays in the row, `daily/` keeps the verbatim
+    /// journal it always did, and the archive note holds a second copy that the operator
+    /// can open. This marks which rows are no longer sent and nothing else, so putting them
+    /// back is one UPDATE and loses nothing -- which is the condition the operator set
+    /// before this was allowed to exist at all.
+    pub fn mark_pruned(&self, ids: &[i64], into: &str) -> rusqlite::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut marked = 0usize;
+        {
+            // The same clock the rows themselves are stamped with, so a prune and the
+            // messages it took are readable against each other.
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET pruned_at = CURRENT_TIMESTAMP, pruned_into = ?1 \
+                 WHERE id = ?2 AND pruned_at IS NULL",
+            )?;
+            for id in ids {
+                marked += stmt.execute(params![into, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(marked)
+    }
+
+    /// How many of a conversation's messages have been set aside, and the notes they went
+    /// into. For telling the model what it has already done, and the operator where to look.
+    pub fn pruned_summary(&self, session_id: &str) -> rusqlite::Result<(usize, Vec<String>)> {
+        let conn = self.connect()?;
+        let count: usize = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND pruned_at IS NOT NULL",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT pruned_into FROM messages \
+             WHERE session_id = ?1 AND pruned_into IS NOT NULL ORDER BY pruned_into",
+        )?;
+        let notes: Vec<String> = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((count, notes))
+    }
+
+    /// Put back everything a note archived, so the conversation is whole again.
+    ///
+    /// The other half of "non-destructive", and here rather than only in a comment: a
+    /// capability that can be undone is one the operator can check, and one they can
+    /// refuse after the fact.
+    pub fn unprune(&self, session_id: &str, note: &str) -> rusqlite::Result<usize> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE messages SET pruned_at = NULL, pruned_into = NULL \
+             WHERE session_id = ?1 AND pruned_into = ?2",
+            params![session_id, note],
+        )
     }
 
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {

@@ -26,6 +26,7 @@ pub mod mutating;
 mod notes;
 pub mod packet;
 pub mod protocol;
+pub mod prune;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
@@ -96,14 +97,30 @@ pub trait Tool: Send + Sync {
     ///
     /// So a tool may keep a narrower answer of its own and report it here. The default is
     /// false, which leaves every existing tool exactly where it was: the list decides.
-    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
-        false
+    /// Returns the gate that allowed it, which goes into the action log as the authorization
+    /// for the run, or `None` when nothing has.
+    ///
+    /// **It carries the gate's name because the log is read.** It used to return a bare
+    /// `bool` and `run` wrote `"connector allow-list"` for every `true` -- true of
+    /// `use_connector`, which is what it was written for, and false of the `browser` tool's
+    /// per-site rule and of `run_command`'s sandbox, both of which would be recorded as
+    /// having been allowed by a connector list that had never heard of them. The log is the
+    /// operator's only account of what ran without them being asked, so a wrong gate in it is
+    /// not a cosmetic slip. Caught by Codex on #370.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        None
     }
 
     /// Anything about the arguments the flat schema cannot say -- how long, how many, what
     /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
     /// request is a message back to the model and never a card in front of the operator.
-    fn check(&self, _args: &Value) -> Result<(), String> {
+    ///
+    /// Given the context as well as the arguments, because some of what makes a request
+    /// malformed is about this machine rather than the JSON: `run_command` has to know where
+    /// the vault and AETHER1's own state are before it can say that a folder a script asked
+    /// for is one it may not have, and saying that *here* is the difference between the model
+    /// being told and the operator being shown a card for a call that would then be refused.
+    fn check(&self, _args: &Value, _ctx: &ToolContext) -> Result<(), String> {
         Ok(())
     }
 
@@ -390,6 +407,7 @@ pub fn registry() -> &'static Registry {
             Box::new(notes::RememberAboutSelf),
             Box::new(notes::WriteNote),
             Box::new(notes::ArchiveNote),
+            Box::new(prune::PruneConversation),
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
@@ -568,7 +586,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
-    tool.check(args)?;
+    tool.check(args, ctx)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they
@@ -614,7 +632,7 @@ pub fn run(
         // only thing holding it -- a row left in an older database, or a connector that
         // pre-approved itself, must not be a way past the mark either.
         let only_by_press = consent::is_press_only(ctx.db, name);
-        if every_time.is_some() || only_by_press || !(listed || narrowly_approved) {
+        if every_time.is_some() || only_by_press || !(listed || narrowly_approved.is_some()) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -637,10 +655,11 @@ pub fn run(
             if listed {
                 "always-allow"
             } else {
-                // Named differently in the log, because it is a different decision: the
-                // operator allowed this one tool of this one connector, not the tool that
-                // reached it.
-                "connector allow-list"
+                // Named differently in the log, because it is a different decision, and
+                // named by the tool because only the tool knows which of its gates let this
+                // call through: the operator's standing yes to one tool of one connector,
+                // their yes to one site, or a box the kernel is holding.
+                narrowly_approved.unwrap_or("automatic")
             },
         );
     }
@@ -936,7 +955,16 @@ mod tests {
                 because without one it answered "are you up to date?" out of its training
                 -- see tools/update.rs. */
                 "install_update",
-                /* The one write that does not wait for the operator. It is in this list
+                /* It stops part of its own conversation from being sent, which is a change
+                to what the companion remembers and so belongs on this list. One of the two
+                entries that run without a card, and what buys that is not a judgement about
+                the model: `vault::archive` writes the messages word for word into a sealed
+                note attributed to `aurora` before any of them is set aside, the rows and the
+                `daily/` journal are untouched, and one undo puts them back. `pre_approved`
+                is conditional on that archive being writable and returns nothing when it is
+                not -- see tools/prune.rs. */
+                "prune_conversation",
+                /* The other write that does not wait for the operator. It is in this list
                 because it writes a file and the trace, undo record and Memories pane should
                 all treat it as the write it is; it does not stop at a card because
                 `Tool::pre_approved` answers yes, standing. Approving a companion's own

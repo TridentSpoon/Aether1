@@ -75,7 +75,7 @@ impl Tool for AskOperator {
         false
     }
 
-    fn check(&self, args: &Value) -> Result<(), String> {
+    fn check(&self, args: &Value, _ctx: &ToolContext) -> Result<(), String> {
         // A card that carries a continuation is one the application wrote, for a connector's
         // question. A model that could attach one could have its own words run as the
         // operator's answer to a connector.
@@ -207,22 +207,29 @@ mod tests {
 
     #[test]
     fn a_badly_formed_question_is_refused_before_anyone_is_asked() {
+        let dir = std::env::temp_dir().join(format!("ask-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::llm::MemoryDb::open(dir.join("memory.db")).unwrap();
+        let cx = ToolContext::new(&db);
         let tool = AskOperator;
-        assert!(tool.check(&json!({"question": "  "})).is_err());
+        assert!(tool.check(&json!({"question": "  "}), &cx).is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": "not a list"}))
+            .check(&json!({"question": "q", "options": "not a list"}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": ["a", ""]}))
+            .check(&json!({"question": "q", "options": ["a", ""]}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}))
+            .check(
+                &json!({"question": "q", "options": ["1","2","3","4","5","6","7"]}),
+                &cx
+            )
             .is_err());
         assert!(tool
-            .check(&json!({"question": "x".repeat(MAX_QUESTION + 1)}))
+            .check(&json!({"question": "x".repeat(MAX_QUESTION + 1)}), &cx)
             .is_err());
         assert!(tool
-            .check(&json!({"question": "Which?", "options": ["a", "b"]}))
+            .check(&json!({"question": "Which?", "options": ["a", "b"]}), &cx)
             .is_ok());
     }
 
@@ -240,8 +247,15 @@ mod tests {
     /// could attach one, its own words would be run as the operator's.
     #[test]
     fn the_model_cannot_attach_a_continuation_to_a_question() {
+        let dir = std::env::temp_dir().join(format!("ask-cont-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::llm::MemoryDb::open(dir.join("memory.db")).unwrap();
+        let cx = ToolContext::new(&db);
         assert!(AskOperator
-            .check(&json!({"question": "q", "continuation": {"connector": "x"}}))
+            .check(
+                &json!({"question": "q", "continuation": {"connector": "x"}}),
+                &cx
+            )
             .is_err());
     }
 
