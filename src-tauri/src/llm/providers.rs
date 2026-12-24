@@ -1555,7 +1555,7 @@ pub fn ollama_capability(endpoint: &str, model: &str) -> Option<LocalCapability>
 /// Unlike Ollama, AETHER1 does not *choose* this window -- there is no `num_ctx` to send on
 /// the OpenAI shape, so the server's figure is the truth and this must not raise it to
 /// `LOCAL_CTX_FLOOR` the way `local_context_window` does for a figure AETHER1 asks for. It is
-/// clamped down to `LOCAL_CTX_CEILING` and never up: sending less conversation than the
+/// clamped down to `LOCAL_CTX_BASELINE` and never up: sending less conversation than the
 /// server could hold costs some memory of the conversation, and sending more costs the whole
 /// turn.
 pub fn lmstudio_capability(endpoint: &str, model: &str) -> Option<LocalCapability> {
@@ -1583,7 +1583,7 @@ fn lmstudio_capability_of(body: &serde_json::Value, model: &str) -> Option<Local
             .get("quantization")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        window_tokens: Some(window.min(LOCAL_CTX_CEILING)),
+        window_tokens: Some(window.min(LOCAL_CTX_BASELINE)),
     })
 }
 
@@ -1629,7 +1629,7 @@ fn lmstudio_models(endpoint: &str) -> Option<serde_json::Value> {
 /// some of it with an 8K window, and this cannot tell which -- so a Groq turn keeps the blind
 /// path, which now says that is what it is doing rather than saying nothing. Determining it
 /// per model, from the provider's own answer, is the fix that would include them both.
-pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_CEILING;
+pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_BASELINE;
 
 /// The window for a provider that does not answer a probe. See `CLOUD_CTX_ASSUMED`.
 pub fn declared_window(provider: Provider) -> Option<u64> {
@@ -5607,7 +5607,7 @@ mod failure_tests {
         ]});
         assert_eq!(
             lmstudio_capability_of(&big, "m").and_then(|c| c.window_tokens),
-            Some(LOCAL_CTX_CEILING)
+            Some(LOCAL_CTX_BASELINE)
         );
 
         // Below the floor and left there: AETHER1 does not choose this window, so raising
