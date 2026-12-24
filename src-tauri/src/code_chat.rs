@@ -922,6 +922,20 @@ pub fn ask_in_session(
         Some(crate::turn_mode::Mode::Code),
     );
 
+    /* And into the project's own record of this piece of work, when the project keeps one.
+    Both halves of the conversation or neither: #368 made this one transcript tagged by mode,
+    and a record holding only the turns Chat contributed would read as a mystery -- the answer
+    to a question nobody can see being asked. Same destination, same file, different speaker.
+    Quiet on failure for the reason `commands.rs` is: a project with no folder set has nowhere
+    to put it and that is the ordinary case, not a fault. */
+    let _ = crate::code_vault::journal_session(
+        db,
+        session_id,
+        crate::code_vault::CODE_SPEAKER,
+        prompt,
+        &text,
+    );
+
     let commands = commands_in(&text);
     Ok(CodeReply {
         text,
