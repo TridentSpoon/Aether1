@@ -2508,6 +2508,39 @@ fn forget_voice_download_rust(voice: String) -> serde_json::Value {
     commands::forget_voice_download(voice)
 }
 
+/// The songs the companion has written, for the window.
+///
+/// The desktop window has no HTTP server behind it, so a pane that only ever called
+/// `/api/songs` reached nothing there and quietly showed no songs at all -- which is how
+/// this pane shipped. These three commands are the window's own door to the same functions
+/// the server calls.
+#[tauri::command(async)]
+fn songs_rust() -> serde_json::Value {
+    tools::compose::list()
+}
+
+#[tauri::command(async)]
+fn song_score_rust(name: String) -> Result<serde_json::Value, String> {
+    tools::compose::score_of(&name)
+}
+
+/// Writes one song out as an audio file, at the operator's own asking.
+#[tauri::command(async)]
+fn export_song_rust(
+    name: String,
+    repeats: Option<u64>,
+    engine: tauri::State<LlmEngine>,
+) -> serde_json::Value {
+    match tools::compose::render_song(&name, repeats.unwrap_or(1), engine.db()) {
+        Ok(rendered) => {
+            let mut body = rendered.as_json();
+            body["ok"] = serde_json::Value::Bool(true);
+            body
+        }
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    }
+}
+
 #[tauri::command(async)]
 fn audio_devices_rust() -> serde_json::Value {
     commands::audio_devices()
@@ -4514,6 +4547,9 @@ fn main() {
             voice_download_status_rust,
             forget_voice_download_rust,
             audio_devices_rust,
+            songs_rust,
+            song_score_rust,
+            export_song_rust,
             desktop_theme_rust,
             start_local_server_rust,
             get_static_info_rust,

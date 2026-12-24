@@ -10,6 +10,12 @@ Scholz, version 0.2.0 at commit `45fb9de26cd9ab716c5fda67b9acb0ff6dddb4ea` (2026
 | `engine/worklet.js` | the AudioWorklet the engine runs inside | `public/engine/worklet.js` |
 | `LICENSE` | Walzer's MIT licence | `LICENSE` |
 
+**What is ours and not upstream's:** `compile.mjs` and `render.mjs`, the two scripts
+`src-tauri/src/tools/compose.rs` runs under `node` inside the sandbox -- one turns a song's
+text into a score, the other drives the engine over a score and writes a WAV. Upstream's own
+command line does both and confines neither; its docs say so. Keep them here, beside the
+engine they drive, because the sandbox is handed exactly one folder and that is this one.
+
 **What is deliberately not here: the sounds.** Upstream ships 20 MB of recordings, and
 Walzer's default is to fetch the rest from its own repository at runtime. AETHER1 ships none
 of them and reaches none of them: every note in `frontend/soundtrack/` is a synthesiser or
