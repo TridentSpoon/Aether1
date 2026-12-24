@@ -56,6 +56,21 @@ pub enum Reach {
     Proposed,
 }
 
+/// Whether a tool can run without a card even though it changes something, and on whose
+/// say-so. Separate from `pre_approvable`, which is only the operator's right to say "don't
+/// ask again": this is the tool's own `pre_approved`, and the two are not the same answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Standing {
+    /// No standing yes. The card is raised every time until the operator grants one.
+    Never,
+    /// The tool grants itself one, for every call, with no target to scope it to.
+    Unconditional,
+    /// A standing yes exists but is scoped to what the call names -- this site, this
+    /// connector's tool -- so it is granted target by target and never as a whole.
+    PerTarget,
+}
+
 /// One tool's entry. `in_field_of` is the number of the sixteen personas that reach it
 /// without asking, and it is asserted rather than described: adding a tool to a field moves
 /// a number somebody has to change here and say why.
@@ -68,6 +83,8 @@ pub struct Classified {
     /// Whether the operator can say "don't ask again". The tools that refuse it are the ones
     /// whose blast radius is not bounded by their arguments.
     pub pre_approvable: bool,
+    /// Whether it runs without a card anyway, and on whose say-so.
+    pub standing: Standing,
     /// Why this classification and not another. Prose, and required to be non-empty: the
     /// six faults above were never a wrong classification, they were a tool nobody
     /// classified, and a field that wants a sentence cannot be filled in by reflex.
@@ -82,12 +99,35 @@ const fn row(
     pre_approvable: bool,
     why: &'static str,
 ) -> Classified {
+    standing_row(
+        tool,
+        reach,
+        in_field_of,
+        mutating,
+        pre_approvable,
+        Standing::Never,
+        why,
+    )
+}
+
+/// The same, for the three tools that carry a standing yes of their own.
+#[allow(clippy::too_many_arguments)]
+const fn standing_row(
+    tool: &'static str,
+    reach: Reach,
+    in_field_of: usize,
+    mutating: bool,
+    pre_approvable: bool,
+    standing: Standing,
+    why: &'static str,
+) -> Classified {
     Classified {
         tool,
         reach,
         in_field_of,
         mutating,
         pre_approvable,
+        standing,
         why,
     }
 }
@@ -286,6 +326,19 @@ pub const PACKET: &[Classified] = &[
         true,
         "Moves a note out of the vault, and the move is undoable, so it is bounded too.",
     ),
+    standing_row(
+        "remember_about_self",
+        Proposed,
+        0,
+        true,
+        true,
+        Standing::Unconditional,
+        "Writes one line about herself into `self.md` and touches nothing else, and it \
+         carries its own standing yes, so it is the one mutating tool that never raises a \
+         card. Reach is still Proposed because no persona field holds it -- the yes comes \
+         from the tool, not from the field, which is the distinction this column exists to \
+         keep.",
+    ),
     row(
         "compose_song",
         Proposed,
@@ -333,15 +386,16 @@ pub const PACKET: &[Classified] = &[
         "Replaces the running binary. The read half, `update_status`, is in every field; this \
          half can never be standing.",
     ),
-    row(
+    standing_row(
         "use_connector",
         Proposed,
         0,
         true,
         false,
-        "Calls a tool on a third-party MCP server. Refuses pre-approval as a whole: consent \
-         is per tool of per server, because the servers are not ours and their tool lists \
-         change under us.",
+        Standing::PerTarget,
+        "Calls a tool on a third-party MCP server. Refuses pre-approval as a whole because \
+         the servers are not ours and their tool lists change under us; the standing grant \
+         is per tool of per server, which is what PerTarget records.",
     ),
     row(
         "add_connector",
@@ -352,14 +406,16 @@ pub const PACKET: &[Classified] = &[
         "Adds such a server. Deciding to trust a stranger's tools is the operator's and \
          cannot be delegated to a standing yes.",
     ),
-    row(
+    standing_row(
         "browser",
         Proposed,
         0,
         true,
         false,
-        "Drives a browser, where one page can lead to another. Nothing in the arguments \
-         bounds where it ends up.",
+        Standing::PerTarget,
+        "Drives a browser, where one page can lead to another, so nothing in the arguments \
+         bounds where it ends up and there is no whole-tool yes. The standing grant it does \
+         have is per site, which is why the column says PerTarget rather than Never.",
     ),
     row(
         "ask_operator",
@@ -498,6 +554,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The standing column against the tool's own `pre_approved`.
+    ///
+    /// Probed with no arguments and a fresh database, which is the state a tool is in before
+    /// the operator has granted it anything: `Unconditional` must say yes there, and both
+    /// `Never` and `PerTarget` must say no. A tool whose standing yes depends on its
+    /// arguments therefore reads as not-standing here, which is the safe direction -- the
+    /// column would understate a grant rather than invent one.
+    ///
+    /// This column exists because `remember_about_self` arrived without it and the packet
+    /// would have described it as proposed every time, which is the opposite of what it
+    /// does: it is mutating, in no field, and raises no card at all.
+    #[test]
+    fn the_standing_column_matches_what_the_tool_grants_itself() {
+        let dir = std::env::temp_dir().join(format!("packet-standing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let db = crate::llm::MemoryDb::open(dir.join("probe.db")).expect("a database opens");
+        let ctx = crate::tools::ToolContext::new(&db);
+        for entry in PACKET {
+            let tool = registry().get(entry.tool).expect("registered");
+            let granted = tool.pre_approved(&serde_json::json!({}), &ctx);
+            let expected = entry.standing == super::Standing::Unconditional;
+            assert_eq!(
+                granted, expected,
+                "{:?}: the packet says standing={:?} and with no arguments the tool says {}",
+                entry.tool, entry.standing, granted
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The reach word and the number have to agree, so the readable half cannot drift from
