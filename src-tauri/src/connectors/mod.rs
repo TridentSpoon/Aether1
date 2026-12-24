@@ -340,6 +340,22 @@ fn operator_named_paths(server: &Server) -> Result<Vec<crate::code_policy::Mount
                 server.name
             ));
         }
+        // Already in the box, and binding it again breaks the box rather than widening it.
+        // `/usr/bin/python3` is the case that matters: an absolute path to an interpreter is
+        // the obvious thing to type into the pane, and on a distribution that manages
+        // interpreters with alternatives it is a symbolic link, which `bwrap` cannot produce
+        // a destination for inside the read-only `/usr` it has just bound -- so the whole
+        // connector failed to start with `bwrap: Can't create file at /usr/bin/python3`,
+        // a message naming nothing an operator can act on, while bare `python3` worked.
+        // Driven 2026-12-24. See `code_sandbox::already_in_system_box`.
+        // Both spellings: what is written is where the mount would have to go, and what it
+        // resolves to is where the contents are. Either one being inside the box's own
+        // system directories means this mount has no work to do.
+        if crate::code_sandbox::already_in_system_box(path)
+            || crate::code_sandbox::already_in_system_box(&real)
+        {
+            continue;
+        }
         mounts.push(crate::code_policy::Mount {
             path: path.to_path_buf(),
             write: false,
@@ -374,6 +390,16 @@ fn too_broad(
 ) -> Option<String> {
     if path.parent().is_none() {
         return Some("it is the whole disk".to_string());
+    }
+    // The handful of secrets that live in the system directories every box binds are masked
+    // for everyone, so that the box is the same box whichever account started AETHER1 (see
+    // `MASKED_IN_SYSTEM_DIRS`). A named path is bound after those masks and would lift one,
+    // which is a way round the mask through a settings field rather than a decision anybody
+    // made -- so it is refused here by name, where the operator can read why.
+    if let Some(masked) = crate::code_sandbox::mask_covering(path) {
+        return Some(format!(
+            "{masked} is hidden from every sandbox on this machine, whoever started it"
+        ));
     }
     if let Some(data) = data {
         // A script that lives in the connector's *own* folder is the one thing in the data
@@ -1190,6 +1216,43 @@ mod tests {
         s.args = vec!["/".to_string()];
         let why = save(&db, &[s]).expect_err("the root is not a folder to hand over");
         assert!(why.contains("whole disk"), "{why}");
+    }
+
+    /// An absolute path to an interpreter is the obvious thing to type into the pane, and
+    /// the box already has `/usr` in it -- so it must ask for no mount of its own. It used
+    /// to ask for one, and `bwrap` failed the whole box with
+    /// `Can't create file at /usr/bin/python3: No such file or directory`, because on a
+    /// distribution that manages interpreters with alternatives that path is a symbolic
+    /// link. Driven 2026-12-24: bare `python3` started and `/usr/bin/python3` did not.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_inside_the_system_directories_is_not_bound_again() {
+        let mut s = server("py");
+        s.command = "/usr/bin/python3".to_string();
+        s.args = vec!["/usr/share".to_string(), "--port".to_string()];
+        let mounts = operator_named_paths(&s).expect("the system directories are no error");
+        assert!(
+            mounts.is_empty(),
+            "nothing under the system directories needs a mount: {mounts:?}"
+        );
+    }
+
+    /// The paths that are masked in every box are not re-openable by naming one in a
+    /// connector's command line, which is bound after the masks are laid down.
+    #[test]
+    fn a_masked_system_path_cannot_be_named_back_into_the_box() {
+        use std::path::Path;
+        let home = Path::new("/home/me");
+        for refused in ["/etc/shadow", "/etc/ssh", "/etc/ssh/ssh_host_rsa_key"] {
+            let why = too_broad(Path::new(refused), Some(home), None, None)
+                .unwrap_or_else(|| panic!("{refused} should be refused"));
+            assert!(why.contains("hidden from every sandbox"), "{why}");
+        }
+        // The rest of /etc is in every box already and is not refused, only unmounted.
+        assert_eq!(
+            too_broad(Path::new("/etc/ssl/certs"), Some(home), None, None),
+            None
+        );
     }
 
     #[test]
