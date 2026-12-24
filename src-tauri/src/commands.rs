@@ -1289,6 +1289,14 @@ pub fn get_settings(engine: &LlmEngine) -> Value {
         // as it did -- unlike tools_enabled, which is the switch #245 found off by default
         // with nothing saying so.
         defaults_obj.insert("web_search_enabled".to_string(), Value::Bool(true));
+        /* The soundtrack: whether a mode plays its own music, and how loud. Off, and it is
+        the one default here that would be wrong either way round -- a desktop program that
+        starts playing music the first time it is opened is one somebody closes, and the
+        engine that would play it is not even fetched until this is true. The volume is a
+        part of one, so the control can be a percentage without the stored value being one.
+        See frontend/js/soundtrack.js. */
+        defaults_obj.insert("soundtrack_enabled".to_string(), Value::Bool(false));
+        defaults_obj.insert("soundtrack_volume".to_string(), Value::from(0.5_f64));
         // The Answer window and what it is allowed to do. All three off, and the first two
         // are off for different reasons: the window is a second window and nobody asked for
         // one on a fresh install, and the hand-off writes keystrokes into applications that
@@ -1674,6 +1682,8 @@ const PANE_SETTINGS: &[&str] = &[
     "quiet_hours_enabled",
     "quiet_hours_end",
     "quiet_hours_start",
+    "soundtrack_enabled",
+    "soundtrack_volume",
     "stt_language",
     "stt_model_path",
     "tools_enabled",

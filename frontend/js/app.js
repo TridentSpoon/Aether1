@@ -2343,6 +2343,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.loaded) renderHubChips();
 
         const cpuPct = data.cpu ? data.cpu.total_percent : 0;
+        /* The soundtrack's intensity is this machine's load. Every other app that embeds a
+           music engine has to invent that number out of its own state; this one is already
+           reading it for the meter two lines down. */
+        window.Aether1Soundtrack?.setLoad(cpuPct);
         setChinStat(elCpuCell, elCpuVal, elCpuMeter, `${cpuPct}%`, cpuPct, loadLevel(cpuPct),
             `Processor load: ${cpuPct}%`);
 
@@ -4240,6 +4244,10 @@ document.addEventListener('DOMContentLoaded', () => {
         supersedeSpeech();
 
         isWaitingForResponse = true;
+        /* The soundtrack lifts while she is working, even on a cloud model that costs this
+           machine no load at all -- the question "is it doing something?" is the one the
+           music is answering. */
+        window.Aether1Soundtrack?.setAnswering(true);
         setAvatarState('THINKING');
         if (voiceEngine.onStateChange) voiceEngine.onStateChange('THINKING');
 
@@ -4432,6 +4440,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // transport -- leaves the counter running. This is the backstop.
             stopWaiting();
             isWaitingForResponse = false;
+            window.Aether1Soundtrack?.setAnswering(false);
         }
     }
 
@@ -17189,6 +17198,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // allowed to change -- since before anything read it: the HUD beeped either
             // way. Now the saved value reaches the engine that does the beeping.
             applySfx(s.enable_sfx !== false);
+            /* The soundtrack. Off unless it has been asked for, so an untouched install is
+               silent; the volume is a part of one here and a percentage in the control. */
+            applySoundtrack(s.soundtrack_enabled === true,
+                typeof s.soundtrack_volume === 'number' ? s.soundtrack_volume : 0.5);
             // Likewise color_theme: set_aether_setting has been able to write it all
             // along, and the HUD only ever read the browser's own copy, so asking the
             // companion to change its colours changed nothing anyone could see.
@@ -17389,6 +17402,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .split(',').map(p => p.trim()).filter(Boolean),
                 auto_speak: document.getElementById('setting-autospeak').checked,
                 enable_sfx: document.getElementById('setting-sfx')?.checked !== false,
+                soundtrack_enabled: document.getElementById('setting-soundtrack')?.checked === true,
+                soundtrack_volume:
+                    Number(document.getElementById('setting-soundtrack-volume')?.value ?? 50) / 100,
                 // The theme lives in the browser's own storage, which is where it has to
                 // live for the page to paint before any request completes. Saved here as
                 // well so the two agree -- otherwise the companion's own writes to it are
@@ -19468,6 +19484,107 @@ document.addEventListener('DOMContentLoaded', () => {
         if (box) box.checked = on;
     }
 
+    /* The soundtrack switch and its volume, kept in step the same way the SFX switch is:
+       the controls, the saved setting and the thing making the sound are one state, not
+       three. js/soundtrack.js does the work; this is only the wiring. */
+    function applySoundtrack(on, volume) {
+        const box = document.getElementById('setting-soundtrack');
+        if (box) box.checked = on;
+        const slider = document.getElementById('setting-soundtrack-volume');
+        if (slider && typeof volume === 'number') slider.value = String(Math.round(volume * 100));
+        window.Aether1Soundtrack?.configure({
+            enabled: on,
+            volume: typeof volume === 'number'
+                ? volume
+                : Number(slider?.value ?? 50) / 100
+        });
+    }
+
+    /* What the soundtrack is actually doing, under its volume slider, refreshed only while
+       that part of Settings is on screen.
+       It says the sound and not the switch on purpose. "Playing" is a claim about what was
+       started; every way this can go quiet -- the content security policy refusing the
+       engine inside the audio worklet, a browser that has had no click yet, a volume at
+       zero -- leaves the switch on and the pane would otherwise say everything is fine.
+       The level comes off the engine's own analyser, so the line is reporting sound. */
+    const SOUNDTRACK_NOTE = 'Each mode has its own score, a few hundred bytes of text in '
+        + 'frontend/soundtrack/, played here rather than recorded. It rises and falls with '
+        + 'what the machine is doing.';
+    function describeSoundtrack() {
+        const note = document.getElementById('setting-soundtrack-note');
+        if (!note || note.offsetParent === null) return;
+        const state = window.Aether1Soundtrack?.state();
+        if (!state || !state.enabled) { note.textContent = SOUNDTRACK_NOTE; return; }
+        if (state.failure) {
+            note.textContent = `The soundtrack could not start: ${state.failure}`;
+            return;
+        }
+        if (state.waitingForGesture) {
+            note.textContent = 'Loaded and waiting for a click: a browser will not start '
+                + 'audio until the page has been touched.';
+            return;
+        }
+        if (!state.playing) { note.textContent = 'Starting\u2026'; return; }
+        const heard = state.level > 0.002 ? '' : ' \u2014 but nothing is coming out of it';
+        note.textContent = `Playing ${state.mode}, intensity `
+            + `${Math.round(state.intensity * 100)}% at ${Math.round(state.load * 100)}% `
+            + `processor load${heard}.`;
+    }
+    setInterval(describeSoundtrack, 1000);
+
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 
@@ -20023,6 +20140,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('setting-sfx')?.addEventListener('change', (e) => {
         applySfx(e.target.checked);
+    });
+
+    /* Both take effect as they are moved rather than on Save: music you cannot hear while
+       choosing its volume is a control you have to guess at. Save still writes them. */
+    document.getElementById('setting-soundtrack')?.addEventListener('change', (e) => {
+        applySoundtrack(e.target.checked);
+    });
+    document.getElementById('setting-soundtrack-volume')?.addEventListener('input', (e) => {
+        window.Aether1Soundtrack?.configure({ volume: Number(e.target.value) / 100 });
     });
 
     document.querySelectorAll('.quick-chip').forEach(chip => {

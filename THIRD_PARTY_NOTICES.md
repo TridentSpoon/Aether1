@@ -44,6 +44,13 @@ own license; A1's GPL-3.0-only license does not replace these component terms.
 - Tailwind CSS 3.4.17 generated stylesheet: MIT; full notice in `frontend/vendor/licenses/tailwind-MIT.txt`.
 - qrcode-generator 1.4.4: MIT; full notice in `frontend/vendor/licenses/qrcode-generator-MIT.txt`.
 - xterm.js and addon-fit: MIT; full notice in `frontend/vendor/xterm/LICENSE`.
+- Walzer 0.2.0 (the soundtrack engine): MIT; full notice in `frontend/vendor/walzer/LICENSE`.
+  Bundled are the compiled WebAssembly engine, its AudioWorklet and the JavaScript library
+  from https://github.com/DominikScholz/walzer at commit `45fb9de`. None of Walzer's bundled
+  sounds are included: every note in `frontend/soundtrack/` is a synthesiser or one of
+  Walzer's own MIT synth presets, which is checked by `scripts/check_soundtrack_offline.sh`.
+  Walzer's own code, which is what is bundled here, is MIT; its sample libraries carry other
+  terms and are not shipped.
 - Noto Sans and Noto Sans Mono: Copyright 2022 The Noto Project Authors; SIL Open Font License 1.1. Full license is in `frontend/vendor/fonts/OFL.txt` and is reproduced below. The fonts are open and redistributable under OFL; they are not copyright-free.
 
 ## MIT license notices
