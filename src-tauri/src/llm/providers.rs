@@ -1782,17 +1782,28 @@ fn model_size_of(body: &serde_json::Value, name: &str) -> Option<crate::fit::Mod
     let details = body.get("details")?.as_object()?;
     let text = |key: &str| details.get(key).and_then(serde_json::Value::as_str);
     let (total, active_from_size) = crate::hf::parameters_billions(text("parameter_size")?)?;
-    let mut model =
-        crate::fit::Model::from_quant(total, active_from_size, text("quantization_level")?)?;
 
     /* `parameter_size` is the whole model and says nothing about routing, so a
     mixture-of-experts arrives from the body looking dense. The tag is where the `a3b`
     lives, so read it too and take the smaller of the two answers -- a tag that mentions no
     routing leaves the body's figure alone. */
-    if let Some((_, from_name)) = crate::hf::parameters_billions(name) {
-        model.active_params_b = model.active_params_b.min(from_name);
+    let mut active = match crate::hf::parameters_billions(name) {
+        Some((_, from_name)) => active_from_size.min(from_name),
+        None => active_from_size,
+    };
+
+    /* And a published figure, where this build carries one, overrides both -- because
+    neither of the two answers above is right for Liquid's LFM2.5. `lfm2.5:latest` and
+    `lfm2.5:8b`, the tags an `ollama pull lfm2.5` actually leaves behind, carry no routing
+    at all and so leave the body's dense 8.3B standing; `lfm2.5:8b-a1b` carries a figure
+    rounded down from the 1.5B on the card, and rounding an active count *down* under-sizes
+    the cache, which is the direction #249 made expensive. See `hf::published_active_b`,
+    which is also where the rounding is sourced. */
+    if let Some(published) = crate::hf::published_active_b(name, total) {
+        active = published;
     }
-    Some(model)
+
+    crate::fit::Model::from_quant(total, active, text("quantization_level")?)
 }
 
 /// The context length out of an `/api/show` body.
@@ -5660,6 +5671,35 @@ mod failure_tests {
             moe.weights_gb > dense.weights_gb,
             "it still weighs what it weighs"
         );
+    }
+
+    /// `lfm2.5:latest` is the tag a plain `ollama pull lfm2.5` leaves behind, and it names
+    /// no size, so neither the name's routing nor the name's total is any help: the body
+    /// reports 8.3B and nothing in the request says a token routes through 1.5B of it.
+    ///
+    /// This is the only path where that tag can be got right, which is why the published
+    /// figure is consulted here and not only in the name parser.
+    #[test]
+    fn the_liquid_tags_routing_comes_from_the_card_when_the_tag_is_silent() {
+        let body = serde_json::json!({
+            "details": {"parameter_size": "8.3B", "quantization_level": "Q4_K_M"}
+        });
+        for tag in [
+            "lfm2.5:latest",
+            "lfm2.5",
+            "lfm2.5:8b",
+            "lfm2.5:8b-a1b-q4_K_M",
+        ] {
+            let sized = model_size_of(&body, tag).expect("both halves are there");
+            assert!(
+                (sized.active_params_b - 1.5).abs() < 1e-9,
+                "{tag} routes through 1.5B whatever its tag says: {sized:?}"
+            );
+            assert!(
+                (sized.weights_gb - 8.3 * 0.62).abs() < 1e-9,
+                "{tag} still weighs what the body says it weighs: {sized:?}"
+            );
+        }
     }
 
     #[test]
