@@ -14,7 +14,7 @@
 // silently cuts the rest, because the index is loaded on every turn whether a skill is
 // wanted or not.
 //
-// AETHER1 cannot afford that design and does not need it. `LOCAL_CTX_CEILING` is 16K, and
+// AETHER1 cannot afford that design and does not need it. `LOCAL_CTX_BASELINE` is 16K, and
 // the comment there says what it is sized for: a system prompt, a tool round, and the
 // history a turn sends. There is no room for a list that grows every time somebody installs
 // something, and the machine that would suffer first is the 4GB laptop -- the one the whole

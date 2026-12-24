@@ -544,6 +544,14 @@ pub fn models_for(ram_total_gb: f64, vram_gb: Option<f64>) -> Vec<ModelChoice> {
     // framebuffers and the HUD's own three.js scene.
     let usable_vram = vram_gb.map(|gb| gb * 0.9);
 
+    /* What the machine can spend in total, which is what `fits` is actually asking about.
+    It used to be measured against system memory alone, so a 16GB card counted for nothing:
+    on a 16GB/16GB desktop every entry over 11.2GB was marked as not fitting while the card
+    sat there holding 14.4GB of it. A server given a model too big for the card keeps what
+    fits there and runs the rest from RAM, so the two pools add up -- the same correction
+    `fit::plan` makes, and made here too because this list is the one the panel ranks by. */
+    let capacity = usable + usable_vram.unwrap_or(0.0);
+
     let mut choices: Vec<ModelChoice> = CATALOGUE
         .iter()
         .map(|entry| ModelChoice {
@@ -552,7 +560,7 @@ pub fn models_for(ram_total_gb: f64, vram_gb: Option<f64>) -> Vec<ModelChoice> {
             blurb: entry.blurb.to_string(),
             download: entry.download.to_string(),
             needs_gb: entry.needs_gb,
-            fits: entry.needs_gb <= usable,
+            fits: entry.needs_gb <= capacity,
             needs_vram_gb: entry.needs_vram_gb,
             fits_on_gpu: usable_vram.is_some_and(|room| entry.needs_vram_gb <= room),
             recommended: false,
@@ -1099,6 +1107,35 @@ mod tests {
         );
         // A card too small for anything does not pretend otherwise.
         assert!(models_for(64.0, Some(0.5)).iter().all(|m| !m.fits_on_gpu));
+    }
+
+    /// The card is memory too, and this list is the one the panel ranks by.
+    ///
+    /// `fits` was measured against system memory alone, so a 16 GB card counted for nothing
+    /// in the only column an operator reads. On a 16/16 machine that marked every entry over
+    /// 11.2 GB as not fitting while the card sat there holding 14.4 GB of it -- and the model
+    /// hub ranks by exactly this field, so the mistake was visible rather than internal.
+    #[test]
+    fn the_catalogue_counts_the_card_as_memory_the_machine_has() {
+        let ram_only = models_for(16.0, None);
+        let with_card = models_for(16.0, Some(16.0));
+
+        assert!(
+            with_card.iter().filter(|m| m.fits).count()
+                > ram_only.iter().filter(|m| m.fits).count(),
+            "the same 16 GB of RAM plus a 16 GB card fits strictly more than the RAM alone",
+        );
+        // And it is the entries between the two figures that moved, not everything: a model
+        // past 25.6 GB is still past this machine.
+        for choice in &with_card {
+            if choice.needs_gb > 16.0 * 0.7 + 16.0 * 0.9 {
+                assert!(
+                    !choice.fits,
+                    "{} wants {} GB, which is past both pools together",
+                    choice.name, choice.needs_gb
+                );
+            }
+        }
     }
 
     /// Two entries with the same ollama name would draw two radio buttons that do the same

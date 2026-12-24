@@ -816,7 +816,14 @@ impl<'a> Relay<'a> {
 /// for it on a 16GB card to hold a chat is how a model ends up swapping to CPU and taking
 /// a minute a reply. 16K is comfortably more than a system prompt plus a tool round plus
 /// the history AETHER1 sends, which is the whole requirement.
-const LOCAL_CTX_CEILING: u64 = crate::fit::CTX_CEILING as u64;
+///
+/// A **baseline** rather than a ceiling, and the rename is the point. It is the right figure
+/// for the server this module drives -- Ollama keys a loaded instance on its options, so a
+/// larger window is a second copy of the model on the card -- and it is wrong as a statement
+/// about local inference in general, which is what it had quietly become. An engine that
+/// takes its context per launch says so with `fit::ContextPolicy`, and nothing in this file
+/// changes.
+const LOCAL_CTX_BASELINE: u64 = crate::fit::CTX_BASELINE as u64;
 
 /// The floor, for a model that reports something tiny or reports nothing at all. Ollama's
 /// own default is 4096 and that is the number that was overflowing.
@@ -1146,7 +1153,9 @@ fn ollama_send(
 /// looser of the two won, and `local_server` now asserts it can never exceed this ceiling.
 pub fn local_context_window(reported: Option<u64>, room: Option<u32>) -> u64 {
     let by_model = match reported {
-        Some(limit) if limit > 0 => limit.min(LOCAL_CTX_CEILING).max(limit.min(LOCAL_CTX_FLOOR)),
+        Some(limit) if limit > 0 => limit
+            .min(LOCAL_CTX_BASELINE)
+            .max(limit.min(LOCAL_CTX_FLOOR)),
         _ => LOCAL_CTX_FLOOR,
     };
     match room {
@@ -1161,7 +1170,22 @@ pub fn local_context_window(reported: Option<u64>, room: Option<u32>) -> u64 {
 /// kept here so `local_context_window` can stay a function of numbers. `None` whenever
 /// anything it needs is missing, which is the value that leaves the old behaviour in place.
 pub fn local_context_room(facts: LocalFacts) -> Option<u32> {
-    crate::fit::plan(facts.model?, this_machine()).context
+    /* The model's own limit belongs in the plan, not only in the clamp afterwards. Both
+    were already applied -- but in that order the plan sizes the cache for a window the
+    model cannot open, so a model reporting 4K was shown the memory cost of 16K and then
+    served 4K. The figure beside "it fits" has to be the figure for the window that will
+    actually be asked for, which is the whole premise of this module.
+
+    Bounded by the baseline here because this reader is Ollama's: a larger window is a
+    second copy of the model on the card, which is #249. An engine that holds its context
+    per launch passes its own reported figure and gets it. */
+    let policy = match facts.context_tokens {
+        Some(limit) if limit > 0 => crate::fit::ContextPolicy::UpTo(
+            u32::try_from(limit.min(LOCAL_CTX_BASELINE)).unwrap_or(crate::fit::CTX_BASELINE),
+        ),
+        _ => crate::fit::ContextPolicy::Baseline,
+    };
+    crate::fit::plan_with(facts.model?, this_machine(), policy).context
 }
 
 /// This machine's memory, read once.
@@ -5342,8 +5366,11 @@ mod failure_tests {
         assert_eq!(local_context_window(Some(2048), None), 2048);
         assert_eq!(local_context_window(Some(4096), None), 4096);
         assert_eq!(local_context_window(Some(8192), None), LOCAL_CTX_FLOOR);
-        assert_eq!(local_context_window(Some(32_768), None), LOCAL_CTX_CEILING);
-        assert_eq!(local_context_window(Some(131_072), None), LOCAL_CTX_CEILING);
+        assert_eq!(local_context_window(Some(32_768), None), LOCAL_CTX_BASELINE);
+        assert_eq!(
+            local_context_window(Some(131_072), None),
+            LOCAL_CTX_BASELINE
+        );
     }
 
     /// The two numbers a window is chosen from, read off one `/api/show` body and the tag
@@ -5398,7 +5425,7 @@ mod failure_tests {
         assert_eq!(local_context_room(facts), None);
         assert_eq!(
             local_context_window(facts.context_tokens, local_context_room(facts)),
-            LOCAL_CTX_CEILING
+            LOCAL_CTX_BASELINE
         );
     }
 
@@ -5414,7 +5441,7 @@ mod failure_tests {
         // And it only ever takes away. A machine with room to spare does not get to hand a
         // 2048-token model a bigger window than it has.
         assert_eq!(
-            local_context_window(Some(2048), Some(LOCAL_CTX_CEILING as u32)),
+            local_context_window(Some(2048), Some(LOCAL_CTX_BASELINE as u32)),
             2048,
             "room is a ceiling, never a floor"
         );
@@ -5426,7 +5453,7 @@ mod failure_tests {
     #[test]
     fn the_fit_ladder_and_this_clamp_share_their_bounds() {
         assert_eq!(u64::from(crate::fit::CTX_FLOOR), LOCAL_CTX_FLOOR);
-        assert_eq!(u64::from(crate::fit::CTX_CEILING), LOCAL_CTX_CEILING);
+        assert_eq!(u64::from(crate::fit::CTX_BASELINE), LOCAL_CTX_BASELINE);
     }
 
     /// `capabilities` present and without "tools" is a real "it cannot"; the field missing
