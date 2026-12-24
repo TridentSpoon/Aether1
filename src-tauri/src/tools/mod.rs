@@ -604,7 +604,15 @@ pub fn run(
         // allowed for all of them. See `Tool::pre_approved`.
         let narrowly_approved = tool.pre_approved(args, ctx);
         let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
-        if every_time.is_some() || !(listed || narrowly_approved) {
+        // "Only a press may let this through" has to mean "there is always something to
+        // press", or it is a mark on a tool that silently never applies. Both standing
+        // exceptions are off the table for a press-only tool: the operator's always-allow
+        // list, and a tool's own narrower record. `set_always_allowed` refuses the
+        // combination outright, so this is the floor under that refusal rather than the
+        // only thing holding it -- a row left in an older database, or a connector that
+        // pre-approved itself, must not be a way past the mark either.
+        let only_by_press = consent::is_press_only(ctx.db, name);
+        if every_time.is_some() || only_by_press || !(listed || narrowly_approved) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -666,6 +674,16 @@ fn run_now(
             ctx.session_id.as_deref(),
         )
         .ok();
+
+    // Nobody answered this one. Saying so in the route is what keeps the log honest about
+    // the rest: a row with no route at all means "we did not record it", so every path
+    // that runs a tool has to write its own, including the path where the answer was a
+    // rule the operator set earlier rather than a person at the machine now.
+    if let Some(id) = id {
+        let _ = ctx
+            .db
+            .set_action_route(id, consent::Approval::Rule.as_str());
+    }
 
     let outcome = tool.call(args, ctx);
     if let Some(id) = id {
@@ -1070,6 +1088,29 @@ mod tests {
         assert_eq!(logged[0].approved_by.as_deref(), Some("always-allow"));
     }
 
+    /// A press-only tool always has something to press. The mark is enforced in
+    /// `consent::approve`, and a pre-approved tool never reaches it -- so without this,
+    /// a tool carrying both marks ran with no press and no card, and the mark meant
+    /// nothing. `set_always_allowed` refuses the combination, so the row here is written
+    /// straight into the setting: an older database, or a hand edit, must not be a way
+    /// past it either.
+    #[test]
+    fn a_press_only_tool_is_proposed_even_when_the_always_allow_list_says_otherwise() {
+        let db = temp_db("run_press_only");
+        let ctx = ToolContext::new(&db);
+        let mut registry = Registry::new();
+        registry.register(probe("probe_writer", true)).unwrap();
+
+        db.set_setting("tool_always_allow", &json!(["probe_writer"]))
+            .unwrap();
+        db.set_setting("tool_press_only", &json!(["probe_writer"]))
+            .unwrap();
+
+        let reply = run(&registry, &ctx, "probe_writer", &json!({"path": "/tmp"})).unwrap();
+        assert!(reply.starts_with("PROPOSED"), "{reply}");
+        assert_eq!(consent::pending(&db, &registry).len(), 1);
+    }
+
     /// The list is advice, not authority. A tool that refuses pre-approval is proposed
     /// even when its name somehow sits on the always-allow list -- which is what a
     /// database written by an older version, or edited by hand, looks like.
@@ -1268,7 +1309,8 @@ mod tests {
         assert!(first.starts_with("PROPOSED"), "{first}");
         let id = consent::pending(&db, &registry)[0].id;
 
-        let result = consent::approve(&registry, &ctx, id, "operator").unwrap();
+        let result =
+            consent::approve(&registry, &ctx, id, "operator", consent::Approval::Pressed).unwrap();
         assert!(result.starts_with("saw"), "{result}");
         assert!(consent::pending(&db, &registry).is_empty());
 
@@ -1330,7 +1372,8 @@ mod tests {
 
         // And through the approval path, which is the road an elevation takes.
         let id = consent::propose(&db, "read_file", &args, false, Some("elevation"), None).unwrap();
-        let err = consent::approve(registry, &ctx, id, "operator").unwrap_err();
+        let err = consent::approve(registry, &ctx, id, "operator", consent::Approval::Pressed)
+            .unwrap_err();
         assert!(err.contains("off limits"), "{err}");
     }
 

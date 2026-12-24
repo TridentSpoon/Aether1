@@ -2240,7 +2240,12 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// somebody else, the answer the model gives once it can see the result is written into
 /// that member's conversation before this returns, and the approver is told whose it was
 /// rather than shown it -- approving a proposal is not a way to read somebody's chat.
-pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
+pub fn approve_action(
+    engine: &LlmEngine,
+    id: i64,
+    approver: &str,
+    via: tools::consent::Approval,
+) -> Result<Value, String> {
     let record = engine
         .db()
         .get_action(id)
@@ -2254,7 +2259,7 @@ pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Val
     let result = {
         let _speaking = crate::spaces::Speaking::begin(theirs.clone(), engine.db());
         let ctx = tools::ToolContext::new(engine.db());
-        tools::consent::approve(tools::registry(), &ctx, id, approver)?
+        tools::consent::approve(tools::registry(), &ctx, id, approver, via)?
     };
 
     let mine = crate::spaces::current();
@@ -2551,6 +2556,18 @@ pub fn reject_action(engine: &LlmEngine, id: i64) -> Result<(), String> {
 /// Adds or removes a tool from the list the operator has stopped being asked about.
 pub fn set_always_allowed(engine: &LlmEngine, tool: String, allowed: bool) -> Result<(), String> {
     tools::consent::set_always_allowed(engine.db(), tools::registry(), &tool, allowed)
+}
+
+/// Adds or removes a tool from the list that may only be approved by a press at this
+/// machine. `via` is how *this* request arrived, because switching the requirement on is
+/// itself something only a press may do.
+pub fn set_press_only(
+    engine: &LlmEngine,
+    tool: String,
+    required: bool,
+    via: tools::consent::Approval,
+) -> Result<(), String> {
+    tools::consent::set_press_only(engine.db(), tools::registry(), &tool, required, via)
 }
 
 /// What the selected persona reads without asking, and the folders the operator has added

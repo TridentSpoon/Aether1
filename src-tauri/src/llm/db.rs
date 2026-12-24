@@ -216,6 +216,18 @@ pub struct ActionRecord {
     /// operator had pre-approved for this tool, "automatic" for a read-only call that
     /// needed no approval at all. None while a proposal is still waiting.
     pub approved_by: Option<String>,
+    /// How the answer reached the machine: `pressed` (a trusted click in the desktop
+    /// window), `window` (the desktop window, but not from a press -- something in the page
+    /// called it), `api` (over HTTP: the browser HUD, a paired device, or any program
+    /// holding this machine's key), or `rule` (nobody answered; a standing pre-approval
+    /// covered it). None on a proposal still waiting, and on every row written before the
+    /// column existed -- which reads as "not recorded", never as a press.
+    ///
+    /// Kept apart from `approved_by` because they are different facts. `approved_by` is
+    /// who, and on loopback every caller is the owner, so it cannot tell a finger from a
+    /// `curl`. This can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_via: Option<String>,
     /// Why this needed asking about, when the answer is not simply "it changes something".
     /// An out-of-domain read carries the persona and the field it falls outside, so the
     /// approval card can say what is unusual about the request and the log can still answer
@@ -382,6 +394,23 @@ impl MemoryDb {
         // before the column have none, and are simply not recoverable.
         if !columns.iter().any(|c| c == "turn") {
             conn.execute("ALTER TABLE action_log ADD COLUMN turn INTEGER", [])?;
+        }
+
+        // Which door the answer came through -- see `tools::consent::Approval`.
+        //
+        // `approved_by` says *who*, and has always been doing two jobs at once: it holds a
+        // person's name for an answered card and the name of a rule ("always-allow",
+        // "automatic") for a call nobody answered. Neither tells you whether a human was
+        // present. A proposal approved by a program holding this machine's key is recorded
+        // as the operator, because on loopback the caller *is* the owner, and the log then
+        // says the operator did something the operator never saw.
+        //
+        // So this column answers the other question: a press in the desktop window, a call
+        // over the HTTP API, or no answer at all because a standing rule covered it. Rows
+        // written before it have none, and "we did not record it" is the honest reading --
+        // which is why nothing here fills in a guess for them.
+        if !columns.iter().any(|c| c == "approved_via") {
+            conn.execute("ALTER TABLE action_log ADD COLUMN approved_via TEXT", [])?;
         }
 
         // How old each member is, for child and teen accounts (`members::AgeGroup`).
@@ -1319,13 +1348,32 @@ impl MemoryDb {
         Ok(())
     }
 
+    /// Records which door an action's go-ahead came through (`tools::consent::Approval`).
+    ///
+    /// Separate from `set_action_outcome`, and written *before* the tool runs rather than
+    /// after it, for the same reason the log row itself goes in before the call: a tool
+    /// that hangs or takes the process down with it must still leave behind how it came to
+    /// be running. A route is also a fact about the answer, not about the result, so it
+    /// should not wait on one.
+    ///
+    /// Written once. A second write would let a later caller restate how an earlier
+    /// decision was made, which is the one thing this column exists to prevent, so the
+    /// `IS NULL` guard is the point of the statement rather than an optimisation.
+    pub fn set_action_route(&self, id: i64, via: &str) -> rusqlite::Result<()> {
+        self.connect()?.execute(
+            "UPDATE action_log SET approved_via = ?2 WHERE id = ?1 AND approved_via IS NULL",
+            params![id, via],
+        )?;
+        Ok(())
+    }
+
     /// Actions waiting for the operator, oldest first -- the order they should be answered
     /// in. Read from the table rather than from memory, so a proposal outlives a restart
     /// and can't be silently lost when the app is closed with a card still on screen.
     pub fn pending_actions(&self) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log WHERE status = 'proposed' ORDER BY id ASC",
         )?;
@@ -1391,7 +1439,7 @@ impl MemoryDb {
     ) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log \
              WHERE tool IN ('search_web', 'fetch_url') AND status = 'executed' \
@@ -1406,7 +1454,7 @@ impl MemoryDb {
     pub fn get_action(&self, id: i64) -> rusqlite::Result<Option<ActionRecord>> {
         self.connect()?
             .query_row(
-                "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+                "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
                  FROM action_log WHERE id = ?1",
                 params![id],
@@ -1448,7 +1496,7 @@ impl MemoryDb {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log WHERE session_id = ?1 AND turn = ?2 ORDER BY id ASC",
         )?;
@@ -1476,7 +1524,7 @@ impl MemoryDb {
     pub fn recent_actions(&self, limit: u32) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log ORDER BY id DESC LIMIT ?1",
         )?;
@@ -1492,7 +1540,7 @@ impl MemoryDb {
     ) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, session_id \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, session_id \
              FROM action_log WHERE session_id = ?1 AND tool LIKE 'code_engine:%' \
              ORDER BY id DESC LIMIT ?2",
         )?;
@@ -1805,9 +1853,10 @@ fn action_from_row(row: &rusqlite::Row) -> rusqlite::Result<ActionRecord> {
         undo: undo_raw.and_then(|u| serde_json::from_str(&u).ok()),
         approved_by: row.get(8)?,
         reason: row.get(9)?,
+        approved_via: row.get(10)?,
         preview: None,
         always_allowable: None,
-        session_id: row.get(10)?,
+        session_id: row.get(11)?,
     })
 }
 
