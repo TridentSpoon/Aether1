@@ -63,12 +63,17 @@ use serde_json::{json, Value};
 use crate::llm::MemoryDb;
 use crate::tools::{Outcome, Tool, ToolContext};
 
-/// The ten classes. Fixed, assigned once, and never grown.
+/// The classes. Fixed, assigned once, and grown only when a subject has no home at all.
 ///
-/// Ten because Dewey's ten is the right number for a reason that has nothing to do with
-/// libraries: it is the largest set a reader takes in at a glance, and the always-loaded
-/// cost is paid per class. A class whose scope note has to be read twice is a class that
-/// should have been two divisions of another.
+/// Ten numbered ones, because Dewey's ten is the right number for a reason that has nothing
+/// to do with libraries: it is the largest set a reader takes in at a glance, and the
+/// always-loaded cost is paid per class. A class whose scope note has to be read twice is a
+/// class that should have been two divisions of another.
+///
+/// Then one lettered one. The ten describe the operator's world; the companion herself was
+/// in none of them, so what she settled about her own taste was either misfiled under 100
+/// ("The operator ... their preferences") or left unfiled. See its own entry below for why
+/// it could not simply be an eleventh number.
 ///
 /// The scope notes matter more than the names. The model is choosing a class from this table
 /// alone, with no examples and no list of what is filed where, so each line has to say what
@@ -126,6 +131,24 @@ const CLASSES: &[(&str, &str, &str)] = &[
         "what turned out to be wrong, and what stopped being true but is kept rather than \
          deleted",
     ),
+    /* The one class that is not about the operator's world, and the one whose code is not a
+    digit.
+
+    A class is the *first character* of a code, so the ten digits are the ten classes and
+    there is no eleventh number to give out: `950` is division 95 of class 900, not a class
+    of its own. Lettering this one is therefore not decoration -- it is the only way a
+    top-level class can exist beside the ten, and it says the right thing besides. Everything
+    numbered is what she knows about the operator and their machine; the lettered class is
+    what she has settled about herself, and the two can never be filed in the same drawer.
+
+    Scope is written to push back against the nearest mistake, which is 100: a favourite
+    colour belongs here when it is *hers* and there when it is *theirs*. */
+    (
+        "A00",
+        "Yourself",
+        "what you have settled about yourself -- your own preferences, taste and habits; the \
+         operator's belong in 100",
+    ),
 ];
 
 /// The class a note gets when it declares none.
@@ -153,7 +176,7 @@ const MAX_DESCRIPTION_CHARS: usize = 120;
 /// vault, writing a note invalidates the attention cache for every turn that follows.
 pub fn class_table() -> String {
     let mut out = String::from(
-        "\n[MEMORY CLASSES]\nEvery note is filed under one of ten classes. This table is the \
+        "\n[MEMORY CLASSES]\nEvery note is filed under one of these classes. This table is the \
          whole catalogue you get for free -- it does not list notes, and it does not change. \
          To find a note, call find_memory with a class and narrow: find_memory(class: \"2\") \
          gives the divisions in use under 200, find_memory(class: \"21\") gives the notes \
@@ -211,7 +234,10 @@ pub fn classify(text: &str, note: &str) -> Filed {
     let class = crate::tools::skills::frontmatter_value(frontmatter, "class")
         .map(|c| c.trim().to_string())
         .filter(|c| is_code(c))
-        .map(|c| format!("{c:0<3}"))
+        // Upper-cased here for the same reason it is padded here: one width and one spelling,
+        // decided at the single place a class enters the program. `class: a00` is the
+        // lettered class written in lower case, not an unfiled note.
+        .map(|c| format!("{:0<3}", c.to_ascii_uppercase()))
         .unwrap_or_else(|| UNFILED.to_string());
 
     let description = crate::tools::skills::frontmatter_value(frontmatter, "description")
@@ -258,9 +284,12 @@ pub fn classify(text: &str, note: &str) -> Filed {
 /// being rejected. Being strict about this would mean a typo in a header silently unfiles a
 /// note, and an unfiled note is the one failure mode this module exists to avoid.
 fn is_code(code: &str) -> bool {
-    let code = code.trim();
+    let code = code.trim().to_ascii_uppercase();
+    // The first character picks the class and may be a letter -- `A00` is the companion's
+    // own. Everything after it is a digit whichever class it is, because divisions and
+    // sections are numbered in all of them.
     (1..=3).contains(&code.len())
-        && code.chars().all(|c| c.is_ascii_digit())
+        && code[1..].chars().all(|c| c.is_ascii_digit())
         && CLASSES
             .iter()
             .any(|(class, _, _)| class.starts_with(&code[..1]))
@@ -312,12 +341,19 @@ fn filed_in(root: &Path) -> (Vec<Filed>, bool) {
 /// | `210`, `21` | division 21 |
 /// | `213` | section 213 |
 fn as_prefix(asked: &str) -> String {
-    let asked: String = asked
-        .trim()
-        .chars()
-        .filter(char::is_ascii_digit)
-        .take(3)
-        .collect();
+    let upper = asked.trim().to_ascii_uppercase();
+    /* The lettered class first, and only when the whole request *is* one: the digit filter
+    below cannot see an `A`, and a filter that kept letters too would read "class 200" as
+    `CLA`. So `A`, `A0`, `A00` and `A1` are matched exactly, and everything else falls
+    through to the numbered classes unchanged. */
+    let lettered = (1..=3).contains(&upper.len())
+        && upper.starts_with('A')
+        && upper[1..].chars().all(|c| c.is_ascii_digit());
+    let asked: String = if lettered {
+        upper
+    } else {
+        upper.chars().filter(char::is_ascii_digit).take(3).collect()
+    };
 
     match asked.len() {
         // A class or a division, written at its own length: it already says what it means.
@@ -382,7 +418,7 @@ fn walk_notes(db: &MemoryDb, asked: &str, notes: &[Filed], partial: bool) -> Str
         return render_notes(notes, UNFILED, |note| note.class == UNFILED, partial);
     }
 
-    // No class asked for: the ten classes with what is actually in them. This is a tool
+    // No class asked for: every class with what is actually in them. This is a tool
     // reply rather than the prompt's table, so counts are fine here -- see the note at the
     // top of this file about why they are not fine there.
     if prefix.is_empty() {
@@ -404,7 +440,7 @@ fn walk_notes(db: &MemoryDb, asked: &str, notes: &[Filed], partial: bool) -> Str
 }
 
 fn render_classes(notes: &[Filed], partial: bool) -> String {
-    let mut out = String::from("The ten classes, and how many notes are filed under each.\n\n");
+    let mut out = String::from("The classes, and how many notes are filed under each.\n\n");
     for (code, name, _) in CLASSES {
         let count = notes
             .iter()
@@ -425,7 +461,9 @@ fn render_classes(notes: &[Filed], partial: bool) -> String {
              them. They are still found by search_memory.\n"
         ));
     }
-    out.push_str("\nNarrow with a digit -- find_memory(class: \"2\") for the divisions under 200.");
+    out.push_str(
+        "\nNarrow with a class code -- find_memory(class: \"2\") for the divisions under 200.",
+    );
     if partial {
         out.push_str(&format!(
             "\nOnly the first {MAX_NOTES_SCANNED} notes were counted; the vault is larger."
@@ -438,8 +476,9 @@ fn render_divisions(notes: &[Filed], class: &str, partial: bool) -> String {
     let Some((code, name, scope)) = CLASSES.iter().find(|(code, _, _)| code.starts_with(class))
     else {
         return format!(
-            "There is no class {class}. The classes are 000 to 900 in hundreds; call \
-             find_memory with no class to see them."
+            "There is no class {class}. The classes are 000 to 900 in hundreds, plus A00 \
+             for what you have settled about yourself; call find_memory with no class to see \
+             them."
         );
     };
 
@@ -573,7 +612,7 @@ impl Tool for FindMemory {
             "properties": {
                 "class": {
                     "type": "string",
-                    "description": "A class code, one to three digits. \"2\" or \"200\" for everything about machines, \"21\" for one division of it, \"213\" for one section. Omit it for the ten classes and what each holds. \"unfiled\" for notes with no class yet."
+                    "description": "A class code, one to three characters. \"2\" or \"200\" for everything about machines, \"21\" for one division of it, \"213\" for one section, \"A\" or \"A00\" for what you have settled about yourself. Omit it for every class and what each holds. \"unfiled\" for notes with no class yet."
                 },
                 "include_closed": {
                     "type": "boolean",
@@ -725,6 +764,11 @@ mod tests {
         assert_eq!(as_prefix(""), "");
         // 000 is a real class, not an empty request.
         assert_eq!(as_prefix("000"), "0");
+        // And the lettered class, which the digit filter below it cannot see.
+        assert_eq!(as_prefix("A00"), "A");
+        assert_eq!(as_prefix("a00"), "A");
+        assert_eq!(as_prefix("A"), "A");
+        assert_eq!(as_prefix("A0"), "A0");
     }
 
     /// The circle driving the real app found: a division written at its own length must
@@ -940,5 +984,65 @@ mod tests {
         let top = walk(&db, "", false);
         assert!(top.contains("2 closed note(s) are hidden"), "{top}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Why the companion's class is a letter, as an executable statement of it.
+    ///
+    /// A class is the first character of a code, so an eleventh *number* cannot exist: `950`
+    /// is division 95 of class 900 and would walk straight into the operator's retired
+    /// notes. This was nearly shipped as `950` before anyone checked.
+    #[test]
+    fn an_eleventh_numbered_class_would_have_been_a_division_of_the_ninth() {
+        assert_eq!(as_prefix("950"), "95");
+        assert_eq!(
+            CLASSES
+                .iter()
+                .find(|(code, _, _)| code.starts_with("9"))
+                .map(|(_, name, _)| *name),
+            Some("Corrections and retired notes"),
+            "a 9-something code belongs to the ninth class, whatever is meant by it"
+        );
+
+        // The lettered one, by contrast, cannot be reached from any digit.
+        assert!(is_code("A00"));
+        assert!(is_code("A"));
+        assert!(!is_code("B00"), "only the classes that exist are codes");
+        for (code, _, _) in CLASSES.iter().filter(|(code, _, _)| *code != "A00") {
+            assert!(
+                !code.starts_with('A'),
+                "{code} would collide with the lettered class"
+            );
+        }
+    }
+
+    /// Case is settled at the one place a class enters the program, next to the padding and
+    /// for the same reason: one spelling downstream, so `class: a00` is the lettered class
+    /// rather than an unfiled note.
+    #[test]
+    fn the_lettered_class_is_normalised_where_it_is_read() {
+        assert_eq!(
+            classify("---\nclass: a00\n---\n# Me\n", "self.md").class,
+            "A00"
+        );
+        assert_eq!(
+            classify("---\nclass: A\n---\n# Me\n", "self.md").class,
+            "A00"
+        );
+    }
+
+    /// The walk reaches her note, and the class listing names the class even when it is
+    /// empty -- an operator reading the table has to be able to see that the drawer exists
+    /// before anything is in it.
+    #[test]
+    fn the_walk_reaches_what_she_settled_about_herself() {
+        let notes = vec![note("A00", "self.md"), note("100", "profile.md")];
+        let classes = render_classes(&notes, false);
+        assert!(classes.contains("A00  Yourself — 1 note"), "{classes}");
+
+        let out = render_divisions(&notes, "A", false);
+        assert!(out.contains("self.md"), "{out}");
+        assert!(
+            !out.contains("profile.md"),
+            "the operator's class must not be dragged in by the walk: {out}"
+        );
     }
 }

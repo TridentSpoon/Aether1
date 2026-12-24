@@ -38,6 +38,7 @@
 //     asked a question whose answer *is* the prose, and sending it back on the next turn
 //     instead would cost a round trip on exactly the small local models this is sized for.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -338,18 +339,112 @@ pub fn installed_in(root: &Path) -> Vec<Skill> {
     skills
 }
 
+/// The function words that are dropped from a query, whatever their length.
+///
+/// The length cut below is not enough on its own, and the measurement that proves it is
+/// worth keeping: scored against the nineteen published `anthropics/skills` with a frozen
+/// trigger set, "What is the capital of France?" returned eighteen of the nineteen and put
+/// `theme-factory` first -- because "the" survived the three-character cut and is a
+/// substring of "theme", which the old scorer read as a name match worth eight points.
+///
+/// Deliberately short and closed. This is a list of words that carry no subject in any
+/// query, not a stopword corpus: a long list starts dropping words an operator might have
+/// named a skill after, and there is no way to tell from inside the function whether
+/// "file" is noise or the whole question.
+const STOPWORDS: &[&str] = &[
+    "about", "after", "again", "also", "and", "any", "are", "because", "been", "before", "being",
+    "both", "but", "can", "did", "does", "doing", "done", "during", "each", "every", "for", "from",
+    "had", "has", "have", "here", "how", "into", "its", "just", "many", "more", "most", "much",
+    "not", "only", "other", "over", "own", "same", "some", "such", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "under", "very", "was", "were",
+    "what", "when", "where", "which", "while", "who", "why", "will", "with", "would", "you",
+    "your",
+];
+
+/// One word reduced to the form it is compared in: lowercased, and a single trailing "s"
+/// taken off anything four characters or longer.
+///
+/// Crude on purpose, and applied to both sides so it cannot disagree with itself. It exists
+/// because the comparison below is by whole word rather than by substring, and whole-word
+/// matching with no plural rule loses "Merge these two PDFs" against a skill named `pdf`.
+/// Four characters is the floor so that "its", "has" and "gas" survive intact.
+fn normalise(word: &str) -> String {
+    let word = word.to_lowercase();
+    match word.strip_suffix('s') {
+        Some(stem) if word.chars().count() >= 4 => stem.to_string(),
+        _ => word,
+    }
+}
+
+/// Every word in a piece of text, in the form terms are compared in.
+///
+/// A set rather than a list: a skill does not answer a query better for repeating a word,
+/// and the bodies this runs over average about 15 KB, where counting occurrences would be
+/// ranking by verbosity.
+fn words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(normalise)
+        .collect()
+}
+
 /// The words a query and a skill are compared on.
 ///
-/// Lowercased, split on anything that is not alphanumeric, and anything shorter than three
-/// characters dropped. The short words are the ones that match everything -- "a", "in",
-/// "the", and "my" -- and a scorer that counts them ranks by sentence length instead of by
-/// subject.
+/// Lowercased, split on anything that is not alphanumeric, anything shorter than three
+/// characters dropped, the function words in `STOPWORDS` dropped whatever their length, and
+/// what is left reduced by `normalise`. The short words are the ones that match everything
+/// -- "a", "in", and "my" -- and a scorer that counts them ranks by sentence length instead
+/// of by subject.
 fn terms(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() >= 3)
-        .map(str::to_string)
+        .filter(|word| !STOPWORDS.contains(word))
+        .map(normalise)
         .collect()
+}
+
+/// The phrases a skill uses to say what it is *not* for.
+///
+/// Closed and short, and every one of them is an explicit instruction to the reader rather
+/// than a hedge: "however", "but" and "prefer" are deliberately absent, because a
+/// description that merely qualifies itself is still claiming the subject it qualifies.
+///
+/// Matched case-insensitively against the description, and the earliest one found cuts it in
+/// two. This reads the convention the skills themselves follow -- say what the skill is for,
+/// then say what it is not for, in that order, last -- rather than trying to parse English.
+const EXCLUSION_MARKERS: &[&str] = &[
+    "do not use",
+    "don't use",
+    "do not trigger",
+    "don't trigger",
+    "do not apply",
+    "never use",
+    "never trigger",
+    "not for ",
+    "skip only",
+    "skip when",
+    "skip if",
+];
+
+/// A description cut into what the skill claims and what it disclaims.
+///
+/// Both halves matter and they matter differently: a word in the first half is the skill
+/// saying "this is my subject", and the same word in the second half is the skill saying
+/// "this is the one you want instead", which is the *opposite* signal, not a weaker one.
+/// Treating the second half as silence would still leave `xlsx` losing "make me a
+/// spreadsheet" to whichever other skill happened to mention the word in passing; treating
+/// it as a penalty is what makes the author's own effort count.
+fn claim_and_disclaimer(description: &str) -> (&str, &str) {
+    let lower = description.to_lowercase();
+    match EXCLUSION_MARKERS
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()
+    {
+        Some(at) => description.split_at(at),
+        None => (description, ""),
+    }
 }
 
 /// How well a skill answers a query. Zero means it does not.
@@ -359,23 +454,60 @@ fn terms(text: &str) -> Vec<String> {
 /// to be and the body is where a word can appear in passing. There is no corpus here to
 /// weight terms against -- an operator has tens of skills, not thousands -- and a scorer
 /// nobody can predict is worse for this than one that is obviously about word overlap.
-fn score(skill: &Skill, query: &[String]) -> u32 {
-    let name = skill.name.to_lowercase();
-    let description = skill.description.to_lowercase();
-    let body = skill.body.to_lowercase();
+///
+/// The comparison is by whole word. It used to be `contains`, and a substring match over a
+/// 15 KB body is not a weak signal but a wrong one: it is how "the" reached `theme-factory`
+/// through its name, and the same fault the vault's own search still has.
+fn score(skill: &Skill, query: &[String]) -> i32 {
+    let (claim, disclaimer) = claim_and_disclaimer(&skill.description);
+    let name = words(&skill.name);
+    let claimed = words(claim);
+    let disclaimed = words(disclaimer);
+    let body = words(&skill.body);
     let mut total = 0;
     for term in query {
-        if name.contains(term.as_str()) {
+        if name.contains(term) {
             total += 8;
         }
-        if description.contains(term.as_str()) {
+        if claimed.contains(term) {
             total += 4;
         }
-        if body.contains(term.as_str()) {
+        // As heavy as a name match, and negative, so that a skill which has gone to the
+        // trouble of naming the word it does not want is pushed under one that merely
+        // mentions it -- and under zero, where `rank` drops it, when that is all it had.
+        //
+        // Only when the claim half does not use the word as well. A word in both halves is
+        // the ordinary way one of these is written -- `docx` says it is for "document
+        // generation" and then that it is not for "coding tasks unrelated to document
+        // generation" -- and penalising that cost `docx` its own "Turn these notes into a
+        // Word document", which is measured and was the first version of this.
+        if disclaimed.contains(term) && !claimed.contains(term) {
+            total -= 8;
+        }
+        if body.contains(term) {
             total += 1;
         }
     }
     total
+}
+
+/// Whether a skill's own claim about itself answers the query at all -- its name or its
+/// description, never its body.
+///
+/// This is the gate, and the body is only ever a tiebreak behind it. Measured: the nineteen
+/// published skills average 15,734 bytes of body, "this" appears in eighteen of the
+/// nineteen and "file" in sixteen, so a scorer that lets the body create a match returns
+/// most of the catalogue for any English sentence -- thirteen of nineteen for "Tell me a
+/// joke about cats", eleven of them on a body word alone. A skill's frontmatter is where it
+/// says what it is for, and the spec's own advice is to write that description for exactly
+/// this question; the body is where it explains how, in prose that mentions everything it
+/// touches on the way past.
+fn claims_the_query(skill: &Skill, query: &[String]) -> bool {
+    let name = words(&skill.name);
+    let claimed = words(claim_and_disclaimer(&skill.description).0);
+    query
+        .iter()
+        .any(|term| name.contains(term) || claimed.contains(term))
 }
 
 /// The skills that answer a query, best first.
@@ -392,8 +524,9 @@ pub fn rank(skills: Vec<Skill>, query: &str) -> Vec<Skill> {
     if query.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u32, Skill)> = skills
+    let mut scored: Vec<(i32, Skill)> = skills
         .into_iter()
+        .filter(|skill| claims_the_query(skill, &query))
         .map(|skill| (score(&skill, &query), skill))
         .filter(|(score, _)| *score > 0)
         .collect();
@@ -576,6 +709,65 @@ impl Tool for FindSkill {
 // `code_policy::DIR`. They are deliberately not here: the search and the format are the
 // part worth landing first, and reading a second root is a change to what a *project* is
 // trusted to tell the model, which is `code_policy`'s question rather than this module's.
+
+// -------------------------------------------------------- the skill that ships with A1
+
+/// Set once, on the first run, to record that the bundled skills have been offered.
+const SEEDED_SETTING: &str = "bundled_skills_seeded";
+
+/// The skills AETHER1 ships with, by folder name under `skills/` in the installation.
+///
+/// One, so far, and it earns its place for a reason worth stating: `compose_song` writes
+/// in a language whose author says in his own documentation that its notation and function
+/// names change between versions and that code written for any similar language does not
+/// run. A model composing from memory writes something that looks right and fails on the
+/// first method name. The skill is how it reads the language instead of remembering it,
+/// and there is no point shipping the tool without it.
+const BUNDLED: &[&str] = &["walzer-song"];
+
+/// Copies the bundled skills into the operator's skills folder on a fresh install, once.
+///
+/// The flag is what makes "once" true, and it matters more here than for a settings
+/// default: a skill is a folder of files the operator can open and edit. Re-copying on
+/// every launch would quietly undo their changes, and deleting a skill they did not want
+/// would achieve nothing. So this runs once, never overwrites a folder that is already
+/// there, and after that the copy is theirs.
+pub fn seed_bundled(db: &crate::llm::MemoryDb) {
+    if db.get_setting_bool(SEEDED_SETTING, false) {
+        return;
+    }
+    let Some(installed) = root() else { return };
+    let from = crate::project_root().join(DIR_NAME);
+    for name in BUNDLED {
+        let source = from.join(name);
+        let target = installed.join(name);
+        if !source.is_dir() || target.exists() {
+            continue;
+        }
+        if let Err(e) = copy_tree(&source, &target) {
+            eprintln!("[AETHER1] the {name} skill could not be installed: {e}");
+        }
+    }
+    let _ = db.set_setting(SEEDED_SETTING, &serde_json::json!(true));
+}
+
+/// A plain recursive copy of a folder of text files. Files only: a skill that shipped a
+/// symlink would be a skill pointing somewhere off this folder, and `find_skill` reports
+/// paths for the model to read.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -797,6 +989,206 @@ mod tests {
         let mentioned = skill("unrelated", "Unrelated.", "Mentions a release in passing.");
         assert!(score(&named, &query) > score(&described, &query));
         assert!(score(&described, &query) > score(&mentioned, &query));
+    }
+
+    /// Why `STOPWORDS` exists, with the query that found it.
+    ///
+    /// "the" clears the three-character cut, and the old scorer compared by substring, so
+    /// it matched `theme-factory` by name for eight points. Driven against the nineteen
+    /// published `anthropics/skills`, "What is the capital of France?" came back with
+    /// eighteen of the nineteen, `theme-factory` first.
+    #[test]
+    fn a_stopword_inside_a_name_is_not_a_match() {
+        let skills = vec![
+            skill("theme-factory", "Build a visual theme.", "Themes."),
+            skill("pdf", "Work with PDF files.", "PDFs."),
+        ];
+        assert!(rank(skills, "What is the capital of France?").is_empty());
+    }
+
+    /// A word that only appears inside a longer word is not that word.
+    #[test]
+    fn a_term_matches_a_whole_word_and_not_a_fragment() {
+        let car = skill("garage", "Where the car is kept.", "Nothing.");
+        assert_eq!(score(&car, &terms("car")), 4);
+        let carries = skill("courier", "Carries parcels.", "Nothing.");
+        assert_eq!(score(&carries, &terms("car")), 0);
+    }
+
+    /// Whole-word matching with no plural rule loses "Merge these two PDFs" against a skill
+    /// called `pdf`, which is why `normalise` exists. Both sides are reduced the same way.
+    #[test]
+    fn a_plural_in_the_query_finds_the_singular_skill() {
+        let hits = rank(
+            vec![skill("pdf", "Work with PDF files.", "Nothing.")],
+            "Merge these two PDFs into one file",
+        );
+        assert_eq!(hits.len(), 1);
+    }
+
+    /// The body ranks a match. It cannot create one.
+    ///
+    /// Measured on the nineteen published skills: bodies average 15,734 bytes, "this"
+    /// appears in eighteen of the nineteen and "file" in sixteen, so a body that can create
+    /// a match returns most of the catalogue for any English sentence -- thirteen of
+    /// nineteen for "Tell me a joke about cats", eleven of those on a body word alone.
+    #[test]
+    fn the_body_ranks_a_match_but_cannot_create_one() {
+        let mentions = skill(
+            "unrelated",
+            "Nothing to do with it.",
+            "Along the way this mentions docker once.",
+        );
+        assert!(score(&mentions, &terms("docker")) > 0);
+        assert!(rank(vec![mentions], "docker").is_empty());
+
+        // And it still breaks a tie between two skills that both claim the query.
+        let claims_only = skill("docker-build", "Build an image.", "Nothing.");
+        let claims_and_says = skill("docker-build", "Build an image.", "Uses docker.");
+        let query = terms("docker");
+        assert!(score(&claims_and_says, &query) > score(&claims_only, &query));
+    }
+
+    /// A frozen trigger set, positives and negative near-misses together, in the shape
+    /// pascalorg/editor ships beside each of its skills.
+    ///
+    /// The descriptions are the real frontmatter of the published skills, shortened. Driven
+    /// against all nineteen of them this scored 3/12 before the three fixes above and 10/12
+    /// after; the two it still fails are the negation case pinned in the test below, which
+    /// wants a mechanism this scorer does not have.
+    #[test]
+    fn a_frozen_trigger_set_of_positives_and_near_misses() {
+        let installed = || {
+            vec![
+                skill(
+                    "xlsx",
+                    "Use this skill any time a spreadsheet file is the primary input or output.",
+                    "Excel workbooks, formulas, charts and cell formatting.",
+                ),
+                skill(
+                    "pptx",
+                    "Creating slide decks, pitch decks, or presentations as PowerPoint files.",
+                    "Slides, layouts, speaker notes and templates.",
+                ),
+                skill(
+                    "pdf",
+                    "Reading, combining, splitting and filling PDF files and forms.",
+                    "Pages, rotation, watermarks and OCR over scanned documents.",
+                ),
+                skill(
+                    "skill-creator",
+                    "Create new skills, modify existing skills, and measure skill performance.",
+                    "Evals, descriptions and packaging.",
+                ),
+                skill(
+                    "academy-guide",
+                    "Recommends matching courses and tutorials from Claude Academy.",
+                    "Learning paths for people getting started with a Claude product.",
+                ),
+            ]
+        };
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                "Make me a spreadsheet of the quarterly numbers",
+                Some("xlsx"),
+            ),
+            ("Build me a slide deck for Monday", Some("pptx")),
+            ("Merge these two PDFs into one file", Some("pdf")),
+            (
+                "Write a skill that checks our deploy steps",
+                Some("skill-creator"),
+            ),
+            // Near-misses. Nothing installed answers any of these, and a scorer that
+            // returns something anyway is worse than one that returns nothing: it spends
+            // the operator's turn and teaches the model that looking always finds.
+            ("What is the capital of France?", None),
+            ("How much RAM does this machine have?", None),
+            ("Tell me a joke about cats", None),
+            ("Restart the Ollama service", None),
+        ];
+        for (prompt, expected) in cases {
+            let hits = rank(installed(), prompt);
+            match expected {
+                Some(name) => assert_eq!(
+                    hits.first().map(|s| s.name.as_str()),
+                    Some(*name),
+                    "{prompt:?} should reach {name}, got {:?}",
+                    hits.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+                ),
+                None => assert!(
+                    hits.is_empty(),
+                    "{prompt:?} should reach nothing, got {:?}",
+                    hits.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+                ),
+            }
+        }
+    }
+
+    /// A word a description names only to *exclude* itself used to score as if it had been
+    /// claimed, and it decided two queries outright: `docx` won "make me a spreadsheet"
+    /// because it ends "Do NOT use for PDFs, spreadsheets, Google Docs...", and `claude-api`
+    /// won "restart the Ollama service" because its own SKIP clause names Ollama. Driven
+    /// against the nineteen published skills, both are now out of their query's results
+    /// entirely rather than first.
+    #[test]
+    fn a_word_a_description_excludes_counts_against_it() {
+        let docx = skill(
+            "docx",
+            "Create and edit Word documents. Do NOT use for PDFs, spreadsheets, or Google Docs.",
+            "Nothing.",
+        );
+        let xlsx = skill(
+            "xlsx",
+            "Use this skill any time a spreadsheet file is the primary input or output.",
+            "Nothing.",
+        );
+        assert!(score(&docx, &terms("spreadsheet")) < 0);
+        let hits = rank(vec![docx, xlsx], "Make me a spreadsheet");
+        assert_eq!(
+            hits.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["xlsx"],
+            "the disclaimer should take docx out, not merely demote it"
+        );
+    }
+
+    /// And a word in *both* halves is claimed, not disclaimed.
+    ///
+    /// This is the ordinary way one of these is written -- `docx` says it is for "document
+    /// generation" and then that it is not for "coding tasks unrelated to document
+    /// generation" -- and penalising it cost `docx` its own "Turn these notes into a Word
+    /// document". Measured: that was the first cut of this and it scored 9/12 where the
+    /// version without any negation handling scored 10.
+    #[test]
+    fn a_word_used_on_both_sides_is_still_a_claim() {
+        let both = skill(
+            "docx",
+            "Turn content into a polished Word document. \
+             Do NOT use for coding tasks unrelated to document generation.",
+            "Nothing.",
+        );
+        assert!(score(&both, &terms("document")) > 0);
+        assert!(!rank(vec![both], "Turn these notes into a Word document").is_empty());
+    }
+
+    /// Where word overlap runs out, pinned so that the floor is a known one.
+    ///
+    /// "Make me a spreadsheet of the quarterly numbers" reaches `xlsx` through one claim
+    /// word, "spreadsheet", and any skill whose description happens to say "make" reaches it
+    /// through one claim word too -- and a tie is broken by name. Measured across the
+    /// nineteen, "make" is in 2 descriptions and "spreadsheet" in 1, so weighting by how
+    /// rare a term is would not separate them either; telling the subject from the verb needs
+    /// something this scorer does not have. Left as it is rather than tuned until this one
+    /// query passes, which would be fitting the weights to the test set.
+    #[test]
+    fn two_skills_matching_one_word_each_are_a_tie_the_name_breaks() {
+        let xlsx = skill(
+            "xlsx",
+            "Use this skill any time a spreadsheet file is the primary input or output.",
+            "Nothing.",
+        );
+        let maker = skill("gif-maker", "Make an animated GIF.", "Nothing.");
+        let query = terms("Make me a spreadsheet of the quarterly numbers");
+        assert_eq!(score(&xlsx, &query), score(&maker, &query));
     }
 
     #[test]

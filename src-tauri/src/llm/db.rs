@@ -216,6 +216,18 @@ pub struct ActionRecord {
     /// operator had pre-approved for this tool, "automatic" for a read-only call that
     /// needed no approval at all. None while a proposal is still waiting.
     pub approved_by: Option<String>,
+    /// How the answer reached the machine: `pressed` (a trusted click in the desktop
+    /// window), `window` (the desktop window, but not from a press -- something in the page
+    /// called it), `api` (over HTTP: the browser HUD, a paired device, or any program
+    /// holding this machine's key), or `rule` (nobody answered; a standing pre-approval
+    /// covered it). None on a proposal still waiting, and on every row written before the
+    /// column existed -- which reads as "not recorded", never as a press.
+    ///
+    /// Kept apart from `approved_by` because they are different facts. `approved_by` is
+    /// who, and on loopback every caller is the owner, so it cannot tell a finger from a
+    /// `curl`. This can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_via: Option<String>,
     /// Why this needed asking about, when the answer is not simply "it changes something".
     /// An out-of-domain read carries the persona and the field it falls outside, so the
     /// approval card can say what is unusual about the request and the log can still answer
@@ -384,6 +396,23 @@ impl MemoryDb {
             conn.execute("ALTER TABLE action_log ADD COLUMN turn INTEGER", [])?;
         }
 
+        // Which door the answer came through -- see `tools::consent::Approval`.
+        //
+        // `approved_by` says *who*, and has always been doing two jobs at once: it holds a
+        // person's name for an answered card and the name of a rule ("always-allow",
+        // "automatic") for a call nobody answered. Neither tells you whether a human was
+        // present. A proposal approved by a program holding this machine's key is recorded
+        // as the operator, because on loopback the caller *is* the owner, and the log then
+        // says the operator did something the operator never saw.
+        //
+        // So this column answers the other question: a press in the desktop window, a call
+        // over the HTTP API, or no answer at all because a standing rule covered it. Rows
+        // written before it have none, and "we did not record it" is the honest reading --
+        // which is why nothing here fills in a guess for them.
+        if !columns.iter().any(|c| c == "approved_via") {
+            conn.execute("ALTER TABLE action_log ADD COLUMN approved_via TEXT", [])?;
+        }
+
         // How old each member is, for child and teen accounts (`members::AgeGroup`).
         // Everybody is an adult until the owner says otherwise, which is what the default
         // on the column says for every row written before it existed.
@@ -394,6 +423,17 @@ impl MemoryDb {
         if !member_columns.iter().any(|c| c == "age_group") {
             conn.execute(
                 "ALTER TABLE members ADD COLUMN age_group TEXT NOT NULL DEFAULT 'adult'",
+                [],
+            )?;
+        }
+        // Whether this person shares the household's companion instead of having one of
+        // their own -- see `spaces::Space::self_space`. Everybody has their own until the
+        // owner says otherwise, which is what the default says for every existing row: the
+        // conservative direction, because switching a person to the shared one makes what
+        // their companion settled about herself readable by everyone in the house.
+        if !member_columns.iter().any(|c| c == "shares_aurora") {
+            conn.execute(
+                "ALTER TABLE members ADD COLUMN shares_aurora INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -417,6 +457,23 @@ impl MemoryDb {
                 "ALTER TABLE model_benchmarks ADD COLUMN timed_samples INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+
+        // Where a message went when the companion set it aside, and when. A pruned message
+        // is left exactly where it is -- its text untouched, its row in place, its position
+        // in the conversation unchanged -- and simply stops being sent. The column holds the
+        // name of the vault note it was archived into, so the operator can always read back
+        // what was taken out and who took it. Rows written before it have NULL, which is
+        // every message of every conversation that was never pruned.
+        let message_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !message_columns.iter().any(|c| c == "pruned_at") {
+            conn.execute("ALTER TABLE messages ADD COLUMN pruned_at TEXT", [])?;
+        }
+        if !message_columns.iter().any(|c| c == "pruned_into") {
+            conn.execute("ALTER TABLE messages ADD COLUMN pruned_into TEXT", [])?;
         }
 
         // What the house-rule check found, for the owner to read in Household. A flag
@@ -534,13 +591,13 @@ impl MemoryDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let total: usize = tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND pruned_at IS NULL",
             params![session_id],
             |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
         )?;
         let mut stmt = tx.prepare(
             "SELECT sender, text, timestamp, metadata FROM messages \
-             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+             WHERE session_id = ?1 AND pruned_at IS NULL ORDER BY id DESC LIMIT ?2",
         )?;
         let mut rows: Vec<Message> = stmt
             .query_map(params![session_id, limit], |row| {
@@ -558,6 +615,110 @@ impl MemoryDb {
         rows.reverse(); // oldest first, as `get_messages` returns them
         let before = total.saturating_sub(rows.len());
         Ok((rows, before))
+    }
+
+    /// The oldest messages of a conversation that are still being sent, for the companion
+    /// to set aside. Oldest first, with the row ids, so the caller can archive exactly what
+    /// it is about to stop sending.
+    ///
+    /// **Whole exchanges only, and that is what the trailing trim is for.** A conversation
+    /// is pairs, and a question archived without its answer -- or worse, an answer whose
+    /// question is gone -- reads as the companion having said something unprompted. So a
+    /// run that would end on a question gives the question back.
+    pub fn oldest_unpruned(
+        &self,
+        session_id: &str,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<(i64, Message)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, text, timestamp, metadata FROM messages \
+             WHERE session_id = ?1 AND pruned_at IS NULL ORDER BY id ASC LIMIT ?2",
+        )?;
+        let mut rows: Vec<(i64, Message)> = stmt
+            .query_map(params![session_id, limit], |row| {
+                let metadata: Option<String> = row.get(4)?;
+                Ok((
+                    row.get(0)?,
+                    Message {
+                        sender: row.get(1)?,
+                        text: row.get(2)?,
+                        timestamp: row.get(3)?,
+                        mode: crate::turn_mode::of(metadata.as_deref())
+                            .map(|mode| mode.key().to_string()),
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        while rows
+            .last()
+            .is_some_and(|(_, m)| m.sender.eq_ignore_ascii_case("user"))
+        {
+            rows.pop();
+        }
+        Ok(rows)
+    }
+
+    /// Stop sending these messages, and write down where they were archived.
+    ///
+    /// **Nothing is deleted.** The text stays in the row, `daily/` keeps the verbatim
+    /// journal it always did, and the archive note holds a second copy that the operator
+    /// can open. This marks which rows are no longer sent and nothing else, so putting them
+    /// back is one UPDATE and loses nothing -- which is the condition the operator set
+    /// before this was allowed to exist at all.
+    pub fn mark_pruned(&self, ids: &[i64], into: &str) -> rusqlite::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut marked = 0usize;
+        {
+            // The same clock the rows themselves are stamped with, so a prune and the
+            // messages it took are readable against each other.
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET pruned_at = CURRENT_TIMESTAMP, pruned_into = ?1 \
+                 WHERE id = ?2 AND pruned_at IS NULL",
+            )?;
+            for id in ids {
+                marked += stmt.execute(params![into, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(marked)
+    }
+
+    /// How many of a conversation's messages have been set aside, and the notes they went
+    /// into. For telling the model what it has already done, and the operator where to look.
+    pub fn pruned_summary(&self, session_id: &str) -> rusqlite::Result<(usize, Vec<String>)> {
+        let conn = self.connect()?;
+        let count: usize = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND pruned_at IS NOT NULL",
+            params![session_id],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT pruned_into FROM messages \
+             WHERE session_id = ?1 AND pruned_into IS NOT NULL ORDER BY pruned_into",
+        )?;
+        let notes: Vec<String> = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((count, notes))
+    }
+
+    /// Put back everything a note archived, so the conversation is whole again.
+    ///
+    /// The other half of "non-destructive", and here rather than only in a comment: a
+    /// capability that can be undone is one the operator can check, and one they can
+    /// refuse after the fact.
+    pub fn unprune(&self, session_id: &str, note: &str) -> rusqlite::Result<usize> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE messages SET pruned_at = NULL, pruned_into = NULL \
+             WHERE session_id = ?1 AND pruned_into = ?2",
+            params![session_id, note],
+        )
     }
 
     pub fn get_messages(&self, session_id: &str, limit: u32) -> rusqlite::Result<Vec<Message>> {
@@ -853,6 +1014,53 @@ impl MemoryDb {
         let changed = self.connect()?.execute(
             "UPDATE members SET age_group = ?2 WHERE id = ?1",
             params![id, group.key()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Whether this person shares the household's companion rather than having one of
+    /// their own.
+    ///
+    /// Unlike `age_group`, the owner is not special-cased: a household that wants one
+    /// companion for everybody wants the owner in it too, and there is nothing about
+    /// sharing a note of settled preferences that the owner needs protecting from.
+    ///
+    /// Somebody who is not a member any more shares nothing, which is the same answer as
+    /// `age_group` gives and for the same reason: their row is gone, so there is nothing to
+    /// read, and the safe reading of nothing is the narrower one.
+    pub fn member_shares_aurora(&self, id: &str) -> bool {
+        self.connect()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT shares_aurora FROM members WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .is_some_and(|flag| flag != 0)
+    }
+
+    /// Who shares, by id, for the Household list.
+    pub fn members_sharing_aurora(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashMap<String, bool>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT id, shares_aurora FROM members")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })?;
+        rows.collect()
+    }
+
+    /// Says whether this person shares the household's companion, and answers whether a row
+    /// changed -- `false` for somebody who does not live here.
+    pub fn set_member_shares_aurora(&self, id: &str, shares: bool) -> rusqlite::Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE members SET shares_aurora = ?2 WHERE id = ?1",
+            params![id, i64::from(shares)],
         )?;
         Ok(changed > 0)
     }
@@ -1319,13 +1527,32 @@ impl MemoryDb {
         Ok(())
     }
 
+    /// Records which door an action's go-ahead came through (`tools::consent::Approval`).
+    ///
+    /// Separate from `set_action_outcome`, and written *before* the tool runs rather than
+    /// after it, for the same reason the log row itself goes in before the call: a tool
+    /// that hangs or takes the process down with it must still leave behind how it came to
+    /// be running. A route is also a fact about the answer, not about the result, so it
+    /// should not wait on one.
+    ///
+    /// Written once. A second write would let a later caller restate how an earlier
+    /// decision was made, which is the one thing this column exists to prevent, so the
+    /// `IS NULL` guard is the point of the statement rather than an optimisation.
+    pub fn set_action_route(&self, id: i64, via: &str) -> rusqlite::Result<()> {
+        self.connect()?.execute(
+            "UPDATE action_log SET approved_via = ?2 WHERE id = ?1 AND approved_via IS NULL",
+            params![id, via],
+        )?;
+        Ok(())
+    }
+
     /// Actions waiting for the operator, oldest first -- the order they should be answered
     /// in. Read from the table rather than from memory, so a proposal outlives a restart
     /// and can't be silently lost when the app is closed with a card still on screen.
     pub fn pending_actions(&self) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log WHERE status = 'proposed' ORDER BY id ASC",
         )?;
@@ -1391,7 +1618,7 @@ impl MemoryDb {
     ) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log \
              WHERE tool IN ('search_web', 'fetch_url') AND status = 'executed' \
@@ -1459,7 +1686,7 @@ impl MemoryDb {
     pub fn get_action(&self, id: i64) -> rusqlite::Result<Option<ActionRecord>> {
         self.connect()?
             .query_row(
-                "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+                "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
                  FROM action_log WHERE id = ?1",
                 params![id],
@@ -1501,7 +1728,7 @@ impl MemoryDb {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log WHERE session_id = ?1 AND turn = ?2 ORDER BY id ASC",
         )?;
@@ -1529,7 +1756,7 @@ impl MemoryDb {
     pub fn recent_actions(&self, limit: u32) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, \
              session_id \
              FROM action_log ORDER BY id DESC LIMIT ?1",
         )?;
@@ -1545,7 +1772,7 @@ impl MemoryDb {
     ) -> rusqlite::Result<Vec<ActionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, session_id \
+            "SELECT id, ts, tool, args_json, mutating, status, result, undo_json, approved_by, reason, approved_via, session_id \
              FROM action_log WHERE session_id = ?1 AND tool LIKE 'code_engine:%' \
              ORDER BY id DESC LIMIT ?2",
         )?;
@@ -1858,9 +2085,10 @@ fn action_from_row(row: &rusqlite::Row) -> rusqlite::Result<ActionRecord> {
         undo: undo_raw.and_then(|u| serde_json::from_str(&u).ok()),
         approved_by: row.get(8)?,
         reason: row.get(9)?,
+        approved_via: row.get(10)?,
         preview: None,
         always_allowable: None,
-        session_id: row.get(10)?,
+        session_id: row.get(11)?,
     })
 }
 

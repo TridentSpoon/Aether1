@@ -24,6 +24,143 @@ pub const PROPOSAL_TTL_MINUTES: u32 = 15;
 /// Setting holding the tools the operator has chosen to stop being asked about.
 const ALWAYS_ALLOW_SETTING: &str = "tool_always_allow";
 
+/// Setting holding the tools that may only be approved by a press at this machine.
+const PRESS_ONLY_SETTING: &str = "tool_press_only";
+
+/// How a proposal's go-ahead reached the machine.
+///
+/// `approved_by` records *who*, and cannot answer this: on loopback every caller is the
+/// owner, so a program holding this machine's key is written down as the operator and the
+/// log says a person did something no person saw. This records the door instead, which is
+/// a thing the process actually knows rather than a thing it is told.
+///
+/// The ladder is deliberate, and the gap between the first two is the honest part. A
+/// trusted click in the desktop window is the closest this program can get to "a person
+/// was here": `MouseEvent.isTrusted` is false for a click a script synthesises, so an
+/// approval the companion's own future UI-driving code pressed would not be `Pressed`.
+/// It is **not** a defence against a script that has already got into the page and simply
+/// claims the flag -- nothing at that layer is, and the CSP note in `server.rs` says why.
+/// What it does separate is a finger from a program, which is the distinction the ledger
+/// was silently getting wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approval {
+    /// A trusted user gesture in the desktop window.
+    Pressed,
+    /// The desktop window, but not from a press -- something in the page called it.
+    Window,
+    /// Over HTTP: the browser HUD, a paired device, or any program with this machine's key.
+    Api,
+    /// Nobody answered. A standing pre-approval covered it.
+    Rule,
+}
+
+impl Approval {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pressed => "pressed",
+            Self::Window => "window",
+            Self::Api => "api",
+            Self::Rule => "rule",
+        }
+    }
+
+    /// What the operator reads in the activity log, written to finish "approved …".
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Pressed => "pressed at this machine",
+            Self::Window => "from the window, not a press",
+            Self::Api => "over the API",
+            Self::Rule => "by a standing rule",
+        }
+    }
+
+    /// Whether this is a person pressing the button on the machine itself.
+    pub fn is_press(self) -> bool {
+        matches!(self, Self::Pressed)
+    }
+
+    /// How an answer from the desktop window is classified, given the page's
+    /// `MouseEvent.isTrusted` for the click that produced it.
+    ///
+    /// Absent or false is `Window`, never `Pressed`. The direction matters: a caller that
+    /// simply forgets to send the flag -- an older frontend, a test, a future surface --
+    /// must land on "we cannot say a person did this" rather than be promoted to a press
+    /// by its own omission.
+    ///
+    /// **What `Pressed` does and does not mean**, measured rather than assumed. It rules
+    /// out a click a script in the page synthesised, because `isTrusted` is false for one.
+    /// It does **not** rule out synthetic input injected at the operating system: driving
+    /// this window with `xdotool` through X11's XTEST extension produced `Pressed`, since
+    /// XTEST events are indistinguishable from a keyboard and mouse to everything above
+    /// the X server, and a webview is well above it. Telling those apart needs the device
+    /// id behind the event (XInput2 on X11, the injected flag on Windows, the event source
+    /// on macOS), which no webview exposes -- so it would have to be read natively, beside
+    /// the window rather than inside it. That is the next rung, and this is not it.
+    pub fn from_window(trusted: Option<bool>) -> Self {
+        if trusted == Some(true) {
+            Self::Pressed
+        } else {
+            Self::Window
+        }
+    }
+}
+
+/// Tools that may only be let through by a press at this machine.
+pub fn press_only(db: &MemoryDb) -> Vec<String> {
+    db.get_setting(PRESS_ONLY_SETTING)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn is_press_only(db: &MemoryDb, tool: &str) -> bool {
+    press_only(db).iter().any(|t| t == tool)
+}
+
+/// Adds or removes a tool from the press-only list.
+///
+/// Turning it **on** needs a press, because a rule that can only be satisfied at the
+/// machine should only be settable at the machine -- otherwise a program with the key
+/// could set it for a tool and lock the household out of approving that tool at all.
+/// Turning it **off** is allowed from anywhere, which is the same shape as
+/// `set_always_allowed`'s "removal is always allowed": there has to be a way back from a
+/// setting, and loosening a restriction is not the direction that needs guarding.
+pub fn set_press_only(
+    db: &MemoryDb,
+    registry: &Registry,
+    tool: &str,
+    required: bool,
+    via: Approval,
+) -> Result<(), String> {
+    if required {
+        if registry.get(tool).is_none() {
+            return Err(format!("no such tool {tool:?}"));
+        }
+        if !via.is_press() {
+            return Err(format!(
+                "requiring a press for {tool} can only be switched on by pressing it here, \
+                 at this machine. Otherwise anything holding this machine's key could \
+                 decide, from somewhere else, that nobody may approve {tool} from there"
+            ));
+        }
+    }
+    let mut list = press_only(db);
+    list.retain(|t| t != tool);
+    if required {
+        list.push(tool.to_string());
+        // Marking a tool takes it off the always-allow list rather than refusing, because
+        // this direction is unambiguous: asking for a press is strictly the tighter of the
+        // two, so the one it replaces can go without asking which was meant.
+        if is_always_allowed(db, tool) {
+            set_always_allowed(db, registry, tool, false)?;
+        }
+    }
+    list.sort();
+    db.set_setting(PRESS_ONLY_SETTING, &serde_json::json!(list))
+        .map_err(|e| e.to_string())
+}
+
 /// Tools the operator has pre-approved.
 pub fn always_allowed(db: &MemoryDb) -> Vec<String> {
     db.get_setting(ALWAYS_ALLOW_SETTING)
@@ -50,6 +187,16 @@ pub fn set_always_allowed(
     allowed: bool,
 ) -> Result<(), String> {
     if allowed {
+        // The two marks say opposite things, and a tool carrying both would be a setting
+        // the operator can see and the gate ignores -- the exact failure the paragraph
+        // above is about. Refused rather than silently resolved, because which of the two
+        // they meant is not something to guess at.
+        if is_press_only(db, tool) {
+            return Err(format!(
+                "{tool} may only be approved by a press at this machine, so it cannot also \
+                 run without asking. Clear that first if you have changed your mind"
+            ));
+        }
         match registry.get(tool) {
             None => return Err(format!("no such tool {tool:?}")),
             Some(t) if !t.mutating() => {
@@ -133,6 +280,7 @@ pub fn approve(
     ctx: &ToolContext,
     id: i64,
     approved_by: &str,
+    via: Approval,
 ) -> Result<String, String> {
     let _ = ctx.db.expire_stale_proposals(PROPOSAL_TTL_MINUTES);
 
@@ -148,6 +296,20 @@ pub fn approve(
             record.status.as_str()
         ));
     }
+
+    // Checked here rather than at either door, because this is the one place all of them
+    // come through: the window, the HTTP API and the CLI each call this, and a rule
+    // enforced at one door is a rule with a way round it. Refused before the proposal is
+    // claimed, so the card stays answerable by someone who *is* at the machine.
+    if is_press_only(ctx.db, &record.tool) && !via.is_press() {
+        return Err(format!(
+            "{} may only be approved by pressing Approve at this machine, and this answer \
+             arrived {}. The card is still waiting",
+            record.tool,
+            via.describe()
+        ));
+    }
+
     // Claimed before anything runs, in one statement: the read above is only good for the
     // error message, and a second approval that passed it at the same moment stops here.
     if !ctx
@@ -159,6 +321,14 @@ pub fn approve(
             "action {id} was answered a moment ago, so there is nothing to approve"
         ));
     }
+
+    // After the claim, before the tool runs. Both halves matter. After, because the status
+    // read above can be passed by two callers at once and only one of them wins the claim
+    // -- writing the route before it would let the loser name the door, and the log would
+    // credit an execution to an answer that never happened. Before the call, because a tool
+    // that takes the process down with it must still leave behind how it came to be
+    // running.
+    let _ = ctx.db.set_action_route(id, via.as_str());
 
     let Some(tool) = registry.get(&record.tool) else {
         let message = format!("{} is no longer available", record.tool);
@@ -466,7 +636,7 @@ mod tests {
         assert!(waiting[0].result.is_none(), "nothing has run");
         assert!(waiting[0].approved_by.is_none());
 
-        let result = approve(&registry, &ctx, id, "operator").unwrap();
+        let result = approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap();
         assert_eq!(result, "wrote \"/tmp/x\"");
 
         let done = db.get_action(id).unwrap().unwrap();
@@ -474,6 +644,149 @@ mod tests {
         assert_eq!(done.approved_by.as_deref(), Some("operator"));
         assert!(done.undo.is_some(), "the undo payload is kept for step 7");
         assert!(pending(&db, &registry).is_empty());
+    }
+
+    /// The fault this column exists for, as a test. Before it, the only record of an
+    /// approval was `approved_by`, which on loopback says "the owner" whoever asked --
+    /// so an answer from a program and an answer from a person were the same two rows.
+    #[test]
+    fn the_log_says_which_door_the_answer_came_through() {
+        let (db, registry) = fixture("route");
+        let ctx = ToolContext::new(&db);
+
+        let pressed = propose(
+            &db,
+            "probe_writer",
+            &json!({"path": "/a"}),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        approve(&registry, &ctx, pressed, "Operator", Approval::Pressed).unwrap();
+        let over_http = propose(
+            &db,
+            "probe_writer",
+            &json!({"path": "/b"}),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        approve(&registry, &ctx, over_http, "Operator", Approval::Api).unwrap();
+
+        let one = db.get_action(pressed).unwrap().unwrap();
+        let two = db.get_action(over_http).unwrap().unwrap();
+        // Same approver, same tool, same outcome -- and now distinguishable.
+        assert_eq!(one.approved_by, two.approved_by);
+        assert_eq!(one.approved_via.as_deref(), Some("pressed"));
+        assert_eq!(two.approved_via.as_deref(), Some("api"));
+    }
+
+    /// Only an explicit `true` is a press. A surface that sends nothing has not told us a
+    /// person was there, and must not be read as having said so.
+    #[test]
+    fn a_window_answer_is_only_a_press_when_the_page_says_so() {
+        assert_eq!(Approval::from_window(Some(true)), Approval::Pressed);
+        assert_eq!(Approval::from_window(Some(false)), Approval::Window);
+        assert_eq!(Approval::from_window(None), Approval::Window);
+        assert!(!Approval::from_window(None).is_press());
+    }
+
+    #[test]
+    fn a_proposal_still_waiting_has_no_route() {
+        let (db, registry) = fixture("route_pending");
+        let id = propose(
+            &db,
+            "probe_writer",
+            &json!({"path": "/c"}),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            pending(&db, &registry)[0].approved_via.is_none(),
+            "nothing has answered it, so there is no door to name"
+        );
+        assert!(db.get_action(id).unwrap().unwrap().approved_via.is_none());
+    }
+
+    #[test]
+    fn a_press_only_tool_refuses_every_other_door_and_stays_waiting() {
+        let (db, registry) = fixture("press_only");
+        let ctx = ToolContext::new(&db);
+        set_press_only(&db, &registry, "probe_writer", true, Approval::Pressed).unwrap();
+
+        let id = propose(
+            &db,
+            "probe_writer",
+            &json!({"path": "/d"}),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        for door in [Approval::Api, Approval::Window] {
+            let err = approve(&registry, &ctx, id, "Operator", door).unwrap_err();
+            assert!(err.contains("at this machine"), "{err}");
+            // The card has to survive the refusal, or a rejected answer would quietly
+            // consume the proposal and leave the person at the machine nothing to press.
+            assert_eq!(
+                db.get_action(id).unwrap().unwrap().status,
+                ActionStatus::Proposed
+            );
+        }
+
+        approve(&registry, &ctx, id, "Operator", Approval::Pressed).unwrap();
+        assert_eq!(
+            db.get_action(id).unwrap().unwrap().status,
+            ActionStatus::Executed
+        );
+    }
+
+    /// Switching the mark on from anywhere but the machine would let a program with this
+    /// machine's key decide what the household may no longer approve from a phone.
+    #[test]
+    fn requiring_a_press_can_only_be_switched_on_by_a_press() {
+        let (db, registry) = fixture("press_only_switch");
+        let err = set_press_only(&db, &registry, "probe_writer", true, Approval::Api).unwrap_err();
+        assert!(err.contains("at this machine"), "{err}");
+        assert!(press_only(&db).is_empty());
+
+        set_press_only(&db, &registry, "probe_writer", true, Approval::Pressed).unwrap();
+        // ...and off again from anywhere, so there is a way back from a mark set in error.
+        set_press_only(&db, &registry, "probe_writer", false, Approval::Api).unwrap();
+        assert!(press_only(&db).is_empty());
+    }
+
+    /// The hole a reviewer found in the first cut of this: the mark was enforced in
+    /// `approve`, and a tool on the always-allow list never gets that far -- `tools::run`
+    /// runs it outright. A press-only tool that was also pre-approved therefore ran with
+    /// no press and no card at all, which is the mark meaning nothing.
+    #[test]
+    fn the_two_marks_cannot_be_held_at_once() {
+        let (db, registry) = fixture("both_marks");
+
+        // Pre-approved first, then marked: the mark wins and clears the other, because
+        // asking for a press is the tighter of the two.
+        set_always_allowed(&db, &registry, "probe_writer", true).unwrap();
+        set_press_only(&db, &registry, "probe_writer", true, Approval::Pressed).unwrap();
+        assert!(!is_always_allowed(&db, "probe_writer"));
+        assert!(is_press_only(&db, "probe_writer"));
+
+        // And the other order is refused outright rather than silently resolved.
+        let err = set_always_allowed(&db, &registry, "probe_writer", true).unwrap_err();
+        assert!(err.contains("press"), "{err}");
+        assert!(!is_always_allowed(&db, "probe_writer"));
+    }
+
+    #[test]
+    fn a_tool_that_does_not_exist_cannot_be_marked() {
+        let (db, registry) = fixture("press_only_unknown");
+        let err =
+            set_press_only(&db, &registry, "no_such_tool", true, Approval::Pressed).unwrap_err();
+        assert!(err.contains("no such tool"), "{err}");
     }
 
     #[test]
@@ -510,8 +823,8 @@ mod tests {
         )
         .unwrap();
 
-        approve(&registry, &ctx, id, "operator").unwrap();
-        let err = approve(&registry, &ctx, id, "operator").unwrap_err();
+        approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap();
+        let err = approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap_err();
         assert!(err.contains("already executed"), "{err}");
     }
 
@@ -555,7 +868,7 @@ mod tests {
         .unwrap();
 
         reject(&db, id).unwrap();
-        let err = approve(&registry, &ctx, id, "operator").unwrap_err();
+        let err = approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap_err();
         assert!(err.contains("already rejected"), "{err}");
     }
 
@@ -567,7 +880,7 @@ mod tests {
         let ctx = ToolContext::new(&db);
         let id = propose(&db, "probe_writer", &json!({"path": 7}), true, None, None).unwrap();
 
-        let err = approve(&registry, &ctx, id, "operator").unwrap_err();
+        let err = approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap_err();
         assert!(err.contains("should be a string"), "{err}");
         assert_eq!(
             db.get_action(id).unwrap().unwrap().status,
@@ -590,7 +903,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = approve(&empty, &ctx, id, "operator").unwrap_err();
+        let err = approve(&empty, &ctx, id, "operator", Approval::Pressed).unwrap_err();
         assert!(err.contains("no longer available"), "{err}");
     }
 
@@ -624,7 +937,7 @@ mod tests {
             pending(&db, &registry).is_empty(),
             "an old proposal is not still waiting"
         );
-        let err = approve(&registry, &ctx, id, "operator").unwrap_err();
+        let err = approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap_err();
         assert!(err.contains("already rejected"), "{err}");
     }
 
@@ -641,7 +954,7 @@ mod tests {
             None,
         )
         .unwrap();
-        approve(&registry, &ctx, id, "operator").unwrap();
+        approve(&registry, &ctx, id, "operator", Approval::Pressed).unwrap();
 
         let result = undo(&registry, &ctx, id).unwrap();
         assert!(result.contains("undone"), "{result}");

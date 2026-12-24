@@ -1289,6 +1289,14 @@ pub fn get_settings(engine: &LlmEngine) -> Value {
         // as it did -- unlike tools_enabled, which is the switch #245 found off by default
         // with nothing saying so.
         defaults_obj.insert("web_search_enabled".to_string(), Value::Bool(true));
+        /* The soundtrack: whether a mode plays its own music, and how loud. Off, and it is
+        the one default here that would be wrong either way round -- a desktop program that
+        starts playing music the first time it is opened is one somebody closes, and the
+        engine that would play it is not even fetched until this is true. The volume is a
+        part of one, so the control can be a percentage without the stored value being one.
+        See frontend/js/soundtrack.js. */
+        defaults_obj.insert("soundtrack_enabled".to_string(), Value::Bool(false));
+        defaults_obj.insert("soundtrack_volume".to_string(), Value::from(0.5_f64));
         // The Answer window and what it is allowed to do. All three off, and the first two
         // are off for different reasons: the window is a second window and nobody asked for
         // one on a fresh install, and the hand-off writes keystrokes into applications that
@@ -1674,6 +1682,9 @@ const PANE_SETTINGS: &[&str] = &[
     "quiet_hours_enabled",
     "quiet_hours_end",
     "quiet_hours_start",
+    "review_rounds",
+    "soundtrack_enabled",
+    "soundtrack_volume",
     "stt_language",
     "stt_model_path",
     "tools_enabled",
@@ -2230,7 +2241,12 @@ pub fn pending_actions(engine: &LlmEngine) -> Vec<ActionRecord> {
 /// somebody else, the answer the model gives once it can see the result is written into
 /// that member's conversation before this returns, and the approver is told whose it was
 /// rather than shown it -- approving a proposal is not a way to read somebody's chat.
-pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Value, String> {
+pub fn approve_action(
+    engine: &LlmEngine,
+    id: i64,
+    approver: &str,
+    via: tools::consent::Approval,
+) -> Result<Value, String> {
     let record = engine
         .db()
         .get_action(id)
@@ -2244,7 +2260,7 @@ pub fn approve_action(engine: &LlmEngine, id: i64, approver: &str) -> Result<Val
     let result = {
         let _speaking = crate::spaces::Speaking::begin(theirs.clone(), engine.db());
         let ctx = tools::ToolContext::new(engine.db());
-        tools::consent::approve(tools::registry(), &ctx, id, approver)?
+        tools::consent::approve(tools::registry(), &ctx, id, approver, via)?
     };
 
     let mine = crate::spaces::current();
@@ -2541,6 +2557,18 @@ pub fn reject_action(engine: &LlmEngine, id: i64) -> Result<(), String> {
 /// Adds or removes a tool from the list the operator has stopped being asked about.
 pub fn set_always_allowed(engine: &LlmEngine, tool: String, allowed: bool) -> Result<(), String> {
     tools::consent::set_always_allowed(engine.db(), tools::registry(), &tool, allowed)
+}
+
+/// Adds or removes a tool from the list that may only be approved by a press at this
+/// machine. `via` is how *this* request arrived, because switching the requirement on is
+/// itself something only a press may do.
+pub fn set_press_only(
+    engine: &LlmEngine,
+    tool: String,
+    required: bool,
+    via: tools::consent::Approval,
+) -> Result<(), String> {
+    tools::consent::set_press_only(engine.db(), tools::registry(), &tool, required, via)
 }
 
 /// What the selected persona reads without asking, and the folders the operator has added
@@ -4033,6 +4061,20 @@ pub fn code_engine_run(
     // the status is non-zero, because what the engine said before it gave up is the most
     // useful thing on the screen.
     let text = done.output.trim().to_string();
+    // An engine that exits having printed nothing on either pipe is a real ending and used
+    // to be stored as an empty reply: the operator came back to a transcript ending in a
+    // blank bubble, with the exit code only on the unattended board and nothing joining the
+    // two. Driven while building the review loop, where it is worse -- a loop puts one blank
+    // between every round. What is known is said instead, which is all that was ever
+    // available here.
+    let text = if text.is_empty() {
+        match done.status {
+            0 => "The engine finished without saying anything.".to_string(),
+            status => format!("The engine stopped with exit {status} and said nothing."),
+        }
+    } else {
+        text
+    };
     let _ = engine.db().add_message(&task.session(), "user", prompt);
     let _ = engine.db().add_message(&task.session(), "agent", &text);
 
@@ -4238,6 +4280,29 @@ impl crate::code_unattended::Crew for EngineCrew {
         let said: llm::Sink = &mut nowhere;
         code_engine_run(&self.engine, prompt, Some(task), said).map(|reply| reply.status)
     }
+
+    fn review(
+        &self,
+        task: &str,
+        since: Option<&str>,
+    ) -> Result<crate::code_review::Review, String> {
+        let task = crate::code_tasks::resolve(self.engine.db(), Some(task))?;
+        crate::code_review::review_task(self.engine.db(), &task, since)
+    }
+}
+
+/// Marks what a piece of work has changed, now, because the operator asked.
+///
+/// The same pass the unattended loop runs after a job, reachable without queueing anything:
+/// Titus's workflow starts with a person typing "review loop" at work that is already done,
+/// and a loop that can only be entered by setting something going unattended would not meet
+/// that. Nothing is sent back from here -- this answers, and the operator decides.
+pub fn code_review_now(
+    engine: &LlmEngine,
+    task: Option<&str>,
+) -> Result<crate::code_review::Review, String> {
+    let task = crate::code_tasks::resolve(engine.db(), task)?;
+    crate::code_review::review_task(engine.db(), &task, None)
 }
 
 /// What is waiting and what has run, with anything an earlier process left behind put right.
@@ -6332,6 +6397,7 @@ pub fn household(engine: &LlmEngine) -> Result<Value, String> {
     let db = engine.db();
     let members = db.members().map_err(|e| e.to_string())?;
     let groups = db.age_groups().map_err(|e| e.to_string())?;
+    let sharing = db.members_sharing_aurora().map_err(|e| e.to_string())?;
     Ok(Value::Array(
         members
             .into_iter()
@@ -6339,10 +6405,38 @@ pub fn household(engine: &LlmEngine) -> Result<Value, String> {
                 let group = groups.get(&member.id).copied().unwrap_or_default();
                 let mut row = serde_json::json!(member);
                 row["age_group"] = serde_json::json!(group);
+                row["shares_aurora"] =
+                    serde_json::json!(sharing.get(&member.id).copied().unwrap_or(false));
                 row
             })
             .collect(),
     ))
+}
+
+/// Says whether somebody shares the household's companion rather than having one of their
+/// own.
+///
+/// The owner's call, like the rest of who-lives-here: switching somebody to the shared
+/// companion means what she has settled about herself is read and written by everybody who
+/// shares her, and that is a decision about the house rather than about one person's
+/// settings.
+///
+/// The owner's own row is *not* refused, unlike `set_age_group`'s. A household that wants
+/// one companion for everybody wants the person who runs it in it too, and there is nothing
+/// about a shared note of settled preferences that the owner needs protecting from.
+///
+/// Turning sharing on does not merge what is already there: each person's note keeps the
+/// lines it has, and what she settles from now on goes to all of them. Merging two notes is
+/// a judgement about which line is right, and that is the operator's to make in their own
+/// editor.
+pub fn set_shares_aurora(engine: &LlmEngine, id: &str, shares: bool) -> Result<(), String> {
+    let db = engine.db();
+    db.member(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is nobody in the household with that id.".to_string())?;
+    db.set_member_shares_aurora(id, shares)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Sets how old a member is.

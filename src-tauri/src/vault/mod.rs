@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use crate::llm::MemoryDb;
 
+pub mod archive;
 pub mod consulted;
 pub mod curator;
 pub mod dewey;
@@ -74,7 +75,14 @@ const IMPORT_FLAG_SETTING: &str = "vault_imported_memories";
 
 /// Notes loaded into every prompt, in this order. Kept deliberately short: this is the
 /// part that costs context on every single turn, and everything else is one read away.
-const ALWAYS_LOADED: &[&str] = &["INDEX.md", "profile.md", "machine.md", "goals.md"];
+const ALWAYS_LOADED: &[&str] = &[
+    "INDEX.md",
+    "profile.md",
+    "machine.md",
+    "goals.md",
+    // The fifth, and the only one that is not about the operator. See `starter_self`.
+    "self.md",
+];
 
 /// How many notes may pile up in `daily/` before priming mentions it.
 ///
@@ -111,13 +119,20 @@ pub fn vault_path(db: &MemoryDb) -> PathBuf {
     }
 }
 
+/// The one note whose home depends on who is speaking.
+///
+/// A space that shares the household's companion (`spaces::Space::self_space`) reads and
+/// writes this note out of the household's vault instead of its own, so two people who share
+/// a companion share what she has settled about herself. Nothing else a space holds moves.
+pub const SELF_NOTE: &str = "self.md";
+
 fn starter_index(agent_name: &str) -> String {
     format!(
         "---\nclass: 000\ndescription: How this memory is organised, and which note answers which question\n---\n# Index\n\n\
          This is {agent_name}'s memory. It is a folder of plain markdown notes: read them, \
          edit them, delete them, keep them in git. Nothing here is a database.\n\n\
          ## How to use this\n\n\
-         {agent_name} reads this file, [[profile]], [[machine]] and [[goals]] at the start of every \
+         {agent_name} reads this file, [[profile]], [[machine]], [[goals]] and [[self]] at the start of every \
          conversation, and reads anything else listed below when the question calls for it. \
          Keep this file short -- it is loaded every single turn, and past 16 KB it is cut \
          off.\n\n\
@@ -131,6 +146,7 @@ fn starter_index(agent_name: &str) -> String {
          - [[profile]] — who the operator is, how they like to work.\n\
          - [[machine]] — what this computer is and what runs on it.\n\
          - [[goals]] — what the operator is working toward.\n\
+         - [[self]] — what {agent_name} has settled about herself.\n\
          - [[memories]] — things the operator asked to be remembered, newest last.\n\
          - `projects/` — one note per project, linked from here as they are created.\n\
          - `daily/` — what happened on a given day.\n\
@@ -143,6 +159,7 @@ fn starter_index(agent_name: &str) -> String {
          | the operator, their preferences, how they work | [[profile]] |\n\
          | this computer, its hardware, what is installed | [[machine]] |\n\
          | what the operator is trying to get done | [[goals]] |\n\
+         | {agent_name}'s own preferences, taste or habits | [[self]] |\n\
          | something the operator told you to remember | [[memories]] |\n\
          | a named project | `projects/<name>.md` |\n\
          | something that happened recently | the newest notes in `daily/` |\n"
@@ -198,6 +215,39 @@ const STARTER_GOALS: &str =
      ## In the way\n\n\
      _Nothing recorded yet._\n";
 
+/// The fifth always-loaded note, and the mirror of [[profile]]: that one is who the operator
+/// is, this one is who *she* is.
+///
+/// Driving the app without it is the argument for it. Asked her favourite colour in one
+/// conversation she answered "teal"; asked the identical question in the next she answered
+/// "crimson", because the prompt carried no record that the first answer had ever been
+/// given. Everything she is was either a name in a settings row or a persona template
+/// compiled into the binary -- configuration, not anything she had settled since. A
+/// companion that cannot hold a preference of its own cannot be referred back to, and a
+/// preference you cannot refer back to is not one.
+///
+/// The exchange was not even lost: it was in `daily/` verbatim, under a class walk that had
+/// no class for her and behind a keyword search she is never told to run about herself.
+/// So the fix is not more storage, it is a place that is *loaded* -- which is why this is
+/// a fifth primed note rather than a note like any other.
+///
+/// One `##` section, not the four `goals.md` has. Empty headings labelled "your tastes",
+/// "your habits" read as a form to fill in, and an invented preference that gets written
+/// down is permanent -- the operator's standing rule, never fabricate, bites harder here
+/// than anywhere else in the vault. `self_note` says so in words in the prompt, and says it
+/// loudest while the note is still empty.
+fn starter_self(agent_name: &str) -> String {
+    format!(
+        "---\nclass: A00\ndescription: What {agent_name} has settled about herself\n---\n# {agent_name}\n\n\
+         What {agent_name} has settled about herself -- her own preferences, taste and habits, \
+         as opposed to the operator's, which are in [[profile]]. She writes here herself. It \
+         is a plain note like any other: edit a line you disagree with, or delete it, and it \
+         stays gone.\n\n\
+         ## Preferences\n\n\
+         _Nothing recorded yet._\n"
+    )
+}
+
 /// Creates the vault if it isn't there, and returns its path. Never overwrites a note that
 /// already exists: an operator's own INDEX.md is theirs, and adopting an existing folder
 /// has to be safe or nobody will point this at one.
@@ -221,6 +271,7 @@ pub fn ensure(db: &MemoryDb) -> Result<PathBuf, String> {
         ("profile.md", STARTER_PROFILE.to_string()),
         ("machine.md", STARTER_MACHINE.to_string()),
         ("goals.md", STARTER_GOALS.to_string()),
+        (SELF_NOTE, starter_self(&agent_name)),
     ] {
         let path = root.join(name);
         if !path.exists() {
@@ -654,7 +705,10 @@ pub fn prime(db: &MemoryDb) -> String {
          everything known about a subject, and search_memory looks by keyword when you know \
          the words to look for. Use one of them rather than concluding you do not know \
          something about this operator. Write with append_note and write_note; both need the \
-         operator's approval, so say what you intend to record and why.\n",
+         operator's approval, so say what you intend to record and why. The one exception is \
+         remember_about_self, which writes a line about *you* into your own note and needs no \
+         approval, because the operator agreeing to your taste is not consent, it is \
+         ceremony.\n",
         root.display()
     );
 
@@ -697,6 +751,7 @@ pub fn prime(db: &MemoryDb) -> String {
     block.push_str(&dewey::class_table());
 
     block.push_str(&goals_note(db));
+    block.push_str(&self_note(db));
     block.push_str(&consolidation_note(&root));
     block
 }
@@ -755,6 +810,131 @@ fn goals_note(db: &MemoryDb) -> String {
      you are about to suggest cuts against one of those goals, say so rather than leaving \
      them to notice.\n"
         .to_string()
+}
+
+/// What to do with the Self note, which -- as with `goals_note` -- the note's presence in
+/// the prompt does not say on its own.
+///
+/// Both branches are needed, and the empty one more than the full one. Full: the note is
+/// what she has already settled, so this turn's answer has to agree with it, and that is the
+/// whole point of keeping it -- a preference the operator can refer back to and build a
+/// request on. Empty: she has settled nothing, and the honest answer to "what is your
+/// favourite colour" is that she has not got one yet, not the first plausible colour. The
+/// line that would otherwise be missing is the one forbidding her to invent one and then
+/// write it down, because writing it down is what makes it permanent.
+///
+/// Unconditional, unlike `goals_note`. A goals note with nothing in it is a feature the
+/// operator has not used; an empty self note is the exact situation the guard-rail is for.
+fn self_note(db: &MemoryDb) -> String {
+    let Some((text, _)) = seal::for_prompt(db, "self.md") else {
+        return String::new();
+    };
+    if has_operator_content(&text) {
+        return "\nThe Self note above is what you have settled about yourself. It is yours \
+                rather than the operator's, and it is in this prompt so that you answer the \
+                same way twice: when a question touches something it records, that is your \
+                answer, and you do not reconsider it mid-conversation because a different \
+                one would fit better. Settle something new about yourself only when it comes \
+                up honestly, and write it down with remember_about_self so the next \
+                conversation has it too.\n"
+            .to_string();
+    }
+    "\nThe Self note above is yours and is still empty: you have not settled anything about \
+     your own preferences or taste. If you are asked about one, say that rather than \
+     choosing something on the spot to have an answer -- a preference invented to fill a \
+     silence is one you will contradict next time. When something is genuinely settled, \
+     because the operator and you arrived at it or because you have held to it, write it \
+     down with remember_about_self.\n"
+        .to_string()
+}
+
+/// Records something she has settled about herself. Appends to `self.md`, under its one
+/// section, and reaches nothing else.
+///
+/// Separate from `remember` for the reason the note is separate from `profile.md`: these are
+/// two different people's facts, and a store that holds both is a store where "my favourite
+/// colour" is ambiguous.
+///
+/// Sealed as `aurora` rather than `operator`, so the ledger shows which lines she wrote and
+/// the Memories pane can offer Keep or Restore over them like any other note she touches.
+pub fn remember_about_self(db: &MemoryDb, fact: &str) -> Result<String, String> {
+    let fact = fact.trim();
+    if fact.is_empty() {
+        return Err("nothing to record".to_string());
+    }
+    let note = append_to_self_note(db, fact)?;
+
+    /* And into everybody who shares this companion, so what she settles with one person is
+    settled for all of them -- which is what sharing one means.
+
+    Carried as a line into each space's own note rather than by pointing several spaces at
+    one file. A vault is per space by construction (`crate::spaces`): the seal's ledger is
+    keyed on the vault's path, the filesystem fence is the speaker's own folder, and the
+    class walk, the search, the graph and the Memories pane all scan that folder. One file
+    read by several spaces would have to be taught to every one of those, and a reader that
+    was missed would quietly open a different note of the same name. A line written into
+    each is the same arrangement the rest of the vault already is.
+
+    The cost, stated rather than hidden: a note edited by hand in one vault no longer agrees
+    with the others. That is allowed on purpose -- these are the operator's files and editing
+    one is how a preference gets corrected.
+
+    Each copy is written inside a guard for its own space, so it is sealed in that space's
+    own ledger. Without the guard it would be written with no seal record at all and the
+    next turn there would read it as planted from outside and withhold it. Best-effort per
+    space: a companion that could not write one person's copy has still settled the thing
+    with the person in front of her. */
+    if crate::spaces::current().shares_aurora(db) {
+        for space in others_sharing(db) {
+            let _guard = crate::spaces::Speaking::begin(space, db);
+            let _ = append_to_self_note(db, fact);
+        }
+    }
+    Ok(note)
+}
+
+/// One line into the speaking space's own self note.
+fn append_to_self_note(db: &MemoryDb, fact: &str) -> Result<String, String> {
+    let root = ensure(db)?;
+    let path = root.join(SELF_NOTE);
+    seal::guard(db, SELF_NOTE)?;
+
+    let agent_name = db.get_setting_string("agent_name", crate::persona_voice::DEFAULT_NAME);
+    let mut contents = std::fs::read_to_string(&path).unwrap_or_else(|_| starter_self(&agent_name));
+
+    // The placeholder goes when the first real line arrives, rather than sitting above it
+    // saying the opposite. `has_operator_content` keys the prompt's instruction off exactly
+    // this string, so leaving it would keep the note reading as empty for ever.
+    contents = contents.replace("_Nothing recorded yet._\n", "");
+    let mut contents = contents.trim_end().to_string();
+    contents.push_str(&format!("\n\n- {fact}\n"));
+
+    std::fs::write(&path, &contents)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    seal::record(db, SELF_NOTE, "aurora");
+    Ok(SELF_NOTE.to_string())
+}
+
+/// Every space that shares the household's companion, except the one speaking.
+///
+/// The household's space is always among them: it is the shared companion, and a wall screen
+/// that nobody has ticked a box for still answers as her.
+fn others_sharing(db: &MemoryDb) -> Vec<crate::spaces::Space> {
+    use crate::spaces::Space;
+    let speaking = crate::spaces::current();
+    let mut out = vec![Space::Household];
+    for member in db.members().unwrap_or_default() {
+        let space = if member.id == crate::members::OWNER_ID {
+            Space::Owner
+        } else {
+            Space::Member(member.id.clone())
+        };
+        if space.shares_aurora(db) {
+            out.push(space);
+        }
+    }
+    out.retain(|space| *space != speaking);
+    out
 }
 
 /// The one line of housekeeping the prompt is allowed to carry, and only once there is
@@ -1412,6 +1592,175 @@ mod tests {
         )
         .unwrap();
         (db, dir.join("vault"))
+    }
+
+    /// The fault this whole note was built against, as a test: the same question twice
+    /// across two conversations, answered from the prompt rather than from the model.
+    ///
+    /// There is no model here, so what is asserted is the thing a model could not have got
+    /// wrong -- that the second conversation's prompt carries the first one's answer. Driving
+    /// the real binary before this existed produced "teal" and then "crimson".
+    #[test]
+    fn what_she_settles_about_herself_is_in_every_later_prompt() {
+        let (db, _root) = fixture("self_primed");
+        ensure(&db).unwrap();
+
+        assert!(
+            prime(&db).contains("--- self.md ---"),
+            "the self note must be one of the always-loaded set"
+        );
+        assert!(primed_notes(&db).iter().any(|n| n == "self.md"));
+
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+
+        let block = prime(&db);
+        assert!(block.contains("Favourite colour: teal."), "{block}");
+        assert!(
+            block.contains("answer the same way twice"),
+            "a fact in a prompt is not an instruction to use it: {block}"
+        );
+    }
+
+    /// And the other half, which matters more: with nothing settled, she is told to say so.
+    ///
+    /// An empty note plus no instruction is how a model invents a favourite colour to fill
+    /// the silence -- and `remember_about_self` would then make the invention permanent.
+    #[test]
+    fn an_empty_self_note_forbids_inventing_one() {
+        let (db, _root) = fixture("self_empty");
+        ensure(&db).unwrap();
+
+        let block = prime(&db);
+        assert!(block.contains("still empty"), "{block}");
+        assert!(
+            block.contains("rather than choosing something on the spot"),
+            "{block}"
+        );
+        assert!(
+            !block.contains("answer the same way twice"),
+            "the full-note instruction must not fire over an empty note: {block}"
+        );
+    }
+
+    /// The placeholder has to go when the first real line arrives, because
+    /// `has_operator_content` keys off that exact string -- leave it and the note reads as
+    /// empty for ever, and the prompt goes on telling her she has settled nothing while
+    /// showing her what she settled.
+    #[test]
+    fn recording_about_herself_clears_the_placeholder() {
+        let (db, root) = fixture("self_placeholder");
+        ensure(&db).unwrap();
+
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        let text = std::fs::read_to_string(root.join("self.md")).unwrap();
+        assert!(!text.contains("_Nothing recorded yet._"), "{text}");
+        assert!(has_operator_content(&text), "{text}");
+
+        remember_about_self(&db, "Prefers the short answer first.").unwrap();
+        let text = std::fs::read_to_string(root.join("self.md")).unwrap();
+        assert!(text.contains("Favourite colour: teal."), "{text}");
+        assert!(text.contains("Prefers the short answer first."), "{text}");
+    }
+
+    /// Hers is sealed as hers. The ledger is what lets the operator see which lines she
+    /// wrote and offer Keep or Restore over them, and an author of "operator" on a line she
+    /// wrote herself would be the one claim in the ledger that is false.
+    #[test]
+    fn she_is_recorded_as_the_author_of_her_own_note() {
+        let (db, _root) = fixture("self_author");
+        ensure(&db).unwrap();
+        remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        assert_eq!(seal::view(&db, "self.md").author.as_deref(), Some("aurora"));
+    }
+
+    /// Sharing a companion, which is the whole point of the switch: a thing she settles
+    /// with one person is settled with everybody who shares her.
+    ///
+    /// Built in a database with a real household rather than against the function in
+    /// isolation, because the part that can break is the walk over who shares.
+    #[test]
+    fn what_she_settles_with_one_sharer_is_settled_with_all_of_them() {
+        let (db, root) = fixture("self_shared");
+        let mum = db.add_member("Mum").unwrap();
+        let kid = db.add_member("Leo").unwrap();
+        let alone = db.add_member("Sam").unwrap();
+        db.set_member_shares_aurora(&mum.id, true).unwrap();
+        db.set_member_shares_aurora(&kid.id, true).unwrap();
+
+        {
+            let _speaking =
+                crate::spaces::Speaking::begin(crate::spaces::Space::Member(mum.id.clone()), &db);
+            ensure(&db).unwrap();
+            remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        }
+
+        let note_of = |space: crate::spaces::Space| -> String {
+            let root = space.vault_root(&db).unwrap();
+            std::fs::read_to_string(root.join(SELF_NOTE)).unwrap_or_default()
+        };
+        assert!(
+            note_of(crate::spaces::Space::Member(mum.id.clone())).contains("teal"),
+            "the person she was talking to"
+        );
+        assert!(
+            note_of(crate::spaces::Space::Member(kid.id.clone())).contains("teal"),
+            "the other person who shares her"
+        );
+        assert!(
+            note_of(crate::spaces::Space::Household).contains("teal"),
+            "the household's own, which a shared screen answers as"
+        );
+        assert!(
+            !note_of(crate::spaces::Space::Member(alone.id.clone())).contains("teal"),
+            "somebody with a companion of their own is left alone"
+        );
+        // And the owner, who did not tick the box either.
+        assert!(
+            !std::fs::read_to_string(root.join(SELF_NOTE))
+                .unwrap_or_default()
+                .contains("teal"),
+            "the owner's own note is not touched by a member's turn"
+        );
+    }
+
+    /// The fault `scripts/check_shared_self_is_sealed.sh` exists for, as a test: each copy
+    /// has to be sealed in its own space's ledger.
+    ///
+    /// Without the guard around the write, `seal::record` books it against whoever was
+    /// speaking, the copy gets no entry of its own, and the next turn in that space reads
+    /// its own note as planted from outside and withholds it -- so the person who shares the
+    /// companion would find her unable to see what she just settled.
+    #[test]
+    fn each_sharers_copy_is_sealed_as_their_own() {
+        let (db, _root) = fixture("self_shared_seal");
+        let mum = db.add_member("Mum").unwrap();
+        let kid = db.add_member("Leo").unwrap();
+        db.set_member_shares_aurora(&mum.id, true).unwrap();
+        db.set_member_shares_aurora(&kid.id, true).unwrap();
+
+        {
+            let _speaking =
+                crate::spaces::Speaking::begin(crate::spaces::Space::Member(mum.id.clone()), &db);
+            ensure(&db).unwrap();
+            remember_about_self(&db, "Favourite colour: teal.").unwrap();
+        }
+
+        let _speaking =
+            crate::spaces::Speaking::begin(crate::spaces::Space::Member(kid.id.clone()), &db);
+        assert_eq!(
+            seal::check(&db, SELF_NOTE),
+            seal::State::Sealed,
+            "the copy written into their vault must be sealed as theirs, not planted"
+        );
+        let (text, notice) = seal::for_prompt(&db, SELF_NOTE).expect("their note");
+        assert!(text.contains("teal"), "{text}");
+        assert!(notice.is_none(), "nothing to warn them about: {notice:?}");
+    }
+
+    /// A note the prompt loads every turn may not be archived, and the self note is one.
+    #[test]
+    fn the_self_note_is_a_core_note() {
+        assert!(is_core_note("self.md"));
     }
 
     /// A conversation that exists, so `conversation_identity` has something to answer with.
@@ -2396,7 +2745,13 @@ mod tests {
         ensure(&db).unwrap();
         assert_eq!(
             primed_notes(&db),
-            vec!["INDEX.md", "profile.md", "machine.md", "goals.md"]
+            vec![
+                "INDEX.md",
+                "profile.md",
+                "machine.md",
+                "goals.md",
+                "self.md"
+            ]
         );
 
         // A note the operator deleted is a note that did not load, so it must not be
@@ -2404,7 +2759,7 @@ mod tests {
         std::fs::remove_file(root.join("machine.md")).unwrap();
         assert_eq!(
             primed_notes(&db),
-            vec!["INDEX.md", "profile.md", "goals.md"]
+            vec!["INDEX.md", "profile.md", "goals.md", "self.md"]
         );
     }
 
