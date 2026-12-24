@@ -1198,7 +1198,7 @@ mod tests {
         let quants = parse_quants("x/Qwen3-14B-GGUF", &body, machine, Card::default());
 
         let roomy = &quants[0];
-        assert_eq!(roomy.context, Some(fit::CTX_CEILING));
+        assert_eq!(roomy.context, Some(fit::CTX_BASELINE));
         assert!(
             roomy.kv_gb.unwrap() > 1.0,
             "a 14B's cache at 16K is gigabytes, which is the term the old fifth missed: {roomy:?}"

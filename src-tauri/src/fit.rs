@@ -22,6 +22,35 @@
 //! needs **and** the context that leaves. The picker shows the pair, and the per-request
 //! `num_ctx` is the same number the picker promised.
 //!
+//! ## The whole machine, not the larger half of it
+//!
+//! For its first year this module answered "does it fit" with `needs <= ram.max(vram)` --
+//! the *larger* of the two pools, never the two together. That is a question no server asks.
+//! Every local engine AETHER1 drives keeps on the card what fits there and runs the rest
+//! from system memory, so a model bigger than the card is slower, not impossible.
+//!
+//! What it cost is measurable rather than hypothetical. A 16GB card beside 16GB of RAM is
+//! 14.4 + 11.2 = 25.6GB of spendable memory, and the old form refused anything over 14.4 --
+//! including, on 2026-12-20, a model the operator's own engine had just *planned* on that
+//! machine, at a 128K window, with pictures on. `fits` was false and `context` was `None`
+//! for something already proven to run. So `Placement` replaces the bool's two answers with
+//! three, and `fits` is now a sum.
+//!
+//! The honesty this buys has to be paid for in the other direction too: `Shared` says it
+//! runs, not that it runs well, and `speed_estimate` still answers `None` for anything not
+//! wholly on the card. "It will run, slower, and I will not pretend to know how much" is a
+//! true sentence. "It does not fit" was not.
+//!
+//! ## A baseline window, not a hard limit
+//!
+//! The same mistake in the other dimension: `CTX_CEILING` was one number standing for two
+//! facts -- how much window is worth asking for, and how much the *server* will hold without
+//! reloading the model. Those belong to different owners. 16K is right for Ollama, which
+//! keys a loaded instance on its options, and wrong for an engine that takes its context per
+//! launch and defaults to 128K. So the constant is now `CTX_BASELINE`, the ladder reaches
+//! past it, and `ContextPolicy` is how an engine says it can hold more. `plan` is unchanged
+//! for everyone who does not ask.
+//!
 //! ## Why it is all pure
 //!
 //! Every figure here is arithmetic over tables with no I/O, for the reason `hf::Machine`
@@ -54,12 +83,19 @@ pub const RUNTIME_BUFFER_GB: f64 = 0.6;
 /// are asserted equal in `providers`' own tests.
 pub const CTX_FLOOR: u32 = 8_192;
 
-/// The largest context AETHER1 will ask a local model for.
+/// The window AETHER1 asks a local model for unless something says it may ask for more.
 ///
-/// Matches `providers::LOCAL_CTX_CEILING`. Not a memory limit -- it is the point past which
-/// a bigger window stops buying anything for the conversations AETHER1 actually has, and
-/// starts costing a reload. See the note there.
-pub const CTX_CEILING: u32 = 16_384;
+/// **A baseline, not a ceiling** -- it was `CTX_CEILING` until the engines stopped agreeing
+/// about what a ceiling meant. 16K is comfortably more than a persona, a tool round and the
+/// history AETHER1 sends, so it is the right thing to start a basic machine on, and it is
+/// what Ollama gets because Ollama keys a loaded instance on its options and a different
+/// window is a second copy of the model. It is not a statement that no engine can do better:
+/// Strata plans a 128K window by itself and takes its context per launch, so capping it here
+/// would cut a window eight-fold for a reason that belongs to a different server.
+///
+/// So this is where the ladder starts, and `ContextPolicy` is how an engine that can hold
+/// more says so. Matches `providers::LOCAL_CTX_BASELINE`, asserted in that module's tests.
+pub const CTX_BASELINE: u32 = 16_384;
 
 /// The context sizes to consider, largest first.
 ///
@@ -67,7 +103,43 @@ pub const CTX_CEILING: u32 = 16_384;
 /// its context size: two nearby values are two model loads, and a window that drifts with
 /// the conversation is the second-copy trap `providers` documents. Rungs are far enough
 /// apart that the answer is stable for a given model on a given card.
-const CTX_LADDER: [u32; 4] = [16_384, 12_288, 10_240, 8_192];
+///
+/// The three rungs above `CTX_BASELINE` are only reachable through a `ContextPolicy` that
+/// allows them *and* a machine with the memory for them -- `plan` alone never climbs past
+/// the baseline, so no existing caller's answer moves.
+const CTX_LADDER: [u32; 7] = [131_072, 65_536, 32_768, 16_384, 12_288, 10_240, 8_192];
+
+/// How large a window the engine behind this plan will accept.
+///
+/// The per-engine half of the sizing question. Memory decides what fits; this decides what
+/// is worth asking for, and the two are different questions with different owners: the card
+/// belongs to the machine, the reload behaviour belongs to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextPolicy {
+    /// Stop at `CTX_BASELINE`, because nothing said otherwise. What a server that reports no
+    /// limit of its own gets.
+    #[default]
+    Baseline,
+    /// Hold up to this many tokens -- a figure something *reported*, never one guessed here.
+    /// Still bounded by what the machine has room for, which is the whole reason the two are
+    /// separate: a policy says what is worth asking for and the memory says what is possible.
+    ///
+    /// Below `CTX_FLOOR` it is raised to the floor, matching `local_context_window`, which
+    /// has always served the floor to a model that reports something tiny and let the picker
+    /// explain. Above the baseline it is the per-engine lift: an engine that takes its
+    /// context per launch, and reports 128K, is asking for 128K and not for 16K.
+    UpTo(u32),
+}
+
+impl ContextPolicy {
+    /// The largest rung this policy permits, before memory is consulted.
+    fn cap(self) -> u32 {
+        match self {
+            ContextPolicy::Baseline => CTX_BASELINE,
+            ContextPolicy::UpTo(tokens) => tokens.max(CTX_FLOOR),
+        }
+    }
+}
 
 /// Bytes per parameter, by quantisation label.
 ///
@@ -276,6 +348,33 @@ pub struct Plan {
     pub on_gpu: Option<bool>,
     /// Whether this machine has the memory for it at all, card or no card.
     pub fits: bool,
+    /// Where it would run: the card, the card and system memory together, or nowhere here.
+    pub placement: Placement,
+}
+
+/// Where a model would actually live on this machine.
+///
+/// The three-way answer `fits` could not give. A model larger than the card is not thereby
+/// a model this machine cannot run: every local server AETHER1 drives will keep what fits
+/// on the card and run the rest from system memory, so the question is not "which pool is
+/// big enough" but "is there enough memory here in total". Asking it the old way is how a
+/// 22GB model was refused outright on a machine holding 14.4GB of card *and* 11.2GB of
+/// spendable RAM -- 25.6GB between them, and a server that would have split it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// Weights, cache and runtime all on the card. The only case with a speed estimate.
+    OnCard,
+    /// There is a card, it does not hold the whole model, and the two pools together do.
+    /// It runs, and it runs slower than the card alone by an amount no specification sheet
+    /// predicts.
+    Shared,
+    /// No card worth the name, and system memory holds it. Distinguished from `Shared`
+    /// because "the card takes part of it" and "there is no card" are different sentences
+    /// and an operator reading one when the other is true has been told something false.
+    InMemory,
+    /// Not the card, not system memory, not the two together.
+    Beyond,
 }
 
 /// What a model costs here, and the largest window it leaves room for.
@@ -284,28 +383,45 @@ pub struct Plan {
 /// weights are paid for, out of what is left, rather than being a constant the weights are
 /// then expected to fit around. That is the inversion #249 got backwards.
 pub fn plan(model: Model, machine: Machine) -> Plan {
+    plan_with(model, machine, ContextPolicy::Baseline)
+}
+
+/// `plan`, for an engine that will hold a window larger than the baseline.
+///
+/// The memory arithmetic is identical; only how far up the ladder it is allowed to look
+/// changes. Keeping it a separate entry point rather than a field on `Machine` is the point:
+/// what a machine *has* and what a server will *accept* are different facts from different
+/// places, and the bug being fixed here came from one number standing in for both.
+pub fn plan_with(model: Model, machine: Machine, policy: ContextPolicy) -> Plan {
     /* Whether it can be on the card at all is settled first, at the smallest window worth
     opening: a model that cannot hold the floor on the card will not hold anything on it,
-    and asking the question at the ceiling would answer "no card" for a model that fits
+    and asking the question at the baseline would answer "no card" for a model that fits
     perfectly well with a shorter window. */
     let at_floor = model.weights_gb + kv_gb(model.active_params_b, CTX_FLOOR) + RUNTIME_BUFFER_GB;
     let on_gpu = machine.usable_vram().map(|vram| at_floor <= vram);
 
-    /* And the window comes out of whichever memory it is going to live in. On the card
-    when it fits there; out of system memory when it does not, because a model running on
-    the processor is bound by RAM and not by a card it is not using. Two different places,
-    one arithmetic. */
+    /* What this machine can spend on one model, counting both pools, because a server that
+    cannot fit a model on the card does not give up -- it keeps what fits there and runs the
+    rest from system memory. With no card the sum is just the RAM, so this is one formula
+    and not a special case. */
+    let capacity = machine.usable_vram().unwrap_or(0.0) + machine.usable_ram();
+
+    /* And the window comes out of the memory it is going to live in: the card when the whole
+    model is on the card, otherwise the pair of them, since a split model's cache is split
+    with it. Quoting system memory alone here was the other half of the same mistake -- it
+    read a 16GB card as nothing at all the moment one gigabyte of the model spilled. */
     let room = match (on_gpu, machine.usable_vram()) {
         (Some(true), Some(vram)) => vram,
-        _ => machine.usable_ram(),
+        _ => capacity,
     };
-    let context = context_that_fits(model, room);
+    let context = context_that_fits(model, room, policy);
 
     // The memory figure is quoted at the window that will actually be opened. Where none
     // fits, quote it at the floor -- the honest "this is what it would need" to put beside
     // "and there is not room for it".
     let kv = kv_gb(model.active_params_b, context.unwrap_or(CTX_FLOOR));
     let needs = model.weights_gb + kv + RUNTIME_BUFFER_GB;
+    let fits = needs <= capacity;
     Plan {
         needs_gb: needs,
         weights_gb: model.weights_gb,
@@ -313,15 +429,25 @@ pub fn plan(model: Model, machine: Machine) -> Plan {
         kv_gb: kv,
         context,
         on_gpu,
-        fits: needs <= machine.usable_ram().max(room),
+        fits,
+        placement: match (fits, on_gpu) {
+            (false, _) => Placement::Beyond,
+            (true, Some(true)) => Placement::OnCard,
+            (true, Some(false)) => Placement::Shared,
+            (true, None) => Placement::InMemory,
+        },
     }
 }
 
-/// The largest rung of the ladder whose weights, cache and runtime fit in `room_gb`.
-pub fn context_that_fits(model: Model, room_gb: f64) -> Option<u32> {
-    CTX_LADDER.into_iter().find(|rung| {
-        model.weights_gb + kv_gb(model.active_params_b, *rung) + RUNTIME_BUFFER_GB <= room_gb
-    })
+/// The largest rung this policy permits whose weights, cache and runtime fit in `room_gb`.
+pub fn context_that_fits(model: Model, room_gb: f64, policy: ContextPolicy) -> Option<u32> {
+    let cap = policy.cap();
+    CTX_LADDER
+        .into_iter()
+        .filter(|rung| *rung <= cap)
+        .find(|rung| {
+            model.weights_gb + kv_gb(model.active_params_b, *rung) + RUNTIME_BUFFER_GB <= room_gb
+        })
 }
 
 /// What happens to what is already on the card when this model is loaded.
@@ -494,6 +620,168 @@ mod tests {
         }
     }
 
+    /// His desktop as it actually is: 16GB of RAM on one stick, beside the 16GB card.
+    /// 11.2 usable RAM, 14.4 usable VRAM, 25.6 between them.
+    fn his_desktop() -> Machine {
+        Machine {
+            ram_total_gb: 16.0,
+            vram_gb: Some(16.0),
+        }
+    }
+
+    #[test]
+    fn a_model_bigger_than_the_card_runs_across_both_pools_instead_of_being_refused() {
+        /* Measured, not invented. On 2026-12-20 Strata planned Qwen4-35B-A3B Compact on this
+        exact machine -- 15.26GB on the card, a 128K window, pictures on -- and printed no
+        warning. The old arithmetic answered `fits: false, context: None` for it, because
+        15.26 is past the 14.4GB card and it never looked at the 11.2GB beside it. */
+        let compact = Model {
+            weights_gb: 15.26,
+            active_params_b: 3.0,
+            // 3B routed of 35B total, so a token reads about a twelfth of the pack.
+            active_weights_gb: 15.26 * 3.0 / 35.0,
+        };
+        let plan = plan(compact, his_desktop());
+
+        assert!(
+            plan.fits,
+            "25.6GB of memory between the two pools holds a 15.26GB model"
+        );
+        assert_eq!(
+            plan.placement,
+            Placement::Shared,
+            "the card takes what it can and RAM holds the rest"
+        );
+        assert_eq!(
+            plan.on_gpu,
+            Some(false),
+            "and it is still honest that the card does not hold all of it"
+        );
+        assert!(
+            plan.context.is_some(),
+            "a model that runs gets a window: {:?}",
+            plan.context
+        );
+        assert_eq!(
+            speed_estimate(&plan, "AMD Radeon RX 6800 XT"),
+            None,
+            "a split model's speed is not predictable from a specification sheet, and \
+             saying so stays the honest half of this module"
+        );
+    }
+
+    #[test]
+    fn the_old_larger_of_the_two_pools_rule_is_gone() {
+        // The regression test for the shape of the bug rather than one instance of it: a
+        // model that fits neither pool alone but fits the pair. `max()` refused these.
+        let model = Model {
+            weights_gb: 20.0,
+            active_params_b: 3.0,
+            active_weights_gb: 2.0,
+        };
+        let machine = his_desktop();
+        assert!(model.weights_gb > machine.usable_vram().unwrap());
+        assert!(model.weights_gb > machine.usable_ram());
+        assert!(plan(model, machine).fits, "20GB is under 25.6GB");
+    }
+
+    #[test]
+    fn with_no_card_the_two_pools_are_one_pool_and_nothing_changed() {
+        // The sum must not quietly invent memory on a machine that has only RAM: the old
+        // answer and the new one have to agree here, or this change moved more than it said.
+        let cpu_only = Machine {
+            ram_total_gb: 16.0,
+            vram_gb: None,
+        };
+        let model = Model {
+            weights_gb: 9.0,
+            active_params_b: 7.0,
+            active_weights_gb: 9.0,
+        };
+        let plan = plan(model, cpu_only);
+        assert_eq!(
+            plan.on_gpu, None,
+            "there is no card to have an opinion about"
+        );
+        assert_eq!(
+            plan.placement,
+            Placement::InMemory,
+            "not Shared -- nothing is being shared with anything"
+        );
+        assert_eq!(
+            plan.fits,
+            plan.needs_gb <= cpu_only.usable_ram(),
+            "with no card, fitting is still exactly fitting in RAM"
+        );
+
+        let past_it = Model {
+            weights_gb: 20.0,
+            active_params_b: 7.0,
+            active_weights_gb: 20.0,
+        };
+        let refused = plan_with(past_it, cpu_only, ContextPolicy::Baseline);
+        assert!(!refused.fits, "20GB is past 11.2GB and no card makes it up");
+        assert_eq!(refused.placement, Placement::Beyond);
+    }
+
+    #[test]
+    fn the_baseline_holds_for_the_engine_that_needs_it_and_lifts_for_the_one_that_does_not() {
+        /* The per-engine half. A 3B active model on a 32GB card has room for far more than
+        16K; whether it should be asked for is the server's business, not the card's. */
+        let small = Model {
+            weights_gb: 4.0,
+            active_params_b: 3.0,
+            active_weights_gb: 4.0,
+        };
+        let roomy = Machine {
+            ram_total_gb: 64.0,
+            vram_gb: Some(32.0),
+        };
+
+        assert_eq!(
+            plan(small, roomy).context,
+            Some(CTX_BASELINE),
+            "the default stops at the baseline, which is what keeps #249 fixed for Ollama"
+        );
+
+        let generous = plan_with(small, roomy, ContextPolicy::UpTo(131_072));
+        assert!(
+            generous.context.unwrap() > CTX_BASELINE,
+            "an engine that takes its context per launch is not capped at 16K: {:?}",
+            generous.context
+        );
+
+        assert_eq!(
+            plan_with(small, roomy, ContextPolicy::UpTo(32_768)).context,
+            Some(32_768),
+            "and an engine that reported a limit gets that limit, not the ladder's top"
+        );
+    }
+
+    #[test]
+    fn a_policy_that_allows_more_than_the_memory_holds_still_loses_to_the_memory() {
+        // The policy says what is worth asking for; the machine says what is possible, and
+        // the machine wins. Letting the policy through would be #249 by a new door.
+        let big = Model {
+            weights_gb: 13.0,
+            active_params_b: 30.0,
+            active_weights_gb: 13.0,
+        };
+        let plan = plan_with(big, his_desktop(), ContextPolicy::UpTo(131_072));
+        let chosen = plan.context.expect("13GB of weights runs on this machine");
+        assert!(
+            chosen < 131_072,
+            "a 30B-active cache at 128K is over 31GB on its own: {chosen}"
+        );
+        // What it settles on is whatever the memory allows, which is the point: the policy
+        // opened the door and the arithmetic chose the rung.
+        assert!(
+            big.weights_gb + kv_gb(big.active_params_b, chosen) + RUNTIME_BUFFER_GB
+                <= his_desktop().usable_vram().unwrap() + his_desktop().usable_ram(),
+            "the rung it chose fits the memory it has: {chosen}"
+        );
+    }
+
     /// Decode reads the weights a token routes through, so a mixture of experts generates
     /// several times faster than a dense model of the same weight.
     ///
@@ -556,7 +844,7 @@ mod tests {
             desktop,
         );
         assert_eq!(plan.on_gpu, Some(true));
-        assert_eq!(plan.context, Some(CTX_CEILING));
+        assert_eq!(plan.context, Some(CTX_BASELINE));
         assert!(
             (plan.kv_gb - 0.197).abs() < 0.01,
             "costed on 1.5B active, not 8.3B: {plan:?}"
@@ -607,8 +895,13 @@ mod tests {
     /// The last of the three is the finding worth keeping: on every model this module has
     /// sized before, the card was the constraint. Here the card cannot hold it at any
     /// quantisation anyone publishes, and what decides whether it runs at all is **system
-    /// memory** -- 16GB refuses it, 32GB runs it off the card at the full ceiling. That is
-    /// a different sentence from "buy a bigger card" and the operator should get it right.
+    /// memory**. That is a different sentence from "buy a bigger card" and the operator
+    /// should get it right.
+    ///
+    /// What it is *not* is a refusal. This test asserted one until the two pools were added
+    /// up, which is the correction `Placement` exists for: 16GB of RAM beside a 16GB card
+    /// runs this model shared across the two, slower than a card that could hold it and
+    /// faster than not at all.
     #[test]
     fn the_looped_moe_is_sized_from_what_it_weighs_and_refused_honestly() {
         let model = Model::from_quant(26.4, 5.4, "NVFP4").expect("NVFP4 is a known precision");
@@ -619,26 +912,52 @@ mod tests {
             model.weights_gb
         );
 
-        // The machine in the brief: a 6800 XT with 16GB, and 16GB of system memory behind
-        // it rather than the 32GB the `desktop` fixture assumes.
+        /* The machine in the brief: a 6800 XT with 16GB, and 16GB of system memory behind
+        it rather than the 32GB the `desktop` fixture assumes.
+
+        This assertion used to read the other way -- `fits: false`, `context: None`, and a
+        comment explaining that 16GB of RAM refuses the model while 32GB runs it. That was
+        `needs <= ram.max(vram)` talking: 20.06GB is past the 14.4GB card and past the
+        11.2GB of RAM, so the larger-of-the-two rule refused it, and the three-sentence
+        story about system memory being the constraint followed from the arithmetic rather
+        than from the machine. The two pools hold 25.6GB between them and the server splits
+        the model across them, so it runs here, shared, and this is the case that proves it. */
         let sixteen = Machine {
             ram_total_gb: 16.0,
             vram_gb: Some(16.0),
         };
-        let refused = plan(model, sixteen);
-        assert_eq!(refused.on_gpu, Some(false), "20GB does not sit on 14.4");
+        let shared = plan(model, sixteen);
+        assert_eq!(shared.on_gpu, Some(false), "20GB does not sit on 14.4");
+        assert!(shared.fits, "but 14.4 and 11.2 hold it between them");
+        assert_eq!(shared.placement, Placement::Shared);
         assert_eq!(
-            refused.context, None,
-            "no window fits, and that is not the same sentence as a small window"
+            shared.context,
+            Some(CTX_BASELINE),
+            "and a 5.4B active count's cache is small enough to leave the full baseline"
         );
-        assert!(!refused.fits);
+        assert_eq!(
+            speed_estimate(&shared, "AMD Radeon RX 6800 XT"),
+            None,
+            "no promise about how fast a split model is -- that part never changed"
+        );
 
-        /* Twice the memory, same card: it runs, off the card, at the ceiling. The card
+        /* Twice the memory, same card: it runs, off the card, at the baseline. The card
         never became big enough -- the host did. */
         let plenty = plan(model, desktop());
         assert_eq!(plenty.on_gpu, Some(false), "still not on the card");
-        assert_eq!(plenty.context, Some(CTX_CEILING));
+        assert_eq!(plenty.context, Some(CTX_BASELINE));
         assert!(plenty.fits, "32GB of system memory is what makes it run");
+
+        /* And a machine that genuinely cannot hold it is still told so. The personal laptop:
+        a 4GB card is 3.6 usable, 16GB of RAM is 11.2, and 14.8 between them is not 20.06.
+        Summing the pools widened what runs; it did not stop anything being refused. */
+        let small = plan(model, laptop());
+        assert!(!small.fits, "14.8GB between both pools is short of 20.06");
+        assert_eq!(small.placement, Placement::Beyond);
+        assert_eq!(
+            small.context, None,
+            "no window fits, and that is not the same sentence as a small window"
+        );
 
         /* And the cache is emphatically not what refuses it: at the floor a 5.4B active
         count costs under half a gigabyte against twenty gigabytes of weights. Sizing this
@@ -665,7 +984,7 @@ mod tests {
     #[test]
     fn the_cache_grows_in_step_with_the_window() {
         let floor = kv_gb(8.0, CTX_FLOOR);
-        let ceiling = kv_gb(8.0, CTX_CEILING);
+        let ceiling = kv_gb(8.0, CTX_BASELINE);
         assert!(
             (ceiling / floor - 2.0).abs() < 1e-9,
             "twice the window is twice the cache"
@@ -717,7 +1036,7 @@ mod tests {
         };
         let on_desktop = plan(small, desktop());
         let on_laptop = plan(small, laptop());
-        assert_eq!(on_desktop.context, Some(CTX_CEILING));
+        assert_eq!(on_desktop.context, Some(CTX_BASELINE));
         assert_eq!(on_laptop.context, Some(CTX_FLOOR));
         assert_eq!(
             on_laptop.on_gpu,
@@ -748,13 +1067,13 @@ mod tests {
         );
         assert_eq!(
             on_laptop.context,
-            Some(CTX_CEILING),
+            Some(CTX_BASELINE),
             "and there the window comes out of RAM, which has room for all of it"
         );
 
         let on_desktop = plan(seven_b, desktop());
         assert_eq!(on_desktop.on_gpu, Some(true));
-        assert_eq!(on_desktop.context, Some(CTX_CEILING));
+        assert_eq!(on_desktop.context, Some(CTX_BASELINE));
     }
 
     #[test]
@@ -804,9 +1123,12 @@ mod tests {
             active_weights_gb: 9.0,
             active_params_b: 7.0,
         };
-        assert_eq!(context_that_fits(light, room), Some(CTX_CEILING));
         assert_eq!(
-            context_that_fits(heavy, room),
+            context_that_fits(light, room, ContextPolicy::Baseline),
+            Some(CTX_BASELINE)
+        );
+        assert_eq!(
+            context_that_fits(heavy, room, ContextPolicy::Baseline),
             None,
             "9GB of weights plus a 7B's cache plus the runtime is past 10GB"
         );
@@ -814,11 +1136,20 @@ mod tests {
 
     #[test]
     fn every_rung_of_the_ladder_is_within_the_bounds_the_server_honours() {
-        assert_eq!(CTX_LADDER[0], CTX_CEILING);
         assert_eq!(CTX_LADDER[CTX_LADDER.len() - 1], CTX_FLOOR);
         for pair in CTX_LADDER.windows(2) {
             assert!(pair[0] > pair[1], "largest first: {pair:?}");
         }
+        // The baseline has to be a rung, or the default policy's cap names a window the
+        // ladder cannot offer and `plan` quietly drops to the rung below it.
+        assert!(
+            CTX_LADDER.contains(&CTX_BASELINE),
+            "the baseline is a rung of the ladder"
+        );
+        // And the default policy stops there, whatever is above it. This is the assertion
+        // that keeps the #249 lesson true for Ollama while the ladder reaches past it.
+        assert_eq!(ContextPolicy::Baseline.cap(), CTX_BASELINE);
+        assert!(CTX_LADDER[0] > CTX_BASELINE, "there is headroom to allow");
     }
 
     #[test]
