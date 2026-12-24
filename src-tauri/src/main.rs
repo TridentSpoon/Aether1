@@ -2928,6 +2928,22 @@ fn allow_connector_tool_rust(
     commands::allow_connector_tool(&engine, &name, &tool, allowed)
 }
 
+/// Rust-native equivalent of POST /api/connectors/try.
+#[tauri::command(async)]
+fn try_connector_tool_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    tool: String,
+    arguments: Option<serde_json::Value>,
+) -> Result<connectors::Attempt, String> {
+    commands::try_connector_tool(
+        &engine,
+        &name,
+        &tool,
+        &arguments.unwrap_or(serde_json::Value::Null),
+    )
+}
+
 /// Rust-native equivalent of GET /api/vault/notes.
 #[tauri::command(async)]
 fn vault_notes_rust(engine: tauri::State<LlmEngine>) -> Vec<vault::reader::NoteSummary> {
@@ -4533,6 +4549,7 @@ fn main() {
             connector_recipes_rust,
             add_connector_recipe_rust,
             allow_connector_tool_rust,
+            try_connector_tool_rust,
             browser_status_rust,
             browser_take_over_rust,
             browser_stop_rust,

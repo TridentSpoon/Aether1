@@ -2092,6 +2092,20 @@ pub fn probe_connector(
     crate::connectors::probe(engine.db(), name)
 }
 
+/// Runs one connector tool once, because the operator pressed Try in the settings pane.
+///
+/// Their own press is the say-so, so there is no consent card: this is the operator calling
+/// the tool, not the AI proposing to. It runs in the same confined box the AI's call would
+/// use, which is the whole point -- see `connectors::try_tool`.
+pub fn try_connector_tool(
+    engine: &LlmEngine,
+    name: &str,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> Result<crate::connectors::Attempt, String> {
+    crate::connectors::try_tool(engine.db(), name, tool, arguments)
+}
+
 /// Says whether one tool of one connector may run without the operator being asked.
 ///
 /// Per tool, never per connector and never for `use_connector` as a whole -- see
@@ -2111,11 +2125,11 @@ pub fn allow_connector_tool(
     else {
         return Err(format!("no connector called {name}"));
     };
-    if !server.tools.iter().any(|t| t.name == tool) {
-        return Err(format!(
-            "{name} does not offer a tool called {tool:?}; check the connector first"
-        ));
-    }
+    // The tick means "this one may run without anybody being asked", and until now it could
+    // be given to a tool nobody had ever seen run: Check proves only that a server can list
+    // its tools, and a server whose every call throws passes it. The rule itself lives in
+    // `connectors::may_allow`, beside the field it is about.
+    crate::connectors::may_allow(server, tool, allowed)?;
     server.allowed.retain(|t| t != tool);
     if allowed {
         server.allowed.push(tool.to_string());

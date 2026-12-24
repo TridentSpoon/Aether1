@@ -119,6 +119,14 @@ pub struct CachedTool {
     pub description: String,
     #[serde(default)]
     pub input_schema: Value,
+    /// Whether this tool has ever actually answered on this machine.
+    ///
+    /// Set by the bench in the settings pane and by nothing else. A connector that starts
+    /// and lists its tools has proved only that it can list: a server whose every call
+    /// throws passes every check AETHER1 has, so "offers a tool" is not evidence that the
+    /// tool works. The tick that lets a tool run without being asked about waits for this.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 impl Server {
@@ -440,14 +448,7 @@ pub fn probe(db: &MemoryDb, name: &str) -> Result<Server, String> {
 
     match outcome {
         Ok((tools, info, modern)) => {
-            server.tools = tools
-                .into_iter()
-                .map(|t| CachedTool {
-                    name: t.name,
-                    description: t.description,
-                    input_schema: t.input_schema,
-                })
-                .collect();
+            server.tools = carry_answered(&server.tools, tools);
             // A tool the operator pre-approved and the server has since stopped offering is
             // dropped, so an approval cannot outlive the thing it was about and attach
             // itself to a different tool that later takes the name back.
@@ -590,31 +591,195 @@ pub fn begin(
     resume: Option<&client::Resume>,
 ) -> Result<(client::Step, client::Session), String> {
     let server = get(db, name).ok_or_else(|| format!("no connector called {name}"))?;
-    // Checked against what the connector said it offered, so a model cannot reach a tool
-    // the operator has never seen listed in the settings pane. A server that has gained a
-    // tool since the last probe is a server to probe again, which the error says.
-    if server.find_tool(tool).is_none() {
-        return Err(format!(
-            "{name} does not offer a tool called {tool:?}. It offers: {}. Re-check the \
-             connector in Settings if you expected something else.",
-            if server.tools.is_empty() {
-                "nothing yet".to_string()
-            } else {
-                server
-                    .tools
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ));
-    }
+    offers(&server, tool)?;
     let mut session = open(db, &server)?;
     session.set_can_ask(server.protocol == client::MODERN_VERSION);
     let step = session
         .call_tool_step(tool, arguments, resume)
         .map_err(|why| with_network_note(&why))?;
     Ok((step, session))
+}
+
+/// Checks a tool against what the connector said it offered, so neither the model nor the
+/// pane can reach a tool the operator has never seen listed. A server that has gained a tool
+/// since the last probe is a server to probe again, which the error says.
+fn offers(server: &Server, tool: &str) -> Result<(), String> {
+    if server.find_tool(tool).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} does not offer a tool called {tool:?}. It offers: {}. Re-check the connector in \
+         Settings if you expected something else.",
+        server.name,
+        if server.tools.is_empty() {
+            "nothing yet".to_string()
+        } else {
+            server
+                .tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ))
+}
+
+/// Keeps the "it answered here" mark across a re-check.
+///
+/// By name, the same way the ticks are kept: asking a connector what it offers now does not
+/// un-answer a tool that answered an hour ago. A tool the server has dropped keeps nothing,
+/// because whatever takes the name next is a different tool.
+fn carry_answered(old: &[CachedTool], fresh: Vec<client::RemoteTool>) -> Vec<CachedTool> {
+    let answered: Vec<&str> = old
+        .iter()
+        .filter(|t| t.answered)
+        .map(|t| t.name.as_str())
+        .collect();
+    fresh
+        .into_iter()
+        .map(|t| CachedTool {
+            answered: answered.contains(&t.name.as_str()),
+            name: t.name,
+            description: t.description,
+            input_schema: t.input_schema,
+        })
+        .collect()
+}
+
+/// Whether the operator's tick may be given to this tool.
+///
+/// The rule lives here, beside the field it is about, rather than in the handler that
+/// happens to be the door today: a tool may run without being asked only once it has
+/// actually answered on this machine. Taking the tick away is always allowed -- withdrawing
+/// a grant needs no evidence.
+pub fn may_allow(server: &Server, tool: &str, allowed: bool) -> Result<(), String> {
+    let Some(cached) = server.tools.iter().find(|t| t.name == tool) else {
+        return Err(format!(
+            "{} does not offer a tool called {tool:?}; check the connector first",
+            server.name
+        ));
+    };
+    if allowed && !cached.answered {
+        return Err(format!(
+            "{tool:?} has not answered yet. Press Try beside it and see it work, then it can \
+             be allowed to run without being asked."
+        ));
+    }
+    Ok(())
+}
+
+/// What one run on the bench produced.
+///
+/// The operator pressing Try is not the model calling the tool, so this carries both
+/// readings: `model_text` is exactly the string `use_connector` would have handed over, and
+/// `result` is the server's whole answer, including the parts the model's reading folds
+/// away -- `isError`, and a `structuredContent` that only stands in when there is no prose.
+#[derive(Debug, Clone, Serialize)]
+pub struct Attempt {
+    /// Whether the tool answered. False for a tool that failed, for a protocol error, and
+    /// for a server that stopped to ask something, because none of those is a tool working.
+    pub answered: bool,
+    /// What the model would have been given, word for word.
+    pub model_text: String,
+    /// The question, when the server stopped to ask one. The bench does not answer it.
+    pub asked: Option<client::Ask>,
+    /// The server's whole `tools/call` result. Null when the call never got one.
+    pub result: Value,
+    /// Whatever the connector wrote to its error output while this ran.
+    pub stderr: String,
+    pub millis: u64,
+}
+
+/// Runs one tool once, because the operator asked for it in the settings pane.
+///
+/// This is the bench. It is the same code path the model's call takes -- the same confined
+/// box, the same client, the same reading of the result -- because a test run somewhere
+/// easier would prove something about a machine this is not: a connector here has no
+/// network, no home directory and a folder of its own, and a server that works outside
+/// AETHER1 can fail inside it for exactly those reasons.
+///
+/// A tool that answers is marked as having answered, which is what the tick beside it
+/// waits for. A tool that throws is not, however many times it is tried.
+pub fn try_tool(
+    db: &MemoryDb,
+    name: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Attempt, String> {
+    let server = get(db, name).ok_or_else(|| format!("no connector called {name}"))?;
+    offers(&server, tool)?;
+    // Timed from here, not from the request: starting the server is part of what the
+    // operator waited for, and a call that reads as 0 ms reads as a call that never ran.
+    let started = std::time::Instant::now();
+    let mut session = open(db, &server)?;
+    session.set_can_ask(server.protocol == client::MODERN_VERSION);
+    let outcome = session.call_tool_result(tool, arguments);
+    let millis = started.elapsed().as_millis() as u64;
+    let stderr = session.stderr_tail();
+    let attempt = match outcome {
+        Ok(result) => {
+            let read = client::Session::step_of(&result);
+            match read {
+                Ok(client::Step::Done(text)) => Attempt {
+                    answered: true,
+                    model_text: text,
+                    asked: None,
+                    result,
+                    stderr,
+                    millis,
+                },
+                Ok(client::Step::Asks(ask)) => Attempt {
+                    answered: false,
+                    model_text: format!(
+                        "The connector stopped to ask something rather than finishing: {}. \
+                         The bench does not answer questions -- that happens on a card when \
+                         the AI makes the call.",
+                        ask.message
+                    ),
+                    asked: Some(ask),
+                    result,
+                    stderr,
+                    millis,
+                },
+                Err(text) => Attempt {
+                    answered: false,
+                    model_text: with_network_note(&text),
+                    asked: None,
+                    result,
+                    stderr,
+                    millis,
+                },
+            }
+        }
+        Err(why) => Attempt {
+            answered: false,
+            model_text: with_network_note(&why),
+            asked: None,
+            result: Value::Null,
+            stderr,
+            millis,
+        },
+    };
+    if attempt.answered {
+        mark_answered(db, name, tool)?;
+    }
+    Ok(attempt)
+}
+
+/// Writes down that a tool has answered. Nothing else sets this.
+fn mark_answered(db: &MemoryDb, name: &str, tool: &str) -> Result<(), String> {
+    let mut servers = load(db);
+    let Some(server) = servers.iter_mut().find(|s| s.name == name) else {
+        return Ok(());
+    };
+    let Some(cached) = server.tools.iter_mut().find(|t| t.name == tool) else {
+        return Ok(());
+    };
+    if cached.answered {
+        return Ok(());
+    }
+    cached.answered = true;
+    save(db, &servers)
 }
 
 /// Gives the operator's answer back to the connector that asked: to the same process when
@@ -818,17 +983,100 @@ mod tests {
                 name: "create_ticket".into(),
                 description: "open a support ticket".into(),
                 input_schema: json!({}),
+                answered: false,
             },
             CachedTool {
                 name: "list_boards".into(),
                 description: "the boards you can see".into(),
                 input_schema: json!({}),
+                answered: false,
             },
         ];
         save(&db, &[s]).expect("it saves");
         let found = search(&db, "open a support ticket");
         assert_eq!(found[0].tool.name, "create_ticket");
         assert!(found[0].score >= 2, "{:?}", found[0]);
+    }
+
+    fn offered(name: &str) -> client::RemoteTool {
+        client::RemoteTool {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: json!({}),
+        }
+    }
+
+    /// The tick is the strongest grant in the pane, and `Check` is not evidence for it:
+    /// a server whose every call throws lists its tools perfectly.
+    #[test]
+    fn a_tool_cannot_run_unasked_until_it_has_answered_once() {
+        let mut s = server("desk");
+        s.tools = vec![CachedTool {
+            name: "create_ticket".into(),
+            description: "open a support ticket".into(),
+            input_schema: json!({}),
+            answered: false,
+        }];
+        let err = may_allow(&s, "create_ticket", true).expect_err("it is refused");
+        assert!(err.contains("has not answered yet"), "{err}");
+        // Taking a grant away never needs evidence.
+        assert!(may_allow(&s, "create_ticket", false).is_ok());
+        // A tool nobody offers cannot be allowed either way.
+        assert!(may_allow(&s, "delete_everything", true).is_err());
+
+        s.tools[0].answered = true;
+        assert!(may_allow(&s, "create_ticket", true).is_ok());
+    }
+
+    /// Re-checking a connector asks it what it offers now. That must not un-answer a tool
+    /// that answered, and must not carry an answer onto a name the server has reused.
+    #[test]
+    fn checking_again_keeps_what_answered_and_drops_what_is_gone() {
+        let old = vec![
+            CachedTool {
+                name: "create_ticket".into(),
+                description: "old words".into(),
+                input_schema: json!({}),
+                answered: true,
+            },
+            CachedTool {
+                name: "list_boards".into(),
+                description: String::new(),
+                input_schema: json!({}),
+                answered: false,
+            },
+            CachedTool {
+                name: "retired".into(),
+                description: String::new(),
+                input_schema: json!({}),
+                answered: true,
+            },
+        ];
+        let fresh = carry_answered(
+            &old,
+            vec![
+                offered("create_ticket"),
+                offered("list_boards"),
+                offered("brand_new"),
+            ],
+        );
+        let answered = |name: &str| {
+            fresh
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.answered)
+                .expect("it is offered")
+        };
+        assert!(answered("create_ticket"), "an answer survives a re-check");
+        assert!(!answered("list_boards"));
+        assert!(
+            !answered("brand_new"),
+            "a tool nobody has tried has not answered"
+        );
+        assert!(
+            !fresh.iter().any(|t| t.name == "retired"),
+            "a tool the server dropped is gone, and so is its mark"
+        );
     }
 
     #[test]
@@ -845,6 +1093,17 @@ mod tests {
         let db = db();
         save(&db, &[server("desk")]).expect("it saves");
         let err = call(&db, "desk", "create_ticket", &json!({}))
+            .expect_err("an unlisted tool is refused");
+        assert!(err.contains("does not offer"), "{err}");
+    }
+
+    /// The bench reaches tools the same way the model does, so it is held to the same
+    /// check: nothing runs that the operator has not seen the connector list.
+    #[test]
+    fn the_bench_cannot_reach_a_tool_the_connector_never_offered() {
+        let db = db();
+        save(&db, &[server("desk")]).expect("it saves");
+        let err = try_tool(&db, "desk", "create_ticket", &json!({}))
             .expect_err("an unlisted tool is refused");
         assert!(err.contains("does not offer"), "{err}");
     }

@@ -3143,8 +3143,9 @@
                                 <input id="connector-args" type="text" placeholder="-y @modelcontextprotocol/server-everything" autocomplete="off"
                                        class="w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200">
                                 <p class="text-[10px] font-mono text-slate-500 leading-snug mt-1">
-                                    One per space. The program is run directly, never through a shell, so
-                                    quotes and pipes are not read as syntax.
+                                    One per space, and put quotes round one that contains a space, such as
+                                    a path. The program is run directly, never through a shell, so the
+                                    quotes are read here and nothing else is: a pipe is just a character.
                                 </p>
                             </div>
                             <div class="flex items-center gap-2">

@@ -417,6 +417,20 @@ pub const PACKET: &[Classified] = &[
          bounds where it ends up and there is no whole-tool yes. The standing grant it does \
          have is per site, which is why the column says PerTarget rather than Never.",
     ),
+    standing_row(
+        "prune_conversation",
+        Proposed,
+        0,
+        true,
+        false,
+        Standing::Unconditional,
+        "Sets aside the oldest exchanges of the conversation. Mutating, so it is proposed \
+         and in no field -- but it carries a standing yes of its own, paid for by the \
+         archive note that makes it reversible: the gate is a property of the machine at \
+         that moment (there is a vault, and journalling is on) rather than anything in the \
+         arguments, which is why it reads as Unconditional here and still refuses outright \
+         when the archive cannot be written.",
+    ),
     row(
         "ask_operator",
         Proposed,
@@ -575,12 +589,17 @@ mod tests {
         let ctx = crate::tools::ToolContext::new(&db);
         for entry in PACKET {
             let tool = registry().get(entry.tool).expect("registered");
+            // `pre_approved` names the gate that allowed the call rather than answering
+            // yes or no (#370), so what this column is about is whether there is a gate.
             let granted = tool.pre_approved(&serde_json::json!({}), &ctx);
             let expected = entry.standing == super::Standing::Unconditional;
             assert_eq!(
-                granted, expected,
-                "{:?}: the packet says standing={:?} and with no arguments the tool says {}",
-                entry.tool, entry.standing, granted
+                granted.is_some(),
+                expected,
+                "{:?}: the packet says standing={:?} and with no arguments the tool says {:?}",
+                entry.tool,
+                entry.standing,
+                granted
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
