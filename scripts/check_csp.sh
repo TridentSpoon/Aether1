@@ -74,6 +74,44 @@ for page in "$root"/frontend/*.html; do
     fi
 done
 
+# ------------------------------------------------- 1b. no inline style written from a script
+# The pages were checked from the day the policy shipped; the scripts were not, and that is
+# where the violations actually were. `js/lan-auth.js` drew the pairing gate -- the one screen
+# a browser with no key ever sees -- with a `setAttribute('style', ...)` and a block of markup
+# whose every element carried a `style="..."` attribute, and the browser dropped all of it. The
+# page guard above could not see any of it, so CI stayed green while the gate rendered as a
+# bare column of text.
+#
+# Only the two forms the browser actually refuses are checked, which was measured in Chromium
+# against this app's own policy rather than assumed:
+#
+#   setAttribute('style', ...)   refused; the element is left with no style at all.
+#   style="..." in markup        refused, for markup assigned to innerHTML just as in a page.
+#   element.style.colour = ...   applied. CSSOM is not inline CSS.
+#   element.style.cssText = ...  applied, for the same reason -- so it is not flagged here.
+#
+# The last two are how the rest of this app sets a width or a colour from JavaScript, and
+# there are hundreds of them; flagging those would make this guard noise and it would be
+# switched off.
+for script in "$root"/frontend/js/*.js "$root"/frontend/js/*/*.js; do
+    [ -f "$script" ] || continue
+    name="frontend/js/${script#"$root"/frontend/js/}"
+    if grep -nE "setAttribute\([[:space:]]*['\"\`]style['\"\`]" "$script" >/dev/null; then
+        fail "$name sets a style attribute from JavaScript, which 'style-src self' refuses:"
+        grep -nE "setAttribute\([[:space:]]*['\"\`]style['\"\`]" "$script" | sed 's/^/    /' >&2
+        fail "    Put the rules in a class in frontend/css/, or set the properties one at a"
+        fail "    time (element.style.width = ...), which is CSSOM and is allowed."
+    fi
+    # A style attribute inside a string -- markup on its way to innerHTML or
+    # insertAdjacentHTML. Matched on the attribute itself rather than on how it is assigned,
+    # because the markup is usually built some lines away from where it is inserted.
+    if grep -nE "[[:space:]]style=[\\]?[\"'\`]" "$script" >/dev/null; then
+        fail "$name builds markup with an inline style attribute, which will not be applied:"
+        grep -nE "[[:space:]]style=[\\]?[\"'\`]" "$script" | sed 's/^/    /' >&2
+        fail "    Give the element a class and put the rules in frontend/css/."
+    fi
+done
+
 # ---------------------------------------------------------------- 2. the two copies agree
 # Pulled out of each file as text rather than parsed: the Rust side is a line-continued
 # string literal, so the comparison is made on the policy the two files mean, with runs of
