@@ -175,6 +175,19 @@ pub const PACKET: &[Classified] = &[
          at all and nobody noticed.",
     ),
     row(
+        "project_notes",
+        EveryPersona,
+        16,
+        false,
+        true,
+        "The coding project's own notes and the record of what was said while it was worked \
+         on, which until 2026-12-24 only the coding model could read -- including a \
+         conversation the companion was half of. In every field for the reason the four \
+         above are, and the one whose *other* gate is `Root::ProjectVault`: a field that \
+         allows the tool and roots that refuse its paths is the half-gated state #353 found \
+         after the first half was fixed.",
+    ),
+    row(
         "review_memory",
         EveryPersona,
         16,

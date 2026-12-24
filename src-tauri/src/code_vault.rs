@@ -105,6 +105,48 @@
 //!
 //! **Not sealed, for the reason nothing else here is sealed** -- see the paragraph above on
 //! `vault::seal` and branch switches.
+//!
+//! # The companion reads them too
+//!
+//! Trident, 2026-12-24, told that Chat could not see any of this: *"Honestly I thought this
+//! was already the case as it should automatically be able to use the folder the project it
+//! is working on is in. So yes, please make this the default."*
+//!
+//! Until then every paragraph above was true of the coding model alone. `prompt_line` was
+//! called from `code_chat` only and the companion had no tool that reached a note -- so with
+//! #387 in, the conversation a Chat turn was half of was written into a file that the
+//! companion was the one party unable to read. Two things changed, and nothing else did:
+//!
+//! - **One read-only door, `project_notes`** (`crate::tools::project`), which lists what the
+//!   project has written down when called bare and reads one note when given a name. One
+//!   tool rather than two, with an optional argument, for the reason `find_memory` is one
+//!   tool: the tool catalogue is 27 definitions in front of every turn and the measured cost
+//!   of it is a quarter of a 16k window ([[aether1-claude-cookbooks]]), so a second schema
+//!   has to earn itself and a second verb does not.
+//! - **`Root::ProjectVault`**, so that a follow-up `read_file` on a path this tool just
+//!   named is not an approval card. That is #353's lesson and it is the half that is easy to
+//!   miss: being in the persona's tool field is one gate and `tools::domain::within_roots`
+//!   is the other, and a tool that hands back paths nothing may open is the same half-gated
+//!   state in a new place.
+//!
+//! **She reads; she does not write.** `write_note` stays the coding model's, and the
+//! companion has a `write_note` of its own that writes the *operator's* vault -- two tools of
+//! one name writing two different places is a thing to keep apart, not to merge. Which is
+//! also why `list_notes` now takes an `Audience`: its prose named `read_note` and
+//! `write_note`, and in a Chat answer those words point at the companion's own tools. A
+//! sentence telling a model to call a tool it does not have is the fault
+//! [[aether1-stale-tool-instructions]] is about.
+//!
+//! **Reads are still `Grant::System`**, the same grant the coding model's reads are under. An
+//! operator who turned that off has turned off reading this project's files, and Chat is not
+//! a way around it. It is on by default (`code_perms::Grant::default_on`), so his "make this
+//! the default" is the out-of-the-box state.
+//!
+//! **Nothing of this is primed.** Discovery by call, as above -- no sentence in the
+//! companion's prompt, exactly as nothing about an installed skill is in it. A project's
+//! committed notes are a stranger's text in a clone of a stranger's repository, and the
+//! difference between a tool that can fetch them and a prompt that carries them is the whole
+//! of why this is safe to turn on by default.
 
 use std::path::{Path, PathBuf};
 
@@ -202,6 +244,58 @@ fn checked_records_dir_in(root: &Path) -> Result<PathBuf, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
         Err(e) => Err(format!("{} cannot be opened: {e}", dir.display())),
     }
+}
+
+/// Who a listing is being written for, which decides which tool names its prose may use.
+///
+/// Not cosmetic. The panel's listing said "write_note puts one there" and "read one with
+/// read_note", and the companion has neither of those tools -- it has a `write_note` of its
+/// own that writes the *operator's* vault, so the same words in a Chat answer point at a tool
+/// that writes somewhere else entirely. Telling a model to call a tool it does not have is
+/// the fault `[[aether1-stale-tool-instructions]]` is about, and the one place that knows
+/// which tools the reader has is the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// AETHER CODE, which has `list_notes`, `read_note` and `write_note`.
+    Panel,
+    /// The companion in Chat, which has `project_notes` and cannot write a project note at
+    /// all.
+    Chat,
+}
+
+impl Audience {
+    /// How this reader asks for one note by name.
+    fn read_call(self) -> &'static str {
+        match self {
+            Audience::Panel => "read_note",
+            Audience::Chat => "project_notes(name: \"build.md\")",
+        }
+    }
+
+    /// What to say about writing one, or nothing at all when the reader cannot.
+    fn write_hint(self) -> &'static str {
+        match self {
+            Audience::Panel => " -- write_note puts one there",
+            Audience::Chat => "",
+        }
+    }
+}
+
+/// Where this project's notes are, when they are somewhere a read is allowed to reach.
+///
+/// `None` when there is no project folder, when the folder is not there yet, when it is a
+/// link out of its own folder, or when the operator has `Grant::System` off. Every one of
+/// those answers the same way on purpose: `tools::domain` treats a root that resolves to
+/// nothing as covering nothing, so each of them degrades into "the operator is asked" rather
+/// than into a read that should not have happened. See property 3 at the top of
+/// `tools::domain`.
+pub fn readable_dir(db: &MemoryDb) -> Option<PathBuf> {
+    if !crate::code_perms::granted(db, crate::code_perms::Grant::System) {
+        return None;
+    }
+    let root = crate::code_workspace::root(db).ok()?;
+    let dir = checked_dir_in(&root).ok()?;
+    dir.is_dir().then_some(dir)
 }
 
 /// Whether this project has written anything down. Drives the one sentence in the prompt,
@@ -487,7 +581,9 @@ pub fn prompt_line(db: &MemoryDb) -> Option<String> {
 // ------------------------------------------------------------------------------ tools
 
 /// `list_notes {}` -- what this project has written down.
-pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
+pub fn list_notes(db: &MemoryDb, audience: Audience) -> Result<String, String> {
+    let read_call = audience.read_call();
+    let write_hint = audience.write_hint();
     let root = crate::code_workspace::root(db)?;
     let dir = checked_dir_in(&root)?;
     let names = notes_in(&dir)?;
@@ -497,7 +593,7 @@ pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
     let records = records_in(&root).unwrap_or_default();
     if names.is_empty() && records.is_empty() {
         return Ok(format!(
-            "No notes yet. {} is where they go -- write_note puts one there.",
+            "No notes yet. {} is where they go{write_hint}.",
             display_dir(db, &dir)
         ));
     }
@@ -505,7 +601,7 @@ pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
     let mut out = String::new();
     if names.is_empty() {
         out.push_str(&format!(
-            "No notes yet. {} is where they go -- write_note puts one there.\n",
+            "No notes yet. {} is where they go{write_hint}.\n",
             display_dir(db, &dir)
         ));
     } else {
@@ -524,7 +620,7 @@ pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
         }
         if names.len() > shown {
             out.push_str(&format!(
-                "\n({} more not listed. Read one by name with read_note.)\n",
+                "\n({} more not listed. Read one by name with {read_call}.)\n",
                 names.len() - shown
             ));
         }
@@ -551,11 +647,13 @@ pub fn list_notes(db: &MemoryDb) -> Result<String, String> {
         out.push_str(
             "\nThese are what was said, not what was concluded, and they are long -- read one \
              when you need to know what was already tried, and expect the end of it rather \
-             than all of it. They are Aurora1's own record: write_note cannot change them.\n",
+             than all of it. They are Aurora1's own record, and no tool can change them.\n",
         );
     }
 
-    out.push_str("\nRead one with read_note before answering from memory of it.");
+    out.push_str(&format!(
+        "\nRead one with {read_call} before answering from memory of it."
+    ));
     Ok(out)
 }
 
@@ -927,7 +1025,7 @@ mod tests {
         let (db, root, home) = workspace("vault_empty");
         with_home(&home, || {
             assert!(!has_notes(&db));
-            let listed = list_notes(&db).unwrap();
+            let listed = list_notes(&db, Audience::Panel).unwrap();
             assert!(listed.contains("No notes yet"), "{listed}");
             assert!(
                 !dir_in(&root).exists(),
@@ -953,7 +1051,7 @@ mod tests {
             let read = read_note(&db, &serde_json::json!({"name": "build.md"})).unwrap();
             assert!(read.contains("cargo build before cargo test"), "{read}");
 
-            let listed = list_notes(&db).unwrap();
+            let listed = list_notes(&db, Audience::Panel).unwrap();
             assert!(listed.contains("build.md -- Building"), "{listed}");
         });
     }
@@ -1081,7 +1179,7 @@ mod tests {
                 "the project's own readme"
             );
             assert!(read_note(&db, &serde_json::json!({"name": "README.md"})).is_err());
-            assert!(list_notes(&db).is_err());
+            assert!(list_notes(&db, Audience::Panel).is_err());
         });
     }
 
@@ -1416,7 +1514,7 @@ mod tests {
             let task = work(&db, "Listed work");
             journal_exchange(&db, &task, "Aurora", "q", "a").unwrap();
 
-            let listed = list_notes(&db).unwrap();
+            let listed = list_notes(&db, Audience::Panel).unwrap();
             // A project can have records and no notes from its very first turn, and the
             // sentence about notes has to stay as true as it was.
             assert!(listed.contains("No notes yet"), "{listed}");
@@ -1428,14 +1526,14 @@ mod tests {
                 )),
                 "{listed}"
             );
-            assert!(listed.contains("write_note cannot change them"), "{listed}");
+            assert!(listed.contains("no tool can change them"), "{listed}");
 
             write_note(
                 &db,
                 &serde_json::json!({"name": "build.md", "content": "# Building\n\nRun cargo build first."}),
             )
             .unwrap();
-            let listed = list_notes(&db).unwrap();
+            let listed = list_notes(&db, Audience::Panel).unwrap();
             assert!(listed.contains("1 note in"), "{listed}");
             assert!(listed.contains("1 conversation held"), "{listed}");
         });
@@ -1594,7 +1692,7 @@ mod tests {
         with_home(&home, || {
             assert!(!has_notes(&db));
             for refusal in [
-                list_notes(&db),
+                list_notes(&db, Audience::Panel),
                 read_note(&db, &serde_json::json!({"name": "x.md"})),
                 write_note(&db, &serde_json::json!({"name": "x.md", "content": "y"})),
             ] {

@@ -234,7 +234,7 @@ pub fn call(db: &MemoryDb, name: &str, args: &Value) -> Result<String, String> {
         "edit_file" => crate::code_workspace::edit_file(db, args),
         "create_file" => crate::code_workspace::create_file(db, args),
         "run" => crate::code_workspace::run(db, args),
-        "list_notes" => crate::code_vault::list_notes(db),
+        "list_notes" => crate::code_vault::list_notes(db, crate::code_vault::Audience::Panel),
         "read_note" => crate::code_vault::read_note(db, args),
         "write_note" => crate::code_vault::write_note(db, args),
         // Unreachable while CAPABILITIES and this match agree; a refusal rather than a

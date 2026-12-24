@@ -116,6 +116,12 @@ pub fn directories(root: Root, db: &MemoryDb) -> Vec<PathBuf> {
             .into_iter()
             .filter(|dir| dir.exists())
             .collect(),
+        /* Everything that could make this read wrong is decided in one place, and every one
+        of those answers is `None`: no project folder nominated, no notes folder yet, a
+        folder that is a link out of itself, or `Grant::System` off. Property 3 at the top
+        of this file is why that is the right shape -- a root that resolves to nothing
+        covers nothing, so each of them costs a click rather than a secret. */
+        Root::ProjectVault => crate::code_vault::readable_dir(db).into_iter().collect(),
     }
 }
 
@@ -372,6 +378,38 @@ mod tests {
         }
     }
 
+    /// The same pairing for the project's own notes, and the same fault if it is missed.
+    /// `project_notes` returns names and paths inside `.aether/memory/`, so a persona that
+    /// may call it and may not read there has a tool pointing at nothing -- which is exactly
+    /// what `find_skill` was for three PRs after its field was fixed and before
+    /// `Root::Skills` existed.
+    #[test]
+    fn every_persona_can_read_the_project_notes_it_is_told_to_find() {
+        for persona in Persona::all() {
+            let domain = persona.domain();
+            assert!(
+                domain.allows_tool("project_notes"),
+                "{persona:?} cannot look at the project's notes"
+            );
+            assert!(
+                domain.roots.contains(&Root::ProjectVault),
+                "{persona:?} may list a project note it cannot then read"
+            );
+        }
+    }
+
+    /// With no project folder nominated the root resolves to nothing, which is the whole of
+    /// how this stays narrow: there is no ambient folder it falls back to, and an
+    /// unresolvable root covers nothing rather than everything (property 3).
+    #[test]
+    fn the_project_vault_root_is_empty_without_a_project() {
+        let db = temp_db("project_vault_root");
+        assert!(
+            directories(Root::ProjectVault, &db).is_empty(),
+            "a machine with no project folder must have no project vault root"
+        );
+    }
+
     /// And that root is one directory, not the data directory around it -- the database,
     /// the LAN key and the peer tokens all live there too.
     #[test]
@@ -412,20 +450,25 @@ mod tests {
 
     /// The installed skills are in every field, so they are in every one of these
     /// sentences -- which is the sentence an operator reads on an elevation card, and it
-    /// should say so rather than leave a reachable folder unnamed.
+    /// should say so rather than leave a reachable folder unnamed. The coding project's own
+    /// notes joined them on 2026-12-24 and the sentences lengthened, which is the right
+    /// outcome and not an inconvenience: a reachable folder the card does not name is a
+    /// field the operator cannot check.
     #[test]
     fn the_field_reads_as_a_sentence() {
         assert_eq!(
             Persona::Alt.domain().field(),
-            "network configuration, service state and your installed skills"
+            "network configuration, service state, your installed skills and the coding \
+             project's own notes"
         );
         assert_eq!(
             Persona::ArxLogos.domain().field(),
-            "your notes and your installed skills"
+            "your notes, your installed skills and the coding project's own notes"
         );
         assert_eq!(
             Persona::ArxLimes.domain().field(),
-            "your notes, the project directory and your installed skills"
+            "your notes, the project directory, your installed skills and the coding \
+             project's own notes"
         );
     }
 

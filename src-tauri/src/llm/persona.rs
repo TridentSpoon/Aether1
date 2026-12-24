@@ -749,6 +749,15 @@ impl Persona {
             is why the registry looks fine on a read; the field is the other gate and had
             never been told about it. */
             "find_skill",
+            /* The fourth, and the first one that reads a *project's* memory rather than
+            the operator's. The coding project keeps notes and a record of what was said in
+            `.aether/memory/`, and until Trident asked for this on 2026-12-24 -- "it should
+            automatically be able to use the folder the project it is working on is in" --
+            the companion had no way to reach either, including the record of a conversation
+            she was half of (#387, #368). In every field for the reason every name above it
+            is: nothing about these notes is in the prompt by design, so a field without this
+            hides the whole project vault rather than merely slowing it down. */
+            "project_notes",
         ];
         const READS_FILES: &[&str] = &[
             "read_file",
@@ -802,6 +811,15 @@ impl Persona {
             is why the registry looks fine on a read; the field is the other gate and had
             never been told about it. */
             "find_skill",
+            /* The fourth, and the first one that reads a *project's* memory rather than
+            the operator's. The coding project keeps notes and a record of what was said in
+            `.aether/memory/`, and until Trident asked for this on 2026-12-24 -- "it should
+            automatically be able to use the folder the project it is working on is in" --
+            the companion had no way to reach either, including the record of a conversation
+            she was half of (#387, #368). In every field for the reason every name above it
+            is: nothing about these notes is in the prompt by design, so a field without this
+            hides the whole project vault rather than merely slowing it down. */
+            "project_notes",
         ];
         /// What the two machine-facing personas share: the file tools, plus the two that
         /// answer "what is this machine doing" -- the process table, and the Windows event
@@ -855,60 +873,104 @@ impl Persona {
             is why the registry looks fine on a read; the field is the other gate and had
             never been told about it. */
             "find_skill",
+            /* The fourth, and the first one that reads a *project's* memory rather than
+            the operator's. The coding project keeps notes and a record of what was said in
+            `.aether/memory/`, and until Trident asked for this on 2026-12-24 -- "it should
+            automatically be able to use the folder the project it is working on is in" --
+            the companion had no way to reach either, including the record of a conversation
+            she was half of (#387, #368). In every field for the reason every name above it
+            is: nothing about these notes is in the prompt by design, so a field without this
+            hides the whole project vault rather than merely slowing it down. */
+            "project_notes",
         ];
 
         match self {
             Persona::Default => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::SystemLogs, Root::ServiceState, Root::Skills],
+                roots: &[
+                    Root::SystemLogs,
+                    Root::ServiceState,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::Alt => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::NetworkConfig, Root::ServiceState, Root::Skills],
+                roots: &[
+                    Root::NetworkConfig,
+                    Root::ServiceState,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::Nexus => Domain {
                 tools: READS_FILES,
-                roots: &[Root::ProjectTree, Root::Skills],
+                roots: &[Root::ProjectTree, Root::Skills, Root::ProjectVault],
             },
             Persona::ArxLocas => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::SystemLogs, Root::ServiceState, Root::Skills],
+                roots: &[
+                    Root::SystemLogs,
+                    Root::ServiceState,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::ArxLegionare => Domain {
                 tools: INSPECTS_THE_MACHINE,
-                roots: &[Root::NetworkConfig, Root::ServiceState, Root::Skills],
+                roots: &[
+                    Root::NetworkConfig,
+                    Root::ServiceState,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::ArxLoregenda => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::Skills],
+                roots: &[Root::Vault, Root::Skills, Root::ProjectVault],
             },
             Persona::ArxLyksaum => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
+                roots: &[
+                    Root::Vault,
+                    Root::ProjectTree,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::ArxLimes => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
+                roots: &[
+                    Root::Vault,
+                    Root::ProjectTree,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::ArxLogos => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::Skills],
+                roots: &[Root::Vault, Root::Skills, Root::ProjectVault],
             },
             Persona::ArxLexico => Domain {
                 tools: READS_FILES,
-                roots: &[Root::Vault, Root::ProjectTree, Root::Skills],
+                roots: &[
+                    Root::Vault,
+                    Root::ProjectTree,
+                    Root::Skills,
+                    Root::ProjectVault,
+                ],
             },
             Persona::ArxLucre => Domain {
                 tools: MINIMUM_TOOLS,
-                roots: &[Root::Vault, Root::Skills],
+                roots: &[Root::Vault, Root::Skills, Root::ProjectVault],
             },
             Persona::ArxLkemi => Domain {
                 tools: READS_FILES,
-                roots: &[Root::ProjectTree, Root::Skills],
+                roots: &[Root::ProjectTree, Root::Skills, Root::ProjectVault],
             },
             Persona::Halcy | Persona::Red9000 | Persona::Llm | Persona::Custom => Domain {
                 tools: MINIMUM_TOOLS,
-                roots: &[Root::Vault, Root::Skills],
+                roots: &[Root::Vault, Root::Skills, Root::ProjectVault],
             },
         }
     }
@@ -986,6 +1048,23 @@ pub enum Root {
     /// untouched -- `fs_guard::runs_later` names a skill explicitly and asks every time,
     /// always-allow or not.
     Skills,
+    /// The coding project's own notes -- `.aether/memory/` inside the checkout, and the
+    /// record of the conversations held while earlier work was done on it.
+    ///
+    /// In every persona's roots, for exactly the reason `Skills` is above: `project_notes`
+    /// is in every persona's tools, and what it hands back is note names and paths inside
+    /// that folder. **This is the half of the fault that #353 found after the other half was
+    /// fixed** -- `find_skill` was put in every field and still pointed at files nothing
+    /// could open, because a read passes two gates and only one of them had been told. A
+    /// tool that returns paths and a field that refuses them is a tool pointing at nothing.
+    ///
+    /// Narrow in the same way `Skills` is, and narrower in one: `tools::domain::directories`
+    /// resolves it through `code_vault::readable_dir`, which answers `None` unless the
+    /// operator has nominated a project folder, the notes folder is really there, it is not
+    /// a link out of itself, *and* `code_perms::Grant::System` is on -- the same grant the
+    /// coding model's own reads are under. Each of those degrades into "the operator is
+    /// asked" rather than into a read that should not have happened.
+    ProjectVault,
 }
 
 impl Root {
@@ -997,6 +1076,7 @@ impl Root {
             Root::ProjectTree => "the project directory",
             Root::Vault => "your notes",
             Root::Skills => "your installed skills",
+            Root::ProjectVault => "the coding project's own notes",
         }
     }
 }
