@@ -17657,6 +17657,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const connectorsList = document.getElementById('connectors-list');
 
+    /* Splits the ARGUMENTS field into arguments, honouring quotes around one that holds a
+       space.
+
+       Splitting on every space is wrong for the commonest connector there is: a program and
+       a path. `dotnet "C:\Users\me\My Projects\BoredMCP.dll"` became two arguments, neither
+       of them a file, and the pane then painted them back joined by a space -- so the field
+       read exactly as it was typed while the stored command could never start. The quotes
+       are the field's own, not a shell's: nothing here is run through a shell, and a quote
+       inside an argument is kept by doubling it or by quoting with the other mark. */
+    function splitArguments(text) {
+        const out = [];
+        let current = '';
+        let started = false;
+        let quote = '';
+        for (const ch of text || '') {
+            if (quote) {
+                if (ch === quote) quote = '';
+                else current += ch;
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+                started = true;
+            } else if (ch === ' ' || ch === '\t') {
+                if (started) out.push(current);
+                current = '';
+                started = false;
+            } else {
+                current += ch;
+                started = true;
+            }
+        }
+        if (started) out.push(current);
+        return out;
+    }
+
     async function fetchConnectors() {
         if (IS_TAURI) return tauriInvoke('connectors_rust');
         const res = await apiFetch('/api/connectors');
@@ -17812,7 +17846,13 @@ document.addEventListener('DOMContentLoaded', () => {
             name.textContent = server.name;
             const command = document.createElement('span');
             command.className = 'font-mono text-[10px] text-slate-500 truncate';
-            command.textContent = [server.command].concat(server.args || []).join(' ');
+            /* Quoted back when an argument holds a space, so the line shows how the
+               arguments were actually split rather than a space-joined string that reads
+               the same whether the split was right or wrong. */
+            command.textContent = [server.command]
+                .concat(server.args || [])
+                .map((part) => (/[ \t]/.test(part) ? `"${part}"` : part))
+                .join(' ');
             head.append(name, command);
 
             const check = document.createElement('button');
@@ -17923,7 +17963,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const next = {
             name: nameEl.value.trim(),
             command: commandEl.value.trim(),
-            args: (argsEl?.value || '').split(' ').map((a) => a.trim()).filter(Boolean),
+            args: splitArguments(argsEl?.value || ''),
         };
         try {
             const current = (await fetchConnectors()).map(asSaved);
