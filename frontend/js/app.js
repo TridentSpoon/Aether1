@@ -6898,9 +6898,16 @@ document.addEventListener('DOMContentLoaded', () => {
             return `started ${started} — Aurora1 stopped while this was going; gone by ${seen}`;
         }
         if (run.ended.how === 'failed') return `started ${started} — did not run: ${run.ended.why}`;
-        return run.ended.status === 0
-            ? `started ${started} — finished`
-            : `started ${started} — finished, exit ${run.ended.status}`;
+        const round = run.round > 1 ? `round ${run.round}, ` : '';
+        const finished = run.ended.status === 0
+            ? `${round}started ${started} — finished`
+            : `${round}started ${started} — finished, exit ${run.ended.status}`;
+        /* The verdict is appended rather than replacing the ending, because they are two
+           different facts: the engine exited, and a reviewer read what it changed. A run
+           with no `marked` at all was not marked and says nothing here -- the one thing
+           this must never do is let a blank read as a pass. */
+        if (!run.marked) return finished;
+        return `${finished} · ${run.marked.clean ? 'reviewed' : 'review'}: ${run.marked.says}`;
     }
 
     /* While the panel is open and something is still in flight, it has to come back and ask:
@@ -6918,6 +6925,95 @@ document.addEventListener('DOMContentLoaded', () => {
             || (board.runs || []).some(run => !run.ended);
         if (!inFlight) return;
         codeUnattendedTimer = setTimeout(() => loadCodeUnattended(), 4000);
+    }
+
+    /* How many times a piece of work may be sent back, as a control rather than a number
+       only this file knows. Two settings have shipped in this program with no control
+       anywhere able to set them (`vision_eyes_model` and `auto_router_judge`, found while
+       building the seat table), so a new one arrives with its own control or not at all.
+
+       The number is read from the settings rather than carried on the board: the board is
+       what is waiting and what has run, and how many rounds are allowed is neither. */
+    /* A review on the screen: a line per file, and what it says about each.
+
+       The three states are drawn differently on purpose. "Not checked" is the one that
+       must never be mistaken for a pass -- it is the answer for a file too big to fit in
+       the window, which on this hardware is not rare. */
+    function paintCodeReview(into, review) {
+        const head = document.createElement('div');
+        head.className = 'text-slate-400';
+        const looked = (review.looked || []);
+        const gaps = looked.filter(look => look.saw === 'gap').length;
+        const unread = looked.filter(look => look.saw === 'not_checked').length;
+        if (!looked.length) {
+            head.textContent = `Nothing has changed since this work started, so there was nothing to review. (${review.model})`;
+            into.appendChild(head);
+            return;
+        }
+        head.textContent = gaps
+            ? `${gaps} ${gaps === 1 ? 'thing' : 'things'} to fix in ${looked.length} ${looked.length === 1 ? 'file' : 'files'} (${review.model})`
+            : `Nothing to fix in ${looked.length} ${looked.length === 1 ? 'file' : 'files'} (${review.model})`;
+        if (unread) head.textContent += ` — ${unread} not checked`;
+        into.appendChild(head);
+        for (const look of looked) {
+            const row = document.createElement('div');
+            row.className = 'font-mono pl-2 '
+                + (look.saw === 'gap' ? 'text-amber-300'
+                    : look.saw === 'not_checked' ? 'text-slate-500' : 'text-slate-400');
+            const mark = look.saw === 'gap' ? '!' : look.saw === 'not_checked' ? '?' : '·';
+            row.textContent = look.says
+                ? `${mark} ${look.file} — ${look.says}`
+                : `${mark} ${look.file}`;
+            into.appendChild(row);
+        }
+    }
+
+    async function codeRoundsControl() {
+        const wrap = document.createElement('label');
+        wrap.className = 'flex items-center gap-1 text-slate-500';
+        wrap.title = 'After a piece of work finishes, the model earmarked for reviewing a change reads what it changed. A round is one more go at it. Zero still reviews and never sends it back.';
+        const box = document.createElement('input');
+        box.type = 'number';
+        box.min = '0';
+        box.max = '10';
+        box.className = 'w-12 bg-slate-900 border border-cyan-500/30 rounded px-1 py-0.5 text-cyan-200';
+        box.value = '3';
+        try {
+            const data = IS_TAURI
+                ? await tauriInvoke('get_settings_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/settings');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+            const set = (data && data.settings && data.settings.review_rounds);
+            if (set !== undefined && set !== null && `${set}`.trim() !== '') box.value = `${set}`;
+        } catch (err) {
+            /* The default in the box is the backend's own default, so a settings read that
+               failed leaves the control saying what will happen anyway. */
+        }
+        box.addEventListener('change', async () => {
+            const rounds = Math.max(0, Math.min(10, Number(box.value) || 0));
+            box.value = `${rounds}`;
+            try {
+                if (IS_TAURI) await tauriInvoke('save_settings_rust', { settings: { review_rounds: rounds } });
+                else {
+                    const response = await apiFetch('/api/settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ review_rounds: rounds }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                box.title = String((err && (err.message || err)) || 'that could not be saved');
+            }
+        });
+        const said = document.createElement('span');
+        said.textContent = 'rounds';
+        wrap.appendChild(box);
+        wrap.appendChild(said);
+        return wrap;
     }
 
     async function loadCodeUnattended() {
@@ -6970,12 +7066,50 @@ document.addEventListener('DOMContentLoaded', () => {
         const head = document.createElement('div');
         head.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
         head.appendChild(start);
-        if (board.queue && board.queue.length) {
+
+        /* Asking for a review without setting anything going. Titus's loop is entered by a
+           person typing one phrase at work that is already done, and a review only reachable
+           by queueing unattended work would not meet that. */
+        const now = document.createElement('button');
+        now.type = 'button';
+        now.className = 'text-slate-500 hover:text-cyan-300';
+        now.textContent = 'review what changed';
+        now.title = 'Reads what this piece of work has changed since its checkpoint, one file at a time, and says whether it meets the brief. Sends nothing back by itself.';
+        now.addEventListener('click', async () => {
+            now.disabled = true;
+            const said = document.createElement('div');
+            said.className = 'py-1 text-slate-400';
+            said.textContent = 'Reading what changed...';
+            panel.appendChild(said);
+            try {
+                const review = IS_TAURI
+                    ? await tauriInvoke('code_review_now_rust', { task: codeTaskId })
+                    : await (async () => {
+                        const response = await apiFetch('/api/code/review', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ task: codeTaskId }),
+                        });
+                        if (!response.ok) throw new Error(await response.text());
+                        return response.json();
+                    })();
+                said.textContent = '';
+                said.className = 'py-1';
+                paintCodeReview(said, review);
+            } catch (err) {
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be reviewed');
+            }
+            now.disabled = false;
+        });
+        head.appendChild(now);
+        head.appendChild(await codeRoundsControl());
+        if ((board.queue && board.queue.length) || (board.again && board.again.length)) {
             const stop = document.createElement('button');
             stop.type = 'button';
             stop.className = 'text-slate-500 hover:text-amber-300';
             stop.textContent = 'stop after this one';
-            stop.title = 'Takes everything off the queue. Anything already going finishes.';
+            stop.title = 'Takes everything off the queue, including work sent back for another round. Anything already going finishes.';
             stop.addEventListener('click', async () => {
                 try {
                     if (IS_TAURI) await tauriInvoke('code_unattended_stop_rust');
@@ -6987,11 +7121,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         panel.appendChild(head);
 
+        const queued = (board.queue || []).length;
+        const again = (board.again || []).length;
         const waiting = document.createElement('div');
         waiting.className = 'py-1 text-slate-500';
-        waiting.textContent = (board.queue && board.queue.length)
-            ? `${board.queue.length} waiting`
-            : 'Nothing is waiting.';
+        const parts = [];
+        if (queued) parts.push(`${queued} waiting`);
+        /* Named separately from the queue because it is a different thing to come back to:
+           work that was looked at and sent back, rather than work that has not begun. */
+        if (again) parts.push(`${again} sent back for another round`);
+        waiting.textContent = parts.length ? parts.join(', ') : 'Nothing is waiting.';
         panel.appendChild(waiting);
 
         const runs = (board.runs || []).slice().reverse();

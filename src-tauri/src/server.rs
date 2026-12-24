@@ -458,6 +458,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route("/api/code/review", post(code_review_now))
         .route("/api/code/unattended", get(code_unattended))
         .route("/api/code/unattended/start", post(code_unattended_start))
         .route("/api/code/unattended/stop", post(code_unattended_stop))
@@ -2434,6 +2435,24 @@ async fn code_task_delete(
 }
 
 /// What is waiting to run on its own, and what has already run.
+#[derive(Deserialize)]
+struct CodeReviewRequest {
+    #[serde(default)]
+    task: Option<String>,
+}
+
+async fn code_review_now(
+    State(state): State<AppState>,
+    Json(req): Json<CodeReviewRequest>,
+) -> Result<Json<crate::code_review::Review>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::code_review_now(&engine, req.task.as_deref()))
+        .await
+        .expect("code_review_now panicked")
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 async fn code_unattended(State(state): State<AppState>) -> Json<crate::code_unattended::Board> {
     Json(
         tokio::task::spawn_blocking(move || commands::code_unattended_board(&state.engine))

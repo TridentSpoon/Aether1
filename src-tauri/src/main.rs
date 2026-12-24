@@ -35,6 +35,7 @@ mod code_openat;
 mod code_perms;
 mod code_policy;
 mod code_proxy;
+mod code_review;
 mod code_sandbox;
 mod code_scratch;
 mod code_setup;
@@ -2139,6 +2140,21 @@ impl code_unattended::Crew for AppCrew {
         commands::code_engine_run(&engine, prompt, Some(task), &mut nowhere)
             .map(|reply| reply.status)
     }
+
+    fn review(&self, task: &str, since: Option<&str>) -> Result<code_review::Review, String> {
+        let engine = self.app.state::<LlmEngine>();
+        let task = code_tasks::resolve(engine.db(), Some(task))?;
+        code_review::review_task(engine.db(), &task, since)
+    }
+}
+
+/// Marks what the piece of work has changed, because the operator asked for it now.
+#[tauri::command(async)]
+fn code_review_now_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+) -> Result<code_review::Review, String> {
+    commands::code_review_now(&engine, task.as_deref())
 }
 
 /// What is waiting to run on its own, and what has already run.
@@ -4570,6 +4586,7 @@ fn main() {
             code_task_brief_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_review_now_rust,
             code_unattended_rust,
             code_unattended_start_rust,
             code_unattended_stop_rust,
