@@ -1570,10 +1570,23 @@ pub fn ollama_capability(endpoint: &str, model: &str) -> Option<LocalCapability>
 ///
 /// Unlike Ollama, AETHER1 does not *choose* this window -- there is no `num_ctx` to send on
 /// the OpenAI shape, so the server's figure is the truth and this must not raise it to
-/// `LOCAL_CTX_FLOOR` the way `local_context_window` does for a figure AETHER1 asks for. It is
-/// clamped down to `LOCAL_CTX_BASELINE` and never up: sending less conversation than the
-/// server could hold costs some memory of the conversation, and sending more costs the whole
-/// turn.
+/// `LOCAL_CTX_FLOOR` the way `local_context_window` does for a figure AETHER1 asks for.
+///
+/// **Nor lower it, as of this change.** An opened window was being clamped down to
+/// `LOCAL_CTX_BASELINE`, and the reason given for the clamp was the reason not to have it:
+/// AETHER1 does not choose this window, so the baseline -- which exists because Ollama keys
+/// a loaded instance on its options and a larger window is a second copy of the model on the
+/// card -- decides nothing here. The memory was already spent by LM Studio when it loaded
+/// the model, before AETHER1 said a word. Holding the conversation to 16K of a window the
+/// operator opened at 64K was paying the cost and declining the benefit: the turn dropped
+/// exchanges a server sitting right there would have carried.
+///
+/// So the two figures are read for what they are. `loaded_context_length` is a *measurement*
+/// of memory already allocated and is used whole. `max_context_length` is a statement about
+/// what the model could be given, which is a different kind of fact: a model that is listed
+/// but not loaded has not had that window opened for it, nothing here can open it, and
+/// sending a conversation sized for it would cost the turn. So that one is still held to the
+/// baseline, and the clamp stays exactly where it is true.
 pub fn lmstudio_capability(endpoint: &str, model: &str) -> Option<LocalCapability> {
     lmstudio_capability_of(&lmstudio_models(endpoint)?, model)
 }
@@ -1590,8 +1603,11 @@ fn lmstudio_capability_of(body: &serde_json::Value, model: &str) -> Option<Local
     let max = read("max_context_length");
     // The opened window first, the model's own ceiling only as a fallback: a model that is
     // listed but not loaded has no opened window, and its maximum is the honest answer about
-    // what it would be given.
-    let window = read("loaded_context_length").or(max)?;
+    // what it would be given. Only the fallback is clamped -- see the header.
+    let window = match read("loaded_context_length") {
+        Some(opened) => opened,
+        None => max?.min(LOCAL_CTX_BASELINE),
+    };
     Some(LocalCapability {
         context_tokens: max,
         parameter_size: None,
@@ -1599,7 +1615,7 @@ fn lmstudio_capability_of(body: &serde_json::Value, model: &str) -> Option<Local
             .get("quantization")
             .and_then(|v| v.as_str())
             .map(str::to_string),
-        window_tokens: Some(window.min(LOCAL_CTX_BASELINE)),
+        window_tokens: Some(window),
     })
 }
 
@@ -1627,38 +1643,146 @@ fn lmstudio_models(endpoint: &str) -> Option<serde_json::Value> {
 
 /// The window to assume for a cloud model that cannot be asked how big its own is.
 ///
-/// Deliberately the same number as the ceiling AETHER1 opens locally, and deliberately not a
-/// table of per-model figures. Neither Anthropic's nor OpenAI's models endpoint reports a
-/// context length, so a table would be a list of remembered numbers going stale in the
-/// binary -- and a wrong one in the *large* direction costs the whole turn, because the
-/// request is refused for being too long.
+/// This was `CLOUD_CTX_ASSUMED`, one constant equal to `LOCAL_CTX_BASELINE`, and the comment
+/// on it called that a floor while the code used it as a ceiling. The consequence was
+/// measurable: a Claude turn with 200K of window carried sixteen thousand tokens of it, and a
+/// conversation started being cut at around the twentieth question against a provider that
+/// would have held hundreds. The baseline it borrowed is an *Ollama* figure -- it is there
+/// because Ollama keys a loaded instance on its options, so a bigger window is a second copy
+/// of the model on a 16GB card. None of that is true of a provider on the other side of the
+/// internet, where the window costs this machine nothing at all.
 ///
-/// So this is a floor and the comment should be read as one: the providers it is claimed for
-/// are at least this big -- Claude's models are 200K
-/// (<https://docs.claude.com/en/docs/about-claude/models/overview>), OpenAI's current line is
-/// 128K upward, Gemini's 1M -- and until an operator can state the real one, AETHER1 does not
-/// send a cloud model more conversation than it would send a local one.
+/// So the figure floats with the environment instead, which here means the provider named.
+/// Each of these is the documented minimum of that provider's current line, not a per-model
+/// table -- a table of model ids is the thing that goes stale in a shipped binary, while "no
+/// Claude model is smaller than 200K" stays true as models are added:
 ///
-/// Two providers are deliberately left out, both for the same reason: a window claimed too
-/// large is not a smaller memory but a refused turn. `Gateway` forwards to anything, so
-/// nothing here could be true of it. `Groq` hosts whatever its catalogue holds at the time,
-/// some of it with an 8K window, and this cannot tell which -- so a Groq turn keeps the blind
-/// path, which now says that is what it is doing rather than saying nothing. Determining it
-/// per model, from the provider's own answer, is the fix that would include them both.
-pub const CLOUD_CTX_ASSUMED: u64 = LOCAL_CTX_BASELINE;
+///   * Anthropic 200K (<https://docs.claude.com/en/docs/about-claude/models/overview>)
+///   * OpenAI 128K, the smallest window in its current line
+///   * Gemini 1M (<https://ai.google.dev/gemini-api/docs/models>)
+///
+/// The direction of the risk has not changed -- a window claimed too *large* is not a smaller
+/// memory but a refused turn -- and that is why this change comes with `refused_for_length`.
+/// A figure here is a starting assumption, a refusal is a measurement, and the measurement
+/// wins from the moment it arrives: an operator who names a legacy model with a smaller
+/// window gets one corrected turn rather than a conversation permanently held to 16K.
+///
+/// Two providers are still left out, both for the same reason as before. `Gateway` forwards
+/// to anything, so nothing here could be true of it. `Groq` hosts whatever its catalogue
+/// holds at the time, some of it with an 8K window, and this cannot tell which -- so a Groq
+/// turn keeps the blind path, which says that is what it is doing rather than saying nothing.
+/// Both now learn their real window from a refusal like everything else, which is the answer
+/// the old comment asked for and could not give.
+fn cloud_ctx_floor(provider: Provider) -> Option<u64> {
+    let floor = match provider {
+        Provider::Anthropic => 200_000,
+        Provider::OpenAi => 128_000,
+        Provider::Gemini => 1_000_000,
+        _ => return None,
+    };
+    // Never below the window a local model would be given: these are floors under providers
+    // larger than this machine, and a floor that undercut the baseline would be a bug in the
+    // table rather than a fact about the provider.
+    Some(floor.max(LOCAL_CTX_BASELINE))
+}
 
-/// The window for a provider that does not answer a probe. See `CLOUD_CTX_ASSUMED`.
+/// The window for a provider that does not answer a probe. See `cloud_ctx_floor`.
 pub fn declared_window(provider: Provider) -> Option<u64> {
     match provider {
-        Provider::Anthropic | Provider::OpenAi | Provider::Gemini => Some(CLOUD_CTX_ASSUMED),
+        Provider::Anthropic | Provider::OpenAi | Provider::Gemini => cloud_ctx_floor(provider),
         // Not unknown by accident: a gateway's window is a property of whatever is behind it,
-        // and Groq's of whichever model in its catalogue was named. See `CLOUD_CTX_ASSUMED`.
+        // and Groq's of whichever model in its catalogue was named. See `cloud_ctx_floor`.
         Provider::Gateway | Provider::Groq => None,
         // Probed rather than assumed -- `ollama_capability`, `lmstudio_capability`.
         Provider::Ollama | Provider::LmStudio => None,
         // Never leaves the process.
         Provider::Offline => None,
     }
+}
+
+/// Windows a provider has itself named, by refusing a turn for being too long.
+///
+/// Keyed on endpoint and model like `TOOL_FIELD`, and cleared by the same
+/// `forget_local_facts` -- an operator who has changed their server or their model is asking
+/// for everything cached about it to be dropped, and a window learned from the old one is
+/// part of that.
+///
+/// Process-lifetime rather than stored: it is a correction to an assumption, not a setting,
+/// and a figure learned from one provider's refusal should not outlive the run that saw it.
+static WINDOW_LIMIT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The window this provider has said it has, in the only way most of them ever say it.
+///
+/// `None` until a turn has been refused for length, which is the usual case and the reason
+/// `declared_window` exists at all.
+pub fn learned_window(endpoint: &str, model: &str) -> Option<u64> {
+    WINDOW_LIMIT.lock().ok().and_then(|seen| {
+        seen.get(&(endpoint.to_string(), model.to_string()))
+            .copied()
+    })
+}
+
+/// Records a window a provider named while refusing a turn, keeping the smaller of it and
+/// anything already learned.
+///
+/// Smaller wins because the figures come from refusals: two different refusals mean two
+/// different limits were hit, and the one that still refuses is the one that binds.
+pub fn remember_window_limit(endpoint: &str, model: &str, tokens: u64) {
+    if let Ok(mut seen) = WINDOW_LIMIT.lock() {
+        seen.entry((endpoint.to_string(), model.to_string()))
+            .and_modify(|known| *known = (*known).min(tokens))
+            .or_insert(tokens);
+    }
+}
+
+/// The window a provider named while refusing a turn for being too long, if that is what
+/// this refusal was.
+///
+/// **The measurement that makes a floating cap safe.** Every provider that will not report a
+/// context length up front reports it the moment one is exceeded, in the error body -- and in
+/// three different sentences:
+///
+///   * OpenAI: `This model's maximum context length is 8192 tokens, however you requested
+///     10000 tokens`
+///   * Anthropic: `prompt is too long: 215000 tokens > 200000 maximum`
+///   * Gemini: `The input token count (1189051) exceeds the maximum number of tokens
+///     allowed (1000000)`
+///
+/// Each names two figures, what was sent and what is allowed, and **the allowed one is always
+/// the smaller** -- necessarily, because the request was refused for exceeding it. So the
+/// rule is the smallest plausible figure in the message, which needs no per-provider
+/// pattern and is not a guess about wording. It also makes a stray large number harmless: a
+/// model id with a date in it cannot win a minimum.
+///
+/// Narrow in two ways, deliberately. The message must say what kind of refusal it is, so a
+/// 400 about a model name is left alone. And a figure below `LOCAL_CTX_FLOOR` is ignored
+/// rather than believed: that is where HTTP status codes and version numbers live, and a
+/// window genuinely that small cannot carry this app's own prompt, so nothing is gained by
+/// recording it and a wrong small figure would cut every later turn to nothing.
+pub fn refused_for_length(error: &str) -> Option<u64> {
+    let lowered = error.to_lowercase();
+    let about_length = [
+        "context length",
+        "context window",
+        "context_length_exceeded",
+        "maximum context",
+        "too long",
+        "token count",
+        "tokens allowed",
+        "maximum number of tokens",
+    ]
+    .iter()
+    .any(|phrase| lowered.contains(phrase));
+    if !about_length {
+        return None;
+    }
+    lowered
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|run| run.parse::<u64>().ok())
+        .filter(|figure| *figure >= LOCAL_CTX_FLOOR)
+        .min()
 }
 
 /// What a local model can be asked to do, as its own server describes it.
@@ -1799,6 +1923,9 @@ pub fn forget_local_facts() {
         cache.clear();
     }
     if let Ok(mut seen) = TOOL_FIELD.lock() {
+        seen.clear();
+    }
+    if let Ok(mut seen) = WINDOW_LIMIT.lock() {
         seen.clear();
     }
 }
@@ -5628,16 +5755,30 @@ mod failure_tests {
         );
     }
 
-    /// A server that reports a window larger than the ceiling is clamped to it, because the
-    /// ceiling is about this machine's memory rather than about the model.
+    /// An **opened** window is memory LM Studio has already spent, so it is used whole --
+    /// the baseline is Ollama's reload rule and decides nothing on a server AETHER1 cannot
+    /// ask for a window at all.
     #[test]
-    fn an_lm_studio_window_is_clamped_down_but_never_up() {
+    fn an_opened_lm_studio_window_is_used_whole() {
         let big = serde_json::json!({"data": [
             {"id": "m", "max_context_length": 262_144, "loaded_context_length": 262_144}
         ]});
         assert_eq!(
             lmstudio_capability_of(&big, "m").and_then(|c| c.window_tokens),
-            Some(LOCAL_CTX_BASELINE)
+            Some(262_144),
+            "{}",
+            "the operator opened this window; holding the conversation to 16K of it pays the \
+             memory and declines the benefit"
+        );
+
+        // The model's own maximum is a different kind of fact -- nothing here can open that
+        // window, so a conversation sized for it would cost the turn.
+        let idle = serde_json::json!({"data": [{"id": "m", "max_context_length": 262_144}]});
+        assert_eq!(
+            lmstudio_capability_of(&idle, "m").and_then(|c| c.window_tokens),
+            Some(LOCAL_CTX_BASELINE),
+            "{}",
+            "a window that is merely possible is still held to the baseline"
         );
 
         // Below the floor and left there: AETHER1 does not choose this window, so raising
@@ -5659,21 +5800,114 @@ mod failure_tests {
     #[test]
     fn a_cloud_provider_is_given_a_floor_and_the_gateway_is_not() {
         for provider in [Provider::Anthropic, Provider::OpenAi, Provider::Gemini] {
-            assert_eq!(
-                declared_window(provider),
-                Some(CLOUD_CTX_ASSUMED),
-                "{provider:?} answers no probe and must still be budgeted against"
+            let floor = declared_window(provider).expect("answers no probe, must be budgeted");
+            assert!(
+                floor > LOCAL_CTX_BASELINE,
+                "{provider:?} holds far more than a local model and the floor must say so, \
+                 not borrow Ollama's reload rule"
             );
         }
+        // Each provider's own figure, not one number for all three: the point of the change.
+        assert_eq!(declared_window(Provider::Anthropic), Some(200_000));
+        assert_eq!(declared_window(Provider::OpenAi), Some(128_000));
+        assert_eq!(declared_window(Provider::Gemini), Some(1_000_000));
         assert_eq!(declared_window(Provider::Gateway), None);
         // Left out on purpose: some models in Groq's catalogue have an 8K window, and a
-        // 16K claim against one of those is a refused request rather than a shorter memory.
+        // claim above that against one of those is a refused request rather than a shorter
+        // memory. Both learn their real window from a refusal instead.
         assert_eq!(declared_window(Provider::Groq), None);
         // Probed, not assumed -- a declared figure here would be a second answer to a
         // question `ollama_capability` and `lmstudio_capability` already answer.
         assert_eq!(declared_window(Provider::Ollama), None);
         assert_eq!(declared_window(Provider::LmStudio), None);
         assert_eq!(declared_window(Provider::Offline), None);
+    }
+
+    /// The three sentences the three providers actually use, each naming two figures, and the
+    /// smaller of the two is the limit every time -- necessarily, since the request was
+    /// refused for exceeding it.
+    #[test]
+    fn a_length_refusal_names_the_real_window() {
+        assert_eq!(
+            refused_for_length(
+                "400: This model's maximum context length is 8192 tokens, however you \
+                 requested 10000 tokens"
+            ),
+            Some(8_192),
+            "OpenAI names the limit first"
+        );
+        assert_eq!(
+            refused_for_length("400: prompt is too long: 215000 tokens > 200000 maximum"),
+            Some(200_000),
+            "Anthropic names it second"
+        );
+        assert_eq!(
+            refused_for_length(
+                "400: The input token count (1189051) exceeds the maximum number of tokens \
+                 allowed (1000000)."
+            ),
+            Some(1_000_000),
+            "Gemini names it second, in brackets"
+        );
+        // A model id with a date in it cannot win a minimum, which is the whole reason the
+        // rule is a minimum rather than a position in the sentence.
+        assert_eq!(
+            refused_for_length(
+                "400: model claude-sonnet-4-5-20250929: prompt is too long: 215000 tokens > \
+                 200000 maximum"
+            ),
+            Some(200_000)
+        );
+    }
+
+    /// Narrow on purpose: a refusal about anything else must reach the operator as itself
+    /// rather than being read as a window, and a figure too small to be a window is not one.
+    #[test]
+    fn only_a_length_refusal_is_read_as_a_window() {
+        assert_eq!(
+            refused_for_length("404: model gpt-5-turbo does not exist (status 404)"),
+            None,
+            "a wrong model name is not a window"
+        );
+        assert_eq!(refused_for_length("401: incorrect api key provided"), None);
+        assert_eq!(
+            refused_for_length("400: maximum context length is 4096 tokens"),
+            None,
+            "{}",
+            "below the floor nothing is recorded: that is where status codes live, and a \
+             window that small cannot carry this app's prompt anyway"
+        );
+    }
+
+    /// A learned figure narrows and never widens, because every figure in that map came from
+    /// something refusing a turn.
+    #[test]
+    fn a_learned_window_keeps_the_smaller_figure() {
+        let _guard = local_facts_guard();
+        forget_local_facts();
+        assert_eq!(learned_window("https://api.example/v1", "m"), None);
+        remember_window_limit("https://api.example/v1", "m", 200_000);
+        assert_eq!(learned_window("https://api.example/v1", "m"), Some(200_000));
+        remember_window_limit("https://api.example/v1", "m", 32_000);
+        assert_eq!(
+            learned_window("https://api.example/v1", "m"),
+            Some(32_000),
+            "the limit that still refuses is the one that binds"
+        );
+        remember_window_limit("https://api.example/v1", "m", 128_000);
+        assert_eq!(
+            learned_window("https://api.example/v1", "m"),
+            Some(32_000),
+            "a later, larger refusal does not widen what is already known to refuse"
+        );
+        // Another model on the same provider is a separate question.
+        assert_eq!(learned_window("https://api.example/v1", "other"), None);
+        forget_local_facts();
+        assert_eq!(
+            learned_window("https://api.example/v1", "m"),
+            None,
+            "an operator who changed their server is asking for this to be dropped too"
+        );
     }
 
     /// A model that says nothing about its context gets the floor rather than Ollama's

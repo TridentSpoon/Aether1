@@ -1217,9 +1217,22 @@ impl LlmEngine {
     /// against a local server, because `refresh_capability` runs after a turn rather than
     /// before it, and for the gateway, whose window is a property of whatever it forwards
     /// to. Those are the cases `HISTORY_ROWS_BLIND` is for, and the turn now says so.
+    ///
+    /// A window this provider has *refused* a turn over outranks both, and is the reason the
+    /// assumed floors could be raised to what the providers actually hold: a probe can be
+    /// stale and a floor is an assumption, while a refusal is the provider stating its own
+    /// limit. The smaller of the two is taken rather than the learned figure outright, so a
+    /// refusal can only ever narrow the window -- which is the safe direction, since the cost
+    /// of claiming too much is the whole turn and the cost of claiming too little is some
+    /// memory of the conversation.
     fn window_tokens(&self, config: &Config) -> Option<u64> {
-        self.probed_window(config)
-            .or_else(|| providers::declared_window(config.provider))
+        let assumed = self
+            .probed_window(config)
+            .or_else(|| providers::declared_window(config.provider));
+        match providers::learned_window(&config.endpoint, &config.model_name) {
+            Some(learned) => Some(assumed.map_or(learned, |assumed| assumed.min(learned))),
+            None => assumed,
+        }
     }
 
     /// The window as the model's own server reported it, and nothing else: `None` where
@@ -1709,6 +1722,28 @@ impl LlmEngine {
                         {
                             return Ok(completion);
                         }
+                        /* The provider refused the turn for length, and in doing so told
+                        this app the one thing it had been assuming: how big the window
+                        really is. Recorded for every later turn, and the turn in hand is
+                        asked again inside it rather than being lost -- the same shape as
+                        the image refusal above, and for the same reason. Without this, the
+                        floors in `providers::declared_window` could not have been raised:
+                        an operator naming a model smaller than its provider's current line
+                        would have had a failed turn and no correction. */
+                        if let Some(limit) = providers::refused_for_length(&stream_error)
+                            .or_else(|| providers::refused_for_length(&call_error))
+                        {
+                            providers::remember_window_limit(
+                                &config.endpoint,
+                                &config.model_name,
+                                limit,
+                            );
+                            if let Some(completion) =
+                                self.within_the_real_window(config, ctx, relay, limit)
+                            {
+                                return Ok(completion);
+                            }
+                        }
                         Err(StreamFailure {
                             message: format!(
                                 "{stream_error} (retry without streaming: {call_error})"
@@ -1723,6 +1758,105 @@ impl LlmEngine {
                 partial: relay.so_far().to_string(),
             }),
         }
+    }
+
+    /// The same turn again, trimmed to the window the provider just named while refusing it.
+    ///
+    /// The other half of the floating cap. `declared_window` starts a cloud provider at the
+    /// documented floor of its line, which is a true statement about every current model and
+    /// a false one about a legacy model somebody has pinned -- and the cost of being wrong in
+    /// that direction is the turn, not the memory. So the refusal is treated as the
+    /// measurement it is: the figure is recorded for every later turn by the caller, and this
+    /// re-asks the question with the conversation cut to fit it, so the operator gets an
+    /// answer instead of an error about tokens.
+    ///
+    /// Blocking rather than streamed, for the reason `without_images` gives: the stream has
+    /// already failed on this turn and nothing is on screen.
+    ///
+    /// The model is told, in a block that explicitly supersedes the `[YOUR BUDGET THIS TURN]`
+    /// figure further up the prompt. That block was written against the window AETHER1
+    /// believed in when the turn started, and leaving a figure the provider has just
+    /// contradicted standing as the model's own budget is the kind of invented fact this
+    /// codebase keeps out of prompts -- the prompt cannot be rebuilt from here, so it is
+    /// corrected from here instead.
+    ///
+    /// `None` when there is nothing to give back: if the conversation already fit, the length
+    /// the provider objected to is the prompt, the question or the tool catalogue, and
+    /// dropping history it was not sent would not fix it. The caller then reports the
+    /// original refusal, which is the honest answer.
+    fn within_the_real_window(
+        &self,
+        config: &Config,
+        ctx: &ChatContext,
+        relay: &mut providers::Relay,
+        limit: u64,
+    ) -> Option<providers::Completion> {
+        /* The same rule `conversation_budget` states: the schemas are charged only where
+        they are sent separately. On the text protocol the catalogue is inside the system
+        prompt, which is already being counted, and `ctx.tools` is empty there by
+        construction. */
+        let schemas = if ctx.tools.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(ctx.tools).unwrap_or_default()
+        };
+        let note = format!(
+            "\n[BUDGET CORRECTION]\n{} refused this turn for being too long, and named the \
+             real window while doing so: {limit} tokens, which replaces the figure given \
+             above. The oldest messages of this conversation were left out and the question \
+             asked again. Keep this answer short, and put anything worth keeping in a note \
+             rather than carrying it in the conversation.\n",
+            config.provider.label(),
+        );
+        let system_prompt = format!("{}{note}", ctx.system_prompt);
+        let budget = conversation_budget(limit, &system_prompt, ctx.prompt, &schemas);
+        let sent = history_within_budget(ctx.history.to_vec(), budget);
+        if sent.dropped == 0 {
+            return None;
+        }
+        let trimmed = ChatContext {
+            system_prompt: &system_prompt,
+            history: sent.kept(),
+            ..*ctx
+        };
+        let mut completion = match config.provider {
+            Provider::Ollama => {
+                providers::call_ollama(&config.endpoint, &config.model_name, &trimmed)
+            }
+            Provider::LmStudio | Provider::OpenAi | Provider::Groq | Provider::Gateway => {
+                providers::call_openai_compatible(
+                    config.provider,
+                    &config.endpoint,
+                    &config.api_key,
+                    &config.model_name,
+                    &trimmed,
+                )
+            }
+            Provider::Gemini => {
+                providers::call_gemini(&config.api_key, &config.model_name, &trimmed)
+            }
+            Provider::Anthropic => {
+                providers::call_anthropic(&config.api_key, &config.model_name, &trimmed)
+            }
+            Provider::Offline => return None,
+        }
+        .ok()?;
+        // The operator gets the count, which the model's block deliberately does not carry:
+        // naming it there would have to be decided before the budget it changes.
+        let trace = crate::tools::protocol::trace_of(&format!(
+            "{} holds {limit} tokens, not the window this turn was sized for, so the oldest \
+             {} of this conversation were left out and the question asked again",
+            config.provider.label(),
+            if sent.dropped == 1 {
+                "message".to_string()
+            } else {
+                format!("{} messages", sent.dropped)
+            },
+        ));
+        completion.text = format!("{trace}{}", completion.text);
+        relay.thinking(&completion.reasoning);
+        relay.answered(&completion.text);
+        Some(completion)
     }
 
     /// The same turn again with its attachments taken out, for a server that refused them.
@@ -3052,9 +3186,13 @@ impl LlmEngine {
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
         let window_for_budget = self.window_tokens(&config);
-        // Whether that figure came from the model's own server or is the floor AETHER1
-        // assumes for a cloud provider that does not report one -- the model is told which.
-        let window_measured = self.probed_window(&config).is_some();
+        /* Whether that figure came from the model's own server or is the floor AETHER1
+        assumes for a cloud provider that does not report one -- the model is told which.
+        A window learned from a refusal counts as measured: the provider stated it itself,
+        in the one sentence most of them ever say it in, and calling that an assumption
+        would understate the one figure here that is not one. */
+        let window_measured = self.probed_window(&config).is_some()
+            || providers::learned_window(&config.endpoint, &config.model_name).is_some();
         // Kept so the model can be told the same arithmetic further down; 0 on the blind
         // path, where `budget_block` says there was nothing to measure against instead.
         let mut fixed_cost_tokens = 0u64;
