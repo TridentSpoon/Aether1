@@ -112,10 +112,34 @@ if [ -n "$from_conf" ] && [ -n "$from_rust" ] && [ "$from_conf" != "$from_rust" 
 fi
 
 # ---------------------------------------------------------------- 3. nothing unsafe
+#
+# 'wasm-unsafe-eval' is the one exception and is checked for separately below, because it is
+# not a weaker 'unsafe-eval': it permits compiling a WebAssembly module and nothing else --
+# no eval, no new Function, no inline script, no remote script. The test below matches the
+# bare token by looking for an 'unsafe-eval' that is not preceded by `wasm-`, so adding the
+# real thing still fails here.
 for policy in "$from_conf" "$from_rust"; do
     case "$policy" in
         *unsafe-inline*) fail "the policy contains 'unsafe-inline', which gives back what it exists to take away." ;;
-        *unsafe-eval*)   fail "the policy contains 'unsafe-eval', which gives back what it exists to take away." ;;
+    esac
+    if printf '%s' "$policy" | grep -qE "(^|[^-])'unsafe-eval'"; then
+        fail "the policy contains 'unsafe-eval', which gives back what it exists to take away."
+        fail "    ('wasm-unsafe-eval' is a different token and is allowed; this is the bare one.)"
+    fi
+done
+
+# ---------------------------------------------------------------- 4. WebAssembly still runs
+# The soundtrack engine (frontend/vendor/walzer/) is WebAssembly, and without this token both
+# webviews refuse it -- but not in the same place, which is why this is a guard and not a
+# comment. Chromium refuses WebAssembly.compile on the page and fires securitypolicyviolation;
+# WebKitGTK compiles it on the page and refuses inside the AudioWorklet, where the page's own
+# violation listener never sees it. Take the token out and the desktop goes quiet with nothing
+# in the console to say why.
+for policy in "$from_conf" "$from_rust"; do
+    case "$policy" in
+        *"'wasm-unsafe-eval'"*) ;;
+        *) fail "script-src has no 'wasm-unsafe-eval', so the soundtrack engine cannot run."
+           fail "    On WebKitGTK it fails silently, inside the audio worklet. See js/soundtrack.js." ;;
     esac
 done
 

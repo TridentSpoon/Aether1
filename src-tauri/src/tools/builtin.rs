@@ -135,7 +135,25 @@ impl Tool for ReadFile {
             },
             None => (std::borrow::Cow::Borrowed(text), None),
         };
+        /* An `@env-spec` schema or template is read by what it says about itself: the
+        value of every item it marks sensitive is withheld before the text reaches a model,
+        and the reply says how many. `fs_guard` lets these four names through on the
+        strength of this -- see `tools::env_spec`. */
+        let (shown, env_notice) = match path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .filter(|name| crate::tools::env_spec::readable_env_file(name))
+            .and_then(|_| crate::tools::env_spec::withhold_sensitive(&shown))
+        {
+            Some((withheld_text, count)) => (
+                std::borrow::Cow::Owned(withheld_text),
+                format!("\n{}", crate::tools::env_spec::notice(count)),
+            ),
+            None => (shown, String::new()),
+        };
+
         let notice = notice.map(|n| format!("\n{n}")).unwrap_or_default();
+        let notice = format!("{notice}{env_notice}");
 
         Ok(Outcome::text(if truncated {
             format!(

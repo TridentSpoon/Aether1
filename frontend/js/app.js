@@ -2343,6 +2343,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.loaded) renderHubChips();
 
         const cpuPct = data.cpu ? data.cpu.total_percent : 0;
+        /* The soundtrack's intensity is this machine's load. Every other app that embeds a
+           music engine has to invent that number out of its own state; this one is already
+           reading it for the meter two lines down. */
+        window.Aether1Soundtrack?.setLoad(cpuPct);
         setChinStat(elCpuCell, elCpuVal, elCpuMeter, `${cpuPct}%`, cpuPct, loadLevel(cpuPct),
             `Processor load: ${cpuPct}%`);
 
@@ -2798,7 +2802,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number.isNaN(when.getTime()) ? null : when;
     }
 
-    function appendMessage(sender, text, audioUrl = null, stamp = null) {
+    /* The mark beside a turn in a shared transcript: CHAT or CODE.
+
+       Drawn only when the stored turn says so. A turn written before a transcript could
+       hold both has no tag, and marking it anyway would be a label nobody recorded -- see
+       src-tauri/src/turn_mode.rs, which reads the column the same way. */
+    function modeMark(mode) {
+        if (mode !== 'chat' && mode !== 'code') return null;
+        const mark = document.createElement('span');
+        mark.className = 'turn-mark';
+        mark.textContent = mode === 'chat' ? 'Chat' : 'Code';
+        mark.title = mode === 'chat'
+            ? 'Said in Chat, in this piece of work'
+            : 'Said in AETHER CODE';
+        return mark;
+    }
+
+    function appendMessage(sender, text, audioUrl = null, stamp = null, mode = null) {
         const msgDiv = document.createElement('div');
         const isUser = sender === 'user';
         msgDiv.className = `p-3 rounded my-2 text-sm leading-relaxed ${isUser ? 'msg-user self-end ml-8' : 'msg-agent self-start mr-8'}`;
@@ -2807,9 +2827,21 @@ document.addEventListener('DOMContentLoaded', () => {
         headerDiv.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         
         const senderSpan = document.createElement('span');
-        const label = isUser ? '👤 <strong>OPERATOR</strong>' : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`;
+        /* Who said it. In an ordinary conversation that is the companion, and in a piece of
+           work it is whichever of the two answered: a turn said in Code was written by the
+           coding model, and signing it with the companion's name here would be the same
+           misattribution the Code panel used to make in the other direction -- found by
+           driving this, where every Code turn came back signed AURORA. */
+        const saidInCode = mode === 'code';
+        const label = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInCode
+                ? '⌨ <strong>AETHER CODE</strong>'
+                : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`);
         senderSpan.innerHTML = label;
         headerDiv.appendChild(senderSpan);
+        const mark = modeMark(mode);
+        if (mark) senderSpan.appendChild(mark);
 
         const timeSpan = document.createElement('span');
         /* The time the message was *sent*, not the time this node was built. Restoring a
@@ -3925,6 +3957,12 @@ document.addEventListener('DOMContentLoaded', () => {
     /// Resolves with the authoritative final reply -- the deltas are for display, the
     /// return value is what gets rendered as final text.
     async function streamChat(text, sessionId, onDelta, onHandover, media = [], onReasoning = () => {}) {
+        /* Where this turn goes. `null` is an ordinary conversation; a task id is the piece
+           of work the strip over the conversation says Chat is open on, and the backend
+           derives the transcript from it (commands::chat_task). Read here rather than
+           passed down from the send handler so there is one answer, read at the moment the
+           turn leaves. */
+        const codeTask = chatWorkTask();
         if (IS_TAURI) {
             const streamId = `s${Date.now()}${Math.random().toString(16).slice(2)}`;
             const unlisten = await window.__TAURI__.event.listen('chat-delta', (event) => {
@@ -3947,7 +3985,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             try {
                 return await tauriInvoke('generate_response_streaming_rust', {
-                    prompt: text, sessionId, streamId, media
+                    prompt: text, sessionId, streamId, media, codeTask
                 });
             } finally {
                 unlisten();
@@ -3963,7 +4001,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const wsBase = (API_BASE || window.location.origin).replace(/^http/, 'ws');
             const socket = new WebSocket(`${wsBase}/ws/chat`, chatProtocols);
             socket.onopen = () => socket.send(JSON.stringify({
-                message: text, session_id: sessionId, generate_voice: false, media
+                message: text, session_id: sessionId, generate_voice: false, media,
+                code_task: codeTask
             }));
             socket.onmessage = (event) => {
                 let data;
@@ -4214,7 +4253,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         chatInput.value = '';
-        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`);
+        /* The mark goes on the live turn too, not only on the reloaded transcript: in a
+           piece of work every other turn on screen carries one, and the pair that has just
+           been said being the only unmarked rows reads as two turns that went somewhere
+           else. `null` outside a piece of work, which draws nothing. */
+        const saidIn = chatWorkTask() ? 'chat' : null;
+        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`, null, null, saidIn);
         media.forEach((image, index) => {
             const preview = document.createElement('img');
             preview.src = pendingChatImages[index].dataUrl;
@@ -4232,12 +4276,16 @@ document.addEventListener('DOMContentLoaded', () => {
         supersedeSpeech();
 
         isWaitingForResponse = true;
+        /* The soundtrack lifts while she is working, even on a cloud model that costs this
+           machine no load at all -- the question "is it doing something?" is the one the
+           music is answering. */
+        window.Aether1Soundtrack?.setAnswering(true);
         setAvatarState('THINKING');
         if (voiceEngine.onStateChange) voiceEngine.onStateChange('THINKING');
 
         // The reply's own message node, created empty and filled in as deltas arrive --
         // the cursor class marks it as still being written.
-        const replyDiv = appendMessage(currentAgentName, '');
+        const replyDiv = appendMessage(currentAgentName, '', null, null, saidIn);
         /* The Answer window is told now rather than when the first word lands, so it clears
            the previous answer at the moment the question is asked. A window still showing
            the last answer while a new one is being worked on is a window that cannot be
@@ -4424,6 +4472,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // transport -- leaves the counter running. This is the backstop.
             stopWaiting();
             isWaitingForResponse = false;
+            window.Aether1Soundtrack?.setAnswering(false);
         }
     }
 
@@ -5330,6 +5379,9 @@ document.addEventListener('DOMContentLoaded', () => {
            environment can force it on. */
         modeFacts.brains = brainState.data || null;
         window.A1Modes.paint(modeFacts);
+        /* The second line of the same block, and it has to follow the mode: it is drawn in
+           Chat alone. */
+        paintWorkStrip();
     }
 
     /* Reads what the mode in force needs, and nothing else: asking the coding model which
@@ -5358,6 +5410,113 @@ document.addEventListener('DOMContentLoaded', () => {
             console.warn('[AETHER1] could not refresh what this mode brings:', e);
         }
         paintModeStrip();
+    }
+
+    /* ====================== THE WORK CHAT IS OPEN ON ======================
+     *
+     * Step one of the shared workspace, 2026-12-18: a Code task is the piece of work that
+     * Chat, Code and Terminal all open. The strip under the mode strip names the task in
+     * focus and carries the switch that puts this conversation into it.
+     *
+     * Three properties worth keeping:
+     *
+     * - **Off at every start, and not remembered.** A switch that came back on would mean a
+     *   question typed into Chat landing in a piece of work because of a window somebody
+     *   closed yesterday. The task in focus IS remembered -- that is the backend's row, and
+     *   it is what the Code panel opens on -- but whether Chat is pointed at it is this
+     *   window's, this session.
+     * - **The id goes to the backend, never the session.** A task's transcript key is
+     *   derived from its id (src-tauri/src/code_tasks.rs) and that is the whole of why a
+     *   task cannot be aimed at somebody else's words. The switch sends `code_task`.
+     * - **The owner's window only.** A task has no space of its own, so a member's turn
+     *   into one would write into the owner's transcript. The strip is not drawn for
+     *   anybody else, and commands::chat_task refuses it even if it were.
+     */
+    let workInChat = false;
+
+    /* Which piece of work the chat window is *showing*. Not the same as the one the switch
+       points at, and keeping the two apart is the point: the Code panel can switch task
+       while Chat is open on one, and then the strip and the send path mean task B while the
+       window still shows task A -- so the next turn is drawn under A's words and stored in
+       B's. Caught by review. `paintWorkStrip` compares the two and reloads. */
+    let chatWorkShown = null;
+    let reloadingWork = false;
+
+    /* The task the switch is pointed at, or null. Read by the send path and by the history
+       load, so there is one answer to "where is this conversation going" rather than two. */
+    function chatWorkTask() {
+        return workInChat && codeTaskId ? codeTaskId : null;
+    }
+
+    function paintWorkStrip() {
+        const strip = document.getElementById('work-strip');
+        if (!strip) return;
+        const inChat = !window.A1Modes || window.A1Modes.active() === 'conversation';
+        /* `callerState` is null until whoami has answered, and every reader of it treats
+           that as "assume nothing" -- so the strip stays hidden rather than flashing a
+           control that may be about to be refused. */
+        const owner = !!callerState && callerState.kind === 'owner';
+        const open = codeTasks.find(t => t.id === codeTaskId) || null;
+        const show = inChat && owner && !!open;
+        strip.classList.toggle('hidden', !show);
+        if (!show) return;
+        const name = document.getElementById('work-strip-name');
+        if (name) name.textContent = open.title;
+        const box = document.getElementById('work-strip-open');
+        if (box) box.checked = workInChat;
+        const note = document.getElementById('work-strip-note');
+        if (note) {
+            note.textContent = workInChat
+                ? 'What you say here goes into this piece of work, marked Chat.'
+                : 'Off: this is your ordinary conversation.';
+        }
+        followTheWork();
+    }
+
+    /* Puts the chat window on the piece of work the switch is pointed at, whenever the two
+       have come apart -- which they do when the task is switched in the Code panel, in the
+       board window, or by anything else that moves the backend's focus row. Guarded against
+       re-entering because the load paints the strip again on its way through. */
+    function followTheWork() {
+        const want = chatWorkTask();
+        if (reloadingWork || want === chatWorkShown) return;
+        reloadingWork = true;
+        Promise.resolve(loadChatHistory()).finally(() => { reloadingWork = false; });
+    }
+
+    function initWorkInChat() {
+        const box = document.getElementById('work-strip-open');
+        if (!box) return;
+        box.checked = false;
+        box.addEventListener('change', async () => {
+            workInChat = box.checked && !!codeTaskId;
+            box.checked = workInChat;
+            paintWorkStrip();
+            /* The conversation on screen changes with the switch, because what is on
+               screen has to be the transcript the next question is going into. Anything
+               else draws one conversation and writes to another. */
+            await loadChatHistory();
+        });
+        /* The task in focus is the backend's, and the Code panel may not have been opened
+           yet -- so the strip reads the list itself rather than waiting for that tab. */
+        loadCodeTasksForStrip();
+    }
+
+    /* The task list, for the strip, without touching the Code panel's transcript.
+       `loadCodeTasks` repaints the whole panel and re-reads its conversation, which is
+       several requests nobody in Chat asked for. */
+    async function loadCodeTasksForStrip() {
+        try {
+            const rows = await codeTasksFetch();
+            codeTasks = rows || [];
+            if (!codeTasks.find(t => t.id === codeTaskId)) {
+                const open = codeTasks.find(t => t.current);
+                codeTaskId = open ? open.id : null;
+            }
+        } catch (e) {
+            /* No list, no strip. A piece of work nobody can name is not one to offer. */
+        }
+        paintWorkStrip();
     }
 
     function switchChatTab(which) {
@@ -6162,7 +6321,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function appendCodeMessage(sender, text, commands, stamp) {
+    function appendCodeMessage(sender, text, commands, stamp, mode = null) {
         if (!codeChatMessages) return null;
         const isUser = sender === 'user';
         const msgDiv = document.createElement('div');
@@ -6171,8 +6330,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const header = document.createElement('div');
         header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         const who = document.createElement('span');
-        who.innerHTML = isUser ? '👤 <strong>OPERATOR</strong>' : '⌨ <strong>AETHER CODE</strong>';
+        /* Who actually said it. A turn said in Chat was answered by the companion on the
+           companion's model, so signing it AETHER CODE would put the coding panel's name
+           on words a different model wrote -- which is the confusion the mode strip above
+           was built to end, repeated inside the transcript. */
+        const saidInChat = mode === 'chat';
+        who.innerHTML = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInChat
+                ? `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`
+                : '⌨ <strong>AETHER CODE</strong>');
         header.appendChild(who);
+        const mark = modeMark(mode);
+        if (mark) who.appendChild(mark);
         const when = document.createElement('span');
         /* When it was said, as the main conversation does (see storedTime). With `new Date()`
            a reopened transcript came back with every message stamped the moment it was
@@ -6594,6 +6764,139 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.appendChild(make);
     }
 
+    /* Unattended work, as the operator meets it when they come back.
+
+       There is no "running" line anywhere in here, and that is the design rather than an
+       omission: a run only ever says when it started and, once it is over, how it ended. A
+       run AETHER1 was killed in the middle of says so in those words, with the time it was
+       noticed rather than an ending nobody saw. See src-tauri/src/code_unattended.rs. */
+    function codeRunSays(run) {
+        const started = new Date(run.started_at * 1000).toLocaleString();
+        if (!run.ended) return `started ${started} — going now`;
+        if (run.ended.how === 'unknown') {
+            const seen = new Date((run.ended_at || 0) * 1000).toLocaleString();
+            return `started ${started} — Aurora1 stopped while this was going; gone by ${seen}`;
+        }
+        if (run.ended.how === 'failed') return `started ${started} — did not run: ${run.ended.why}`;
+        return run.ended.status === 0
+            ? `started ${started} — finished`
+            : `started ${started} — finished, exit ${run.ended.status}`;
+    }
+
+    /* While the panel is open and something is still in flight, it has to come back and ask:
+       the work finishes in a worker thread with nothing to push the news, so without this the
+       board keeps saying "going now" long after the result was written, until the operator
+       closes and reopens it. Found by Codex on #376. One timer only, cancelled the moment
+       nothing is in flight, so an idle panel is not polling. */
+    let codeUnattendedTimer = null;
+
+    function codeUnattendedWatch(board) {
+        if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) return;
+        const inFlight = (board.queue || []).length > 0
+            || (board.runs || []).some(run => !run.ended);
+        if (!inFlight) return;
+        codeUnattendedTimer = setTimeout(() => loadCodeUnattended(), 4000);
+    }
+
+    async function loadCodeUnattended() {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) {
+            if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+            return;
+        }
+        let board;
+        try {
+            board = IS_TAURI
+                ? await tauriInvoke('code_unattended_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/unattended');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read what has run');
+            return;
+        }
+        panel.innerHTML = '';
+        codeUnattendedWatch(board);
+
+        const start = document.createElement('button');
+        start.type = 'button';
+        start.className = 'cyber-btn px-2 py-1 text-xs rounded';
+        start.textContent = 'Set this task going on its own';
+        start.addEventListener('click', async () => {
+            if (!codeTaskId) return;
+            try {
+                if (IS_TAURI) await tauriInvoke('code_unattended_start_rust', { tasks: [codeTaskId] });
+                else {
+                    const response = await apiFetch('/api/code/unattended/start', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tasks: [codeTaskId] }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                const said = document.createElement('div');
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be set going');
+                panel.appendChild(said);
+                return;
+            }
+            loadCodeUnattended();
+        });
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        head.appendChild(start);
+        if (board.queue && board.queue.length) {
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'text-slate-500 hover:text-amber-300';
+            stop.textContent = 'stop after this one';
+            stop.title = 'Takes everything off the queue. Anything already going finishes.';
+            stop.addEventListener('click', async () => {
+                try {
+                    if (IS_TAURI) await tauriInvoke('code_unattended_stop_rust');
+                    else await apiFetch('/api/code/unattended/stop', { method: 'POST' });
+                } catch (err) { /* reported by the reload below */ }
+                loadCodeUnattended();
+            });
+            head.appendChild(stop);
+        }
+        panel.appendChild(head);
+
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        waiting.textContent = (board.queue && board.queue.length)
+            ? `${board.queue.length} waiting`
+            : 'Nothing is waiting.';
+        panel.appendChild(waiting);
+
+        const runs = (board.runs || []).slice().reverse();
+        if (!runs.length) {
+            const none = document.createElement('div');
+            none.className = 'py-1 text-slate-500';
+            none.textContent = 'Nothing has run on its own yet. A task needs a brief, or one question asked in it, before it can be set going.';
+            panel.appendChild(none);
+            return;
+        }
+        for (const run of runs) {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10 font-mono';
+            row.textContent = `${run.title || run.task} — ${codeRunSays(run)}`;
+            panel.appendChild(row);
+        }
+    }
+
+    document.getElementById('btn-code-unattended')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeUnattended();
+    });
+
     document.getElementById('btn-code-plan')?.addEventListener('click', () => {
         const panel = document.getElementById('code-plan-panel');
         if (!panel) return;
@@ -6994,6 +7297,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const moved = !open || open.id !== codeTaskId;
         codeTaskId = open ? open.id : null;
         paintCodeTaskBar();
+        /* The same list the strip in Chat names its task from, so switching task in the
+           Code panel moves what Chat says it is open on rather than leaving two answers. */
+        paintWorkStrip();
         paintCodeTaskBrief();
         paintCodeTaskMenu();
         paintCodeTaskRail();
@@ -7030,7 +7336,7 @@ document.addEventListener('DOMContentLoaded', () => {
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
             (history || []).forEach(m => {
-                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp);
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp, m.mode);
                 if (msgDiv) attachSources(msgDiv, m.sources);
             });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;
@@ -8908,6 +9214,8 @@ document.addEventListener('DOMContentLoaded', () => {
             document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
             renderWhoami();
             paintWhoHere();
+            /* The work strip is the owner's, so it cannot be drawn until this has answered. */
+            paintWorkStrip();
         })();
         return callerKnown;
     }
@@ -14520,8 +14828,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             let html = '';
 
-            if (data.cloud_keys.detected_key) {
-                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || 'cloud')}) via Environment</div>`;
+            // The names of the variables, never their values: the reply does not carry
+            // the key itself and must not start to -- see `model_scanner::CloudKeys`.
+            const envKeys = data.cloud_keys.detected_env_keys || [];
+            if (envKeys.length) {
+                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || envKeys.join(', '))}) via Environment</div>`;
             } else {
                 html += `<div class="text-slate-400">⚪ No Provider API keys found in environment.</div>`;
             }
@@ -16545,6 +16856,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadChatHistory() {
+        /* Chat is open on a piece of work, so what is on screen is that work's transcript
+           -- every turn of it, Chat's and Code's alike, each with its mark. Read through
+           the same call the Code panel reads it with, so the two cannot show different
+           transcripts for one task. */
+        const work = chatWorkTask();
+        chatWorkShown = work;
+        if (work) {
+            await loadWorkTranscript(work);
+            return;
+        }
         try {
             const msgs = IS_TAURI
                 ? await tauriInvoke('get_messages_rust', { limit: 25, sessionId: currentSessionId })
@@ -16565,12 +16886,39 @@ document.addEventListener('DOMContentLoaded', () => {
                     appendMessage(currentAgentName, `Greetings Operator. **${currentAgentName}** online and ready for deployment.`);
                 }
             } else {
-                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp));
+                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp, m.mode));
             }
         } catch (e) {
             console.warn("Could not load messages", e);
         }
         await offerInterruptedTurn();
+    }
+
+    /* One piece of work's transcript, in the chat window.
+       No interrupted-turn offer under it: that notice is about the conversation the
+       companion was in the middle of, and a piece of work is not one of them. */
+    async function loadWorkTranscript(task) {
+        try {
+            const history = IS_TAURI
+                ? await tauriInvoke('code_chat_history_rust', { task })
+                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task)}`)).json();
+            /* The switch may have been turned off, or the task switched, while this was in
+               flight -- in which case what came back is not what the window is showing. */
+            if (chatWorkTask() !== task) { chatWorkShown = chatWorkTask(); return; }
+            chatContainer.innerHTML = '';
+            (history || []).forEach(m => {
+                const div = appendMessage(m.sender, m.text, null, m.timestamp, m.mode);
+                if (div) attachSources(div, m.sources);
+            });
+            if (!(history || []).length) {
+                /* No mode on it: nobody said this, so it carries no mark and is signed by
+                   the companion, which is what an untagged turn means everywhere else the
+                   chat window draws one. */
+                appendMessage(currentAgentName, 'Nothing has been said in this piece of work yet. Ask, and it goes in here.');
+            }
+        } catch (e) {
+            console.warn('Could not load this piece of work', e);
+        }
     }
 
     /* A question that was asked, had tools run for it, and was never answered: the app
@@ -16885,6 +17233,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // allowed to change -- since before anything read it: the HUD beeped either
             // way. Now the saved value reaches the engine that does the beeping.
             applySfx(s.enable_sfx !== false);
+            /* The soundtrack. Off unless it has been asked for, so an untouched install is
+               silent; the volume is a part of one here and a percentage in the control. */
+            applySoundtrack(s.soundtrack_enabled === true,
+                typeof s.soundtrack_volume === 'number' ? s.soundtrack_volume : 0.5);
             // Likewise color_theme: set_aether_setting has been able to write it all
             // along, and the HUD only ever read the browser's own copy, so asking the
             // companion to change its colours changed nothing anyone could see.
@@ -17085,6 +17437,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .split(',').map(p => p.trim()).filter(Boolean),
                 auto_speak: document.getElementById('setting-autospeak').checked,
                 enable_sfx: document.getElementById('setting-sfx')?.checked !== false,
+                soundtrack_enabled: document.getElementById('setting-soundtrack')?.checked === true,
+                soundtrack_volume:
+                    Number(document.getElementById('setting-soundtrack-volume')?.value ?? 50) / 100,
                 // The theme lives in the browser's own storage, which is where it has to
                 // live for the page to paint before any request completes. Saved here as
                 // well so the two agree -- otherwise the companion's own writes to it are
@@ -19164,6 +19519,107 @@ document.addEventListener('DOMContentLoaded', () => {
         if (box) box.checked = on;
     }
 
+    /* The soundtrack switch and its volume, kept in step the same way the SFX switch is:
+       the controls, the saved setting and the thing making the sound are one state, not
+       three. js/soundtrack.js does the work; this is only the wiring. */
+    function applySoundtrack(on, volume) {
+        const box = document.getElementById('setting-soundtrack');
+        if (box) box.checked = on;
+        const slider = document.getElementById('setting-soundtrack-volume');
+        if (slider && typeof volume === 'number') slider.value = String(Math.round(volume * 100));
+        window.Aether1Soundtrack?.configure({
+            enabled: on,
+            volume: typeof volume === 'number'
+                ? volume
+                : Number(slider?.value ?? 50) / 100
+        });
+    }
+
+    /* What the soundtrack is actually doing, under its volume slider, refreshed only while
+       that part of Settings is on screen.
+       It says the sound and not the switch on purpose. "Playing" is a claim about what was
+       started; every way this can go quiet -- the content security policy refusing the
+       engine inside the audio worklet, a browser that has had no click yet, a volume at
+       zero -- leaves the switch on and the pane would otherwise say everything is fine.
+       The level comes off the engine's own analyser, so the line is reporting sound. */
+    const SOUNDTRACK_NOTE = 'Each mode has its own score, a few hundred bytes of text in '
+        + 'frontend/soundtrack/, played here rather than recorded. It rises and falls with '
+        + 'what the machine is doing.';
+    function describeSoundtrack() {
+        const note = document.getElementById('setting-soundtrack-note');
+        if (!note || note.offsetParent === null) return;
+        const state = window.Aether1Soundtrack?.state();
+        if (!state || !state.enabled) { note.textContent = SOUNDTRACK_NOTE; return; }
+        if (state.failure) {
+            note.textContent = `The soundtrack could not start: ${state.failure}`;
+            return;
+        }
+        if (state.waitingForGesture) {
+            note.textContent = 'Loaded and waiting for a click: a browser will not start '
+                + 'audio until the page has been touched.';
+            return;
+        }
+        if (!state.playing) { note.textContent = 'Starting\u2026'; return; }
+        const heard = state.level > 0.002 ? '' : ' \u2014 but nothing is coming out of it';
+        note.textContent = `Playing ${state.mode}, intensity `
+            + `${Math.round(state.intensity * 100)}% at ${Math.round(state.load * 100)}% `
+            + `processor load${heard}.`;
+    }
+    setInterval(describeSoundtrack, 1000);
+
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 
@@ -19721,6 +20177,15 @@ document.addEventListener('DOMContentLoaded', () => {
         applySfx(e.target.checked);
     });
 
+    /* Both take effect as they are moved rather than on Save: music you cannot hear while
+       choosing its volume is a control you have to guess at. Save still writes them. */
+    document.getElementById('setting-soundtrack')?.addEventListener('change', (e) => {
+        applySoundtrack(e.target.checked);
+    });
+    document.getElementById('setting-soundtrack-volume')?.addEventListener('input', (e) => {
+        window.Aether1Soundtrack?.configure({ volume: Number(e.target.value) / 100 });
+    });
+
     document.querySelectorAll('.quick-chip').forEach(chip => {
         chip.addEventListener('click', () => {
             const cmd = chip.getAttribute('data-cmd');
@@ -19828,6 +20293,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    /* The strip under the mode strip: which piece of work Chat can be opened on. After
+       initStudio, like the rest of the chat column's furniture; it draws nothing until
+       whoami and the task list have both answered. */
+    initWorkInChat();
     // The window opens in Chat, so the strip has to say what Chat brings before anybody
     // presses anything. Not awaited: a line over the conversation is not worth holding
     // the rest of the start-up for.

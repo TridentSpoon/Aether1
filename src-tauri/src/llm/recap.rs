@@ -366,6 +366,7 @@ pub fn preamble(recap: &Recap, note: &str) -> Message {
         // recap in front of the turns it summarises -- and a timestamp invented for it
         // would be a time nothing was said at.
         timestamp: String::new(),
+        mode: None,
     }
 }
 
@@ -550,6 +551,7 @@ mod tests {
             sender: sender.to_string(),
             text: text.to_string(),
             timestamp: String::new(),
+            mode: None,
         }
     }
 

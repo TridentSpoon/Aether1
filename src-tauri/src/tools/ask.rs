@@ -76,6 +76,12 @@ impl Tool for AskOperator {
     }
 
     fn check(&self, args: &Value) -> Result<(), String> {
+        // A card that carries a continuation is one the application wrote, for a connector's
+        // question. A model that could attach one could have its own words run as the
+        // operator's answer to a connector.
+        if args.get("continuation").is_some() {
+            return Err("a question cannot carry a continuation".to_string());
+        }
         let question = args
             .get("question")
             .and_then(Value::as_str)
@@ -228,6 +234,15 @@ mod tests {
         .unwrap();
         let ctx = ToolContext::new(&db);
         assert!(AskOperator.call(&json!({"question": "q"}), &ctx).is_err());
+    }
+
+    /// A connector's question carries the call to run again with the answer. If the model
+    /// could attach one, its own words would be run as the operator's.
+    #[test]
+    fn the_model_cannot_attach_a_continuation_to_a_question() {
+        assert!(AskOperator
+            .check(&json!({"question": "q", "continuation": {"connector": "x"}}))
+            .is_err());
     }
 
     #[test]
