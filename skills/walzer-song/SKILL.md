@@ -108,6 +108,16 @@ start over.
 - `compiled with warnings` — it saved, but something was not understood: almost always a
   sound name the compiler replaced with a sine. Worth fixing even though it played.
 
+## Handing it over as a file
+
+A saved song plays inside AETHER1. `export_song` turns one into an audio file -- a WAV, and
+an MP3 beside it when the machine has `ffmpeg` or `lame` -- which is what to call when the
+operator wants to keep it, play it elsewhere or send it to somebody. It takes the name you
+saved and, optionally, `repeats`: a song is a loop of a few bars, so a minute of music is the
+same song several times through. The render happens on this machine and the file is written
+beside the song; nothing is uploaded anywhere, and you cannot send it to anyone yourself --
+tell the operator where it is.
+
 ## What not to do
 
 - Do not write the score JSON by hand. Write the language; the compiler makes the score.

@@ -503,6 +503,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         // frontend folder on purpose, so nothing is served by walking a directory.
         .route("/api/songs", get(songs))
         .route("/api/songs/{name}/score", get(song_score))
+        // Writing a song out as audio, and fetching the file that was written. The export
+        // is the operator's own copy of `export_song`: the same render, asked for by the
+        // person rather than by the companion, so it needs no card.
+        .route("/api/songs/{name}/export", post(export_song))
+        .route("/api/songs/{name}/audio", get(song_audio))
         .route("/api/desktop/theme", get(desktop_theme))
         .route("/api/setup/start-server", post(start_local_server))
         .route("/api/tools", get(get_tools))
@@ -2998,74 +3003,92 @@ async fn forget_voice_download(Query(q): Query<VoiceQuery>) -> Json<serde_json::
 /// 4 bars at 92 bpm". A score that cannot be read is left out rather than listed as broken
 /// -- the file it was compiled from is still there, and the companion can compile it again.
 async fn songs() -> Json<serde_json::Value> {
-    let Some(dir) = crate::tools::compose::root() else {
-        return Json(serde_json::json!({ "songs": [] }));
-    };
-    let mut found: Vec<serde_json::Value> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".score.json"))
-            else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(score) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let written = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            found.push(serde_json::json!({
-                "name": name,
-                "title": score.get("title").and_then(serde_json::Value::as_str).unwrap_or(name),
-                "bars": score.get("bars"),
-                "bpm": score.get("bpm"),
-                "seconds": score.get("seconds"),
-                "written": written,
-            }));
-        }
-    }
-    found.sort_by_key(|song| {
-        std::cmp::Reverse(
-            song.get("written")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        )
-    });
-    Json(serde_json::json!({ "songs": found }))
+    Json(crate::tools::compose::list())
 }
 
 /// One song's score, for the player.
 ///
-/// The name is checked against the same rule `compose_song` writes under rather than
+/// The name is checked by the same function `compose_song` writes under rather than
 /// trusted and joined: this is a path built out of something that arrived over HTTP, and
-/// `get_audio` two functions down is here because that exact shape needed fixing once.
+/// `get_audio` further down is here because that exact shape needed fixing once.
 async fn song_score(Path(name): Path<String>) -> Result<Json<serde_json::Value>, StatusCode> {
-    if name.is_empty()
-        || name.len() > 48
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    crate::tools::compose::clean_name(&name).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let score = crate::tools::compose::score_of(&name).map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(score))
+}
+
+/// Writes one song out as an audio file, for the button beside it in Settings.
+///
+/// Spawned off the request thread: the render starts `node` and a minute of music takes real
+/// seconds of synthesis, and this server answers telemetry on the same runtime.
+async fn export_song(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    /* A name that cannot be a song's name is a bad request rather than a song that is not
+    here, and it is answered before anything is started -- the same refusal `song_score`
+    makes, out of the same function, so the three routes cannot drift apart. */
+    let name = crate::tools::compose::clean_name(&name).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let engine = state.engine.clone();
+    let repeats = q.repeats.unwrap_or(1);
+    let done = tokio::task::spawn_blocking(move || {
+        crate::tools::compose::render_song(&name, repeats, engine.db())
+    })
+    .await
+    .expect("render_song panicked");
+    Ok(match done {
+        Ok(rendered) => {
+            let mut body = rendered.as_json();
+            body["ok"] = serde_json::Value::Bool(true);
+            Json(body)
+        }
+        // A song that is not on this machine, or a render that failed: the reason is the
+        // point of the answer, so it is carried rather than turned into a status code.
+        Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+    })
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    repeats: Option<u64>,
+}
+
+/// The audio file of one song, as a download.
+///
+/// The point of this route is the paired phone or laptop: on the machine Aurora runs on the
+/// path is enough, but a device that reached the song list over the network cannot open a
+/// path on someone else's disk, and the whole reason the file exists is to be sent to
+/// somebody. Read-only, and it renders nothing -- a file that has not been written yet is a
+/// 404, and the export route is what writes it.
+///
+/// The name is checked against the rule `compose_song` writes under, like `song_score` above.
+async fn song_audio(Path(name): Path<String>) -> Result<Response, StatusCode> {
+    let name = crate::tools::compose::clean_name(&name).map_err(|_| StatusCode::BAD_REQUEST)?;
     let dir = crate::tools::compose::root().ok_or(StatusCode::NOT_FOUND)?;
-    let text = tokio::fs::read_to_string(dir.join(format!("{name}.score.json")))
+    // The smaller file first: it is the one somebody can actually send.
+    let (path, kind) = match dir.join(format!("{name}.mp3")) {
+        mp3 if mp3.exists() => (mp3, "audio/mpeg"),
+        _ => (dir.join(format!("{name}.wav")), "audio/wav"),
+    };
+    let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let score: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(score))
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("song.wav")
+        .to_string();
+    Response::builder()
+        .header(header::CONTENT_TYPE, kind)
+        // An attachment rather than something to play in the tab: this route exists so the
+        // file can be kept.
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn audio_devices() -> Json<serde_json::Value> {

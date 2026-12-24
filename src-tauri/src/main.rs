@@ -2508,6 +2508,39 @@ fn forget_voice_download_rust(voice: String) -> serde_json::Value {
     commands::forget_voice_download(voice)
 }
 
+/// The songs the companion has written, for the window.
+///
+/// The desktop window has no HTTP server behind it, so a pane that only ever called
+/// `/api/songs` reached nothing there and quietly showed no songs at all -- which is how
+/// this pane shipped. These three commands are the window's own door to the same functions
+/// the server calls.
+#[tauri::command(async)]
+fn songs_rust() -> serde_json::Value {
+    tools::compose::list()
+}
+
+#[tauri::command(async)]
+fn song_score_rust(name: String) -> Result<serde_json::Value, String> {
+    tools::compose::score_of(&name)
+}
+
+/// Writes one song out as an audio file, at the operator's own asking.
+#[tauri::command(async)]
+fn export_song_rust(
+    name: String,
+    repeats: Option<u64>,
+    engine: tauri::State<LlmEngine>,
+) -> serde_json::Value {
+    match tools::compose::render_song(&name, repeats.unwrap_or(1), engine.db()) {
+        Ok(rendered) => {
+            let mut body = rendered.as_json();
+            body["ok"] = serde_json::Value::Bool(true);
+            body
+        }
+        Err(error) => serde_json::json!({ "ok": false, "error": error }),
+    }
+}
+
 #[tauri::command(async)]
 fn audio_devices_rust() -> serde_json::Value {
     commands::audio_devices()
@@ -4323,6 +4356,10 @@ fn open_llm_engine() -> LlmEngine {
             // skills folder once so that `compose_song` has the language to hand. See
             // tools::skills::seed_bundled for why it is copied rather than read in place.
             tools::skills::seed_bundled(&db);
+            // And the one tool that ships already allowed: writing a song that is already
+            // on this machine out as an audio file. See tools::compose::seed_always_allowed
+            // for why that one and nothing else.
+            tools::compose::seed_always_allowed(&db);
             // Any provider key still sitting in the settings table as plain text moves
             // into the system credential store here, once, rather than on the day its
             // owner happens to press Save in Settings again -- which for a key typed in
@@ -4514,6 +4551,9 @@ fn main() {
             voice_download_status_rust,
             forget_voice_download_rust,
             audio_devices_rust,
+            songs_rust,
+            song_score_rust,
+            export_song_rust,
             desktop_theme_rust,
             start_local_server_rust,
             get_static_info_rust,

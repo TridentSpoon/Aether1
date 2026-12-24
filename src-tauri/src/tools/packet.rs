@@ -351,6 +351,19 @@ pub const PACKET: &[Classified] = &[
          rather than anybody remembering to.",
     ),
     row(
+        "export_song",
+        Proposed,
+        0,
+        true,
+        true,
+        "Writes a song that is already on disk out as an audio file beside it. Bounded by \
+         its arguments in the strictest sense in this table: the only thing it can name is a \
+         song this machine already has, and the only thing it can produce is that song. It \
+         starts `ffmpeg` when the machine has one, which is a program this does not confine \
+         any less than the renderer. The one tool seeded onto the operator's always-allow \
+         list on a fresh install -- their list, and theirs to clear.",
+    ),
+    row(
         "set_aether_setting",
         Proposed,
         0,
