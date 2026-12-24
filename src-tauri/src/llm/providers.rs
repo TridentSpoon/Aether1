@@ -2225,6 +2225,26 @@ fn remember_tool_refusal(endpoint: &str, model: &str) {
     remember_tool_field(endpoint, model, false);
 }
 
+/// Serialises the tests that write and clear the two memos above.
+///
+/// `LOCAL_FACTS` and `TOOL_FIELD` are one map each for the whole process, and
+/// `forget_local_facts` clears all of both -- which is right for the program, where it runs
+/// when the operator has changed a server, and wrong for a test run, where several tests
+/// hold opinions about those maps at once. Without this, one test's `forget_local_facts` is
+/// another test's refusal gone between recording it and asserting it, and the failure lands
+/// on whichever test lost the race. Every test that touches either map takes this first and
+/// holds it for its whole body.
+///
+/// Poisoning is stepped over deliberately: a test that panicked while holding this has
+/// already failed, and letting it fail the rest would hide which one it was.
+#[cfg(test)]
+pub fn local_facts_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCAL_FACTS_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCAL_FACTS_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Settles, before a turn's prompt is written, whether this server will carry a `tools`
 /// field for this model.
 ///
@@ -5137,6 +5157,7 @@ mod failure_tests {
     /// again. The memo only ever turns to no, and only when a server has said so.
     #[test]
     fn a_server_that_has_not_refused_is_still_asked() {
+        let _facts = super::local_facts_guard();
         assert!(!refused_tools(
             "http://localhost:1234/v1",
             "never-seen-model"
@@ -5310,6 +5331,7 @@ mod failure_tests {
     /// would stay pinned.
     #[test]
     fn a_probe_that_went_unanswered_decides_nothing() {
+        let _facts = super::local_facts_guard();
         let endpoint = "http://127.0.0.1:65533";
         for provider in [Provider::Ollama, Provider::LmStudio] {
             forget_local_facts();
@@ -5335,6 +5357,7 @@ mod failure_tests {
     /// no server to ask.
     #[test]
     fn only_the_two_local_shapes_are_probed() {
+        let _facts = super::local_facts_guard();
         forget_local_facts();
         for provider in [
             Provider::OpenAi,
@@ -5357,6 +5380,7 @@ mod failure_tests {
     /// against every server that does carry the field.
     #[test]
     fn a_settled_question_is_not_asked_again() {
+        let _facts = super::local_facts_guard();
         let endpoint = "http://127.0.0.1:65533";
         forget_local_facts();
         remember_tool_field(endpoint, "yes-model", true);
@@ -5390,6 +5414,7 @@ mod failure_tests {
     /// that -- so a rebuilt one re-sent a list already refused.
     #[test]
     fn a_remembered_refusal_strips_tools_from_a_rebuilt_ollama_payload() {
+        let _facts = super::local_facts_guard();
         let endpoint = "http://127.0.0.1:65535";
         let model = "a-server-that-said-no";
         forget_local_facts();

@@ -4044,6 +4044,7 @@ mod tests {
     /// the heaviest part of the body to be told so again.
     #[test]
     fn a_server_that_refused_the_tool_field_is_not_asked_again() {
+        let _facts = providers::local_facts_guard();
         // Nothing is listening, so `/api/show` cannot answer and the unknown default
         // applies -- which is the case worth pinning: unknown means yes until a refusal
         // is on record, and then it means no.
