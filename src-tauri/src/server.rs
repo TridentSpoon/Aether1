@@ -555,6 +555,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/connectors/recipes", get(connectors_recipes))
         .route("/api/connectors/recipes/add", post(connectors_recipe_add))
         .route("/api/connectors/allow", post(connectors_allow))
+        .route("/api/connectors/try", post(connectors_try))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
@@ -3688,6 +3689,28 @@ async fn connectors_allow(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorTry {
+    name: String,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+async fn connectors_try(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorTry>,
+) -> Result<Json<crate::connectors::Attempt>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let attempt = tokio::task::spawn_blocking(move || {
+        commands::try_connector_tool(&engine, &body.name, &body.tool, &body.arguments)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(attempt))
 }
 
 async fn vault_notes(

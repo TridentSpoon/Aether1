@@ -399,6 +399,7 @@ mod tests {
                     "properties": { "title": { "type": "string" } },
                     "required": ["title"]
                 }),
+                answered: false,
             }],
             ..Server::default()
         }
@@ -415,6 +416,7 @@ mod tests {
                 name: "create_ticket".into(),
                 description: huge,
                 input_schema: json!({ "type": "object", "properties": {} }),
+                answered: false,
             },
             score: 1,
         }];

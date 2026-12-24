@@ -550,6 +550,25 @@ impl Session {
             }
         }
         let result = self.request("tools/call", params)?;
+        Self::step_of(&result)
+    }
+
+    /// The same call, handing back the server's whole result object rather than the reading
+    /// of it.
+    ///
+    /// Only the bench in the settings pane uses this: the operator trying a tool wants to
+    /// see what the server actually sent, including the `isError` flag and any
+    /// `structuredContent` that the model's view folds away. The reading itself stays in
+    /// `step_of`, which both paths call, so the bench cannot drift from what the model gets.
+    pub fn call_tool_result(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    /// Reads one `tools/call` result the way the model will be given it.
+    pub fn step_of(result: &Value) -> Result<Step, String> {
         // A server reports a tool's own failure in the result rather than as a JSON-RPC
         // error, and the difference matters: a protocol error is the connector being
         // broken, while this is the tool answering "that did not work", which the model
@@ -561,7 +580,7 @@ impl Session {
         // 2026-07-28's way for a server to ask the client something: the call is not finished,
         // it is waiting for an answer and a retry.
         if result.get("resultType").and_then(Value::as_str) == Some("input_required") {
-            return Ok(Step::Asks(Ask::from_result(&result)?));
+            return Ok(Step::Asks(Ask::from_result(result)?));
         }
         let mut text = render_content(result.get("content"));
         // `structuredContent` is the result as data. A server may send it alone, or beside
