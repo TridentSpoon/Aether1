@@ -92,6 +92,23 @@ const CAPABILITIES: &[Capability] = &[
         grant: Grant::Run,
         line: "run {\"argv\": [\"cargo\", \"test\"], \"cwd\": \"\", \"timeout_secs\": 120} -- run a build or test command in the project folder. A non-zero exit is a result to read, not an error. The command runs in a sandbox: the project folder is the only writable place, the home directory is not there, and the network is off unless the operator turned it on. When Run is off, only command classes they explicitly remembered with Allow similar can run; use a single argv, not a shell. For a new command, give them a bash suggestion so they can approve it once or remember its command class.",
     },
+    // ---- this project's own notes. `code_vault` says why they live in the project and why
+    // nothing generated from them goes in the prompt: the model finds them by calling.
+    Capability {
+        name: "list_notes",
+        grant: Grant::System,
+        line: "list_notes {} -- the notes kept about THIS project, in its own folder. What earlier pieces of work wrote down: how it builds, what broke, what the operator asked for. Check here before working anything out from scratch.",
+    },
+    Capability {
+        name: "read_note",
+        grant: Grant::System,
+        line: "read_note {\"name\": \"build.md\"} -- read one of this project's notes by name.",
+    },
+    Capability {
+        name: "write_note",
+        grant: Grant::Edit,
+        line: "write_note {\"name\": \"build.md\", \"content\": \"...\", \"append\": true} -- record something about this project worth knowing next time: a build step that is not obvious, a test that needs a binary built first, a decision the operator made. Not a summary of this conversation and not what the code already says. Without append it replaces the note, so read it first. The notes are tracked files in the project's repository: say what you wrote and leave committing it to the operator.",
+    },
     Capability {
         name: "search_web",
         grant: Grant::Internet,
@@ -189,7 +206,11 @@ pub fn call(db: &MemoryDb, name: &str, args: &Value) -> Result<String, String> {
 
     // Before the first thing that changes anything, a way back. See code_checkpoint.rs for
     // why this replaced the table of refused `git` subcommands rather than joining it.
-    if matches!(name, "edit_file" | "create_file" | "run") {
+    // `write_note` is here because its default is *replace*, not append: a note written over
+    // loses what it said, and that is exactly what a checkpoint is for. Left out of the first
+    // cut on the reasoning that a note is additive, which was wrong about the default. Found
+    // by Codex on #378.
+    if matches!(name, "edit_file" | "create_file" | "run" | "write_note") {
         checkpoint_if_due(db);
     }
 
@@ -213,6 +234,9 @@ pub fn call(db: &MemoryDb, name: &str, args: &Value) -> Result<String, String> {
         "edit_file" => crate::code_workspace::edit_file(db, args),
         "create_file" => crate::code_workspace::create_file(db, args),
         "run" => crate::code_workspace::run(db, args),
+        "list_notes" => crate::code_vault::list_notes(db),
+        "read_note" => crate::code_vault::read_note(db, args),
+        "write_note" => crate::code_vault::write_note(db, args),
         // Unreachable while CAPABILITIES and this match agree; a refusal rather than a
         // panic, because the cost of disagreeing is one confused turn and not a crash.
         other => Err(format!("{other} is declared but not implemented")),
@@ -253,9 +277,51 @@ fn checkpoint_if_due(db: &MemoryDb) {
         Ok(None) => true,
         Err(_) => false,
     };
-    if due {
-        let _ = crate::code_checkpoint::take(&root, "before AETHER CODE changed anything");
+    if !due {
+        return;
     }
+    // Best effort still, but no longer *silent*. Driven 2026-12-23: on a machine where git
+    // has no `user.name`, `commit-tree` refuses and every checkpoint failed -- and because
+    // this line was `let _ =`, the only trace was an empty checkpoint list, which reads
+    // exactly like "none taken yet". A way back that is not there has to say so somewhere
+    // the operator can look, and Activity is where this panel's other actions already go.
+    match crate::code_checkpoint::take(&root, "before AETHER CODE changed anything") {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let why = crate::code_checkpoint::readiness(&root)
+                .why_not()
+                .unwrap_or_else(|| {
+                    "this is a repository, but the checkpoint could not be taken, so there \
+                     is no way back from this change."
+                        .to_string()
+                });
+            log_missing_checkpoint(db, &why);
+        }
+        // Carried through rather than re-derived: since checkpoints stopped shelling out to
+        // git, a failure here is a specific one -- an unreadable file, a full disk, an
+        // object store that cannot be written -- and the operator can act on which.
+        Err(e) => {
+            let why = format!(
+                "no checkpoint was taken before this change, so there is no way back from \
+                 it: {e}"
+            );
+            log_missing_checkpoint(db, &why);
+        }
+    }
+}
+
+/// Puts a missing way back where the operator can see it. Activity is where this panel's
+/// other actions already go, and an empty checkpoint list is indistinguishable from a
+/// project that has simply not needed one yet.
+fn log_missing_checkpoint(db: &crate::llm::MemoryDb, why: &str) {
+    let _ = db.log_action(
+        "code.checkpoint_missing",
+        &serde_json::json!({ "why": why }),
+        false,
+        crate::llm::ActionStatus::Failed,
+        None,
+        None,
+    );
 }
 
 /// Hands a call to one of the companion's own read-only tools.
@@ -1140,6 +1206,30 @@ mod tests {
             assert!(
                 message.contains("aether1 code perms"),
                 "{} refused without saying which switch: {message}",
+                capability.name
+            );
+        }
+    }
+
+    /// A capability listed and not wired is the panel's own form of the fault that has hit
+    /// the companion four times -- a tool the model is told about that cannot run. There it
+    /// was a persona field; here it is this match's fallback arm, which answers "declared but
+    /// not implemented" and is reached only by a name nobody wired up.
+    #[test]
+    fn every_capability_in_the_catalog_is_wired_to_something() {
+        let db = db();
+        for grant in code_perms::ALL {
+            code_perms::set(&db, *grant, true).unwrap();
+        }
+        for capability in CAPABILITIES {
+            let answer = call(&db, capability.name, &json!({}));
+            let message = match answer {
+                Ok(text) => text,
+                Err(text) => text,
+            };
+            assert!(
+                !message.contains("declared but not implemented"),
+                "{} is in the catalog with no arm in the dispatch",
                 capability.name
             );
         }

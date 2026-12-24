@@ -79,6 +79,30 @@ const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc", "/opt", "/nix",
 ];
 
+/// Secrets that live in the system directories a program needs in order to run at all, and
+/// so are bound into every box by `SYSTEM_DIRS`.
+///
+/// `/etc` has to be there -- `/etc/ld.so.cache`, `/etc/passwd`, `/etc/ssl/certs` are what make
+/// a dynamically linked program with a TLS client work -- and it also holds this machine's
+/// SSH host keys and its shadow file. On a desktop where AETHER1 runs as the operator those
+/// are unreadable anyway, but AETHER1 is not always run that way, and a box whose contents
+/// depend on which account started the app is not a boundary anybody can reason about. So
+/// they are masked for everyone, and the box is the same box either way.
+///
+/// A directory is covered with an empty tmpfs and a file with `/dev/null`, which reads as
+/// empty: nothing in here is something a confined command has any business reading, and an
+/// empty file is a clearer answer than a permission error. Caught by Codex on #370, against
+/// the box `run_command`'s new shell runs in -- but it applies to every system-only box, a
+/// connector's included, which is why it lives here and not there.
+const MASKED_IN_SYSTEM_DIRS: &[(&str, bool)] = &[
+    ("/etc/ssh", true),
+    ("/etc/ssl/private", true),
+    ("/etc/sudoers.d", true),
+    ("/etc/shadow", false),
+    ("/etc/gshadow", false),
+    ("/etc/sudoers", false),
+];
+
 /// Credential files that live *inside* those cache directories, and so survive the `$HOME`
 /// tmpfs. Each is masked with `/dev/null`, which reads as an empty file: a registry token
 /// is not something a test run needs, and publishing is the operator's to do.
@@ -149,6 +173,24 @@ pub struct Access {
     /// and it is somewhere else entirely -- see `code_engine`. `None` for every command the
     /// operator or the companion starts, which is what keeps that true.
     pub engine_state: Option<PathBuf>,
+    /// The scratch space, when the caller wants this command to be able to leave a result
+    /// another piece of work can pick up. `None` for everything else, which is what keeps
+    /// a hand-off something a caller asks for rather than a door every box has.
+    pub scratch: Option<Scratch>,
+}
+
+/// The two directories a box sees of the scratch space, as paths on this machine.
+///
+/// Two rather than one, and with different permissions, because that difference is the
+/// design: a command writes its own slot and reads the drop box. A box that could write
+/// the drop box could overwrite another task's result or plant one under its name, and
+/// then a hand-off would no longer say where the thing came from. See `code_scratch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scratch {
+    /// This piece of work's own slot, writable.
+    pub slot: PathBuf,
+    /// The published results, read-only.
+    pub drop: PathBuf,
 }
 
 impl Access {
@@ -159,6 +201,7 @@ impl Access {
             extra: Vec::new(),
             system_only: false,
             engine_state: None,
+            scratch: None,
         }
     }
 
@@ -170,6 +213,7 @@ impl Access {
             extra: Vec::new(),
             system_only: true,
             engine_state: None,
+            scratch: None,
         }
     }
 }
@@ -587,6 +631,14 @@ pub fn command(
             for (key, value) in passthrough_env() {
                 cmd.env(key, value);
             }
+            // A system-only box has no `$HOME` in it: the operator's home is not bound, so
+            // the variable passed through above names a path the program cannot see. A
+            // server that keeps its state under `$HOME`, as most do, would then fail or
+            // write nowhere. Pointed at the folder it was given instead -- the one writable
+            // place -- which is where such a server should be keeping it anyway.
+            if access.system_only {
+                cmd.env("HOME", root);
+            }
             // Both spellings, because build tools are split on which they read.
             if !matches!(net, Net::None) {
                 let proxy = format!("http://127.0.0.1:{}", crate::code_proxy::RELAY_PORT);
@@ -609,6 +661,17 @@ pub fn command(
                 let home = std::env::var("HOME").unwrap_or_default();
                 if !home.is_empty() {
                     for (key, value) in crate::code_engine::env_in_sandbox(&home) {
+                        cmd.env(key, value);
+                    }
+                }
+            }
+            // Where the scratch space is, as the box sees it. Set only when it was bound in,
+            // for the same reason: a variable naming a directory that is not there sends a
+            // command to write somewhere nothing will read.
+            if access.scratch.is_some() {
+                let home = std::env::var("HOME").unwrap_or_default();
+                if !home.is_empty() {
+                    for (key, value) in crate::code_scratch::env_in_sandbox(&home) {
                         cmd.env(key, value);
                     }
                 }
@@ -711,6 +774,21 @@ pub fn bwrap_args(
         for dir in SYSTEM_DIRS {
             push(&["--ro-bind-try", dir, dir]);
         }
+        // Straight after the binds that brought them in, and before anything else, so no
+        // later mount can be hidden by a mask and no mask can be hidden by a later mount.
+        for (path, is_dir) in MASKED_IN_SYSTEM_DIRS {
+            if *is_dir {
+                // `--tmpfs` has no `-try` form, and a mount point it has to create inside the
+                // read-only `/etc` above fails the whole box -- driven: a container with no
+                // `/etc/ssh` got `bwrap: Can't mkdir /etc/ssh: Read-only file system` and no
+                // shell at all. A directory that is not on this machine has nothing to hide.
+                if Path::new(path).is_dir() {
+                    push(&["--tmpfs", path]);
+                }
+            } else {
+                push(&["--ro-bind-try", "/dev/null", path]);
+            }
+        }
     } else {
         push(&["--ro-bind", "/", "/"]);
     }
@@ -767,6 +845,32 @@ pub fn bwrap_args(
             "--bind",
             &state.to_string_lossy(),
             &format!("{home}/{}", crate::code_engine::DIR_NAME),
+        ]);
+    }
+
+    // The scratch space, after the engine's directory and before the workspace, for the
+    // same reason: the workspace still wins, and nothing above may hide this. Its own slot
+    // writable, the drop box read-only -- see `code_scratch` for why those are not the same
+    // permission. Both under `$HOME`, so the host's own paths need not be reachable in the
+    // box for a hand-off to work.
+    if let (Some(scratch), false) = (&access.scratch, home.is_empty()) {
+        push(&[
+            "--bind",
+            &scratch.slot.to_string_lossy(),
+            &format!(
+                "{home}/{}/{}",
+                crate::code_scratch::DIR_NAME,
+                crate::code_scratch::MINE
+            ),
+        ]);
+        push(&[
+            "--ro-bind",
+            &scratch.drop.to_string_lossy(),
+            &format!(
+                "{home}/{}/{}",
+                crate::code_scratch::DIR_NAME,
+                crate::code_scratch::SHARED
+            ),
         ]);
     }
 
@@ -1235,6 +1339,40 @@ mod tests {
         );
         // No way out.
         assert!(args.iter().any(|a| a == "--unshare-net"), "{joined}");
+    }
+
+    /// `$HOME` passed through names the operator's home, which a connector's box does not
+    /// contain; a server that keeps its state there would write nowhere. It is pointed at the
+    /// folder the connector was given instead, and a box that is not system-only keeps the
+    /// operator's own value.
+    #[test]
+    fn a_connector_is_told_its_own_folder_is_home() {
+        let sandbox = Sandbox::Bubblewrap {
+            bwrap: PathBuf::from("/usr/bin/bwrap"),
+            can_unshare_net: true,
+        };
+        let home_of = |access: &Access| {
+            let cmd = command(
+                &sandbox,
+                "python3",
+                &[],
+                Path::new("/data/weather"),
+                Path::new("/data/weather"),
+                &Bridges::net_only(Net::None),
+                access,
+            );
+            cmd.get_envs()
+                .find(|(k, _)| *k == "HOME")
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(
+            home_of(&Access::system_only(true)).as_deref(),
+            Some("/data/weather")
+        );
+        assert_ne!(
+            home_of(&Access::project_only()).as_deref(),
+            Some("/data/weather")
+        );
     }
 
     /// The ordinary box is untouched by the one above.

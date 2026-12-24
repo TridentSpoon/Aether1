@@ -29,15 +29,20 @@ mod code_chat;
 mod code_checkpoint;
 mod code_effective;
 mod code_engine;
+mod code_foreman;
 mod code_model;
 mod code_openat;
 mod code_perms;
 mod code_policy;
 mod code_proxy;
+mod code_review;
 mod code_sandbox;
+mod code_scratch;
 mod code_setup;
 mod code_tasks;
 mod code_tools;
+mod code_unattended;
+mod code_vault;
 mod code_workspace;
 mod commands;
 mod connectors;
@@ -79,6 +84,7 @@ mod spaces;
 mod speech_words;
 mod terminal;
 mod tools;
+mod turn_mode;
 mod vault;
 mod voice_download;
 mod voice_setup;
@@ -691,6 +697,18 @@ fn member_age_rust(
     group: String,
 ) -> Result<(), String> {
     commands::set_age_group(&engine, &id, members::AgeGroup::from_key(&group))
+}
+
+/// Says whether a member shares the household's companion rather than having one of their
+/// own. The owner's call -- the desktop window is the owner's, which is what makes this the
+/// twin of an owner-only route.
+#[tauri::command(async)]
+fn member_shares_aurora_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    shares: bool,
+) -> Result<(), String> {
+    commands::set_shares_aurora(&engine, &id, shares)
 }
 
 #[tauri::command(async)]
@@ -1779,6 +1797,7 @@ fn generate_response_rust(
 /// interleave in the UI), and the whole reply still comes back as the return value. The
 /// frontend renders the deltas and uses the return value as the authoritative final text.
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 fn generate_response_streaming_rust(
     app: tauri::AppHandle,
     engine: tauri::State<LlmEngine>,
@@ -1787,6 +1806,9 @@ fn generate_response_streaming_rust(
     session_id: Option<String>,
     stream_id: String,
     media: Option<Vec<llm::providers::MediaAttachment>>,
+    // The piece of work this turn belongs to, when Chat is open on one. A task id, never
+    // a session id -- see `commands::generate_response_streamed_with_media`.
+    code_task: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // A turn is about to go to a model. If the idle watch stopped the local server, this is
     // what brings it back before the request goes out; otherwise it just tells the watch the
@@ -1807,6 +1829,7 @@ fn generate_response_streaming_rust(
         &engine,
         prompt,
         session_id,
+        code_task,
         media.as_deref().unwrap_or(&[]),
         &mut |delta| {
             let _ = app.emit(
@@ -1940,8 +1963,14 @@ fn code_run_approved_rust(
     engine: tauri::State<LlmEngine>,
     command: String,
     remember_similar: bool,
+    before: Option<Vec<String>>,
 ) -> Result<String, String> {
-    commands::code_run_approved(&engine, &command, remember_similar)
+    commands::code_run_approved(
+        &engine,
+        &command,
+        remember_similar,
+        before.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Makes ~/Projects/<name> and makes it the AETHER CODE project folder.
@@ -1951,9 +1980,14 @@ fn code_new_project_rust(engine: tauri::State<LlmEngine>, name: String) -> Resul
 }
 
 /// Where an approved command runs, and the line To terminal types to run it there too.
+/// `before` is the suggestion's lines above it, so a cd among them carries.
 #[tauri::command(async)]
-fn code_run_folder_rust(engine: tauri::State<LlmEngine>, command: String) -> serde_json::Value {
-    commands::code_run_folder(&engine, &command)
+fn code_run_folder_rust(
+    engine: tauri::State<LlmEngine>,
+    command: String,
+    before: Option<Vec<String>>,
+) -> serde_json::Value {
+    commands::code_run_folder(&engine, &command, before.as_deref().unwrap_or_default())
 }
 
 #[tauri::command(async)]
@@ -2063,6 +2097,15 @@ fn code_task_done_rust(
 }
 
 #[tauri::command(async)]
+fn code_task_brief_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    brief: Option<String>,
+) -> Result<code_tasks::Task, String> {
+    commands::code_task_set_brief(&engine, &id, brief.as_deref())
+}
+
+#[tauri::command(async)]
 fn code_task_pin_rust(
     engine: tauri::State<LlmEngine>,
     id: String,
@@ -2074,6 +2117,122 @@ fn code_task_pin_rust(
 #[tauri::command(async)]
 fn code_task_delete_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<(), String> {
     commands::code_task_delete(&engine, &id)
+}
+
+/// The desktop app's crew for unattended work.
+///
+/// An app handle rather than an `Arc<LlmEngine>`, because the engine is Tauri-managed state
+/// and what `state()` hands back is borrowed from the handle. That is the whole reason
+/// `Crew` lends its database instead of returning one. See `code_unattended`.
+struct AppCrew {
+    app: tauri::AppHandle,
+}
+
+impl code_unattended::Crew for AppCrew {
+    fn with_db(&self, hand: &mut dyn FnMut(&llm::MemoryDb)) {
+        let engine = self.app.state::<LlmEngine>();
+        hand(engine.db());
+    }
+
+    fn work(&self, task: &str, prompt: &str) -> Result<i32, String> {
+        let engine = self.app.state::<LlmEngine>();
+        let mut nowhere = |_line: &str| {};
+        commands::code_engine_run(&engine, prompt, Some(task), &mut nowhere)
+            .map(|reply| reply.status)
+    }
+
+    fn review(&self, task: &str, since: Option<&str>) -> Result<code_review::Review, String> {
+        let engine = self.app.state::<LlmEngine>();
+        let task = code_tasks::resolve(engine.db(), Some(task))?;
+        code_review::review_task(engine.db(), &task, since)
+    }
+}
+
+/// Marks what the piece of work has changed, because the operator asked for it now.
+#[tauri::command(async)]
+fn code_review_now_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+) -> Result<code_review::Review, String> {
+    commands::code_review_now(&engine, task.as_deref())
+}
+
+/// What is waiting to run on its own, and what has already run.
+#[tauri::command(async)]
+fn code_unattended_rust(engine: tauri::State<LlmEngine>) -> code_unattended::Board {
+    commands::code_unattended_board(&engine)
+}
+
+/// Sets pieces of work going on their own, one after another.
+#[tauri::command(async)]
+fn code_unattended_start_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    tasks: Vec<String>,
+) -> Result<code_unattended::Board, String> {
+    let board = commands::code_unattended_queue(&engine, &tasks)?;
+    code_unattended::go(AppCrew { app });
+    Ok(board)
+}
+
+/// Takes everything off the queue. Anything already going finishes.
+#[tauri::command(async)]
+fn code_unattended_stop_rust(engine: tauri::State<LlmEngine>) -> Result<usize, String> {
+    commands::code_unattended_stop(&engine)
+}
+
+/// Breaks a goal into jobs and shows them. Creates nothing. See `code_foreman`.
+#[tauri::command(async)]
+fn code_plan_rust(
+    engine: tauri::State<LlmEngine>,
+    goal: String,
+) -> Result<code_foreman::Plan, String> {
+    commands::code_plan(&engine, &goal)
+}
+
+/// Puts the jobs the operator kept on the board. Starts none of them.
+#[tauri::command(async)]
+fn code_plan_mint_rust(
+    engine: tauri::State<LlmEngine>,
+    briefs: Vec<code_foreman::Brief>,
+) -> Result<Vec<code_tasks::Task>, String> {
+    commands::code_plan_mint(&engine, &briefs)
+}
+
+/// The drop box: what one piece of work has left for the next. See `code_scratch`.
+#[tauri::command(async)]
+fn code_scratch_list_rust(
+    engine: tauri::State<LlmEngine>,
+) -> Result<Vec<code_scratch::Result_>, String> {
+    commands::code_scratch_list(&engine)
+}
+
+/// One result's content. Untrusted: a model inside a box wrote it.
+#[tauri::command(async)]
+fn code_scratch_read_rust(engine: tauri::State<LlmEngine>, id: String) -> Result<String, String> {
+    commands::code_scratch_read(&engine, &id)
+}
+
+#[tauri::command(async)]
+fn code_scratch_publish_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+    name: String,
+    shape: String,
+    title: Option<String>,
+) -> Result<code_scratch::Result_, String> {
+    commands::code_scratch_publish(
+        &engine,
+        task.as_deref(),
+        &name,
+        &shape,
+        title.as_deref().unwrap_or_default(),
+    )
+}
+
+#[tauri::command(async)]
+fn code_scratch_clear_rust(engine: tauri::State<LlmEngine>) -> Result<usize, String> {
+    commands::code_scratch_clear(&engine)
 }
 
 /// What only the running desktop process can answer about itself, gathered in one place so
@@ -2401,10 +2560,15 @@ fn pending_actions_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::ActionRecor
 fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
+    trusted: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     // The window runs on the machine itself, so whoever is at it is the owner -- the same
     // reasoning as the loopback path in `server::CallerOf`.
-    commands::approve_action(&engine, id, &engine.db().owner().name)
+    //
+    // `trusted` is the page's `MouseEvent.isTrusted` for the click that got here. What it
+    // can and cannot vouch for is on `Approval::from_window`.
+    let via = tools::consent::Approval::from_window(trusted);
+    commands::approve_action(&engine, id, &engine.db().owner().name, via)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2442,6 +2606,16 @@ fn resume_after_action_rust(
     )
 }
 
+/// The operator's answer to a question the companion asked; see `commands::answer_question`.
+#[tauri::command(async)]
+fn answer_question_rust(
+    engine: tauri::State<LlmEngine>,
+    id: i64,
+    answer: String,
+) -> Result<serde_json::Value, String> {
+    commands::answer_question(&engine, id, &answer, "operator")
+}
+
 #[tauri::command(async)]
 fn undo_action_rust(engine: tauri::State<LlmEngine>, id: i64) -> Result<serde_json::Value, String> {
     commands::undo_action(&engine, id)
@@ -2472,6 +2646,23 @@ fn set_always_allowed_rust(
     allowed: bool,
 ) -> Result<(), String> {
     commands::set_always_allowed(&engine, tool, allowed)
+}
+
+/// Turns "only at this machine" on or off for one tool. `trusted` is the page's
+/// `MouseEvent.isTrusted`, read the same way as `approve_action_rust`'s.
+#[tauri::command(async)]
+fn set_press_only_rust(
+    engine: tauri::State<LlmEngine>,
+    tool: String,
+    required: bool,
+    trusted: Option<bool>,
+) -> Result<(), String> {
+    commands::set_press_only(
+        &engine,
+        tool,
+        required,
+        tools::consent::Approval::from_window(trusted),
+    )
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2569,6 +2760,46 @@ fn get_messages_rust(
     commands::get_messages(&engine, limit, session_id)
 }
 
+/// Whether the conversation was left mid-turn; see `commands::interrupted_turn`.
+#[tauri::command(async)]
+fn interrupted_turn_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    commands::interrupted_turn(&engine, session_id)
+}
+
+/// Carries an interrupted turn on, streaming the answer. The twin of
+/// `resume_after_action_rust`, for the same reason it is `async`: it runs a whole model turn.
+#[tauri::command(async)]
+fn resume_interrupted_turn_rust(
+    app: tauri::AppHandle,
+    engine: tauri::State<LlmEngine>,
+    managed_ollama: tauri::State<background_services::ManagedOllama>,
+    session_id: Option<String>,
+    stream_id: String,
+) -> Result<serde_json::Value, String> {
+    background_services::note_use(&engine, &managed_ollama);
+    let thought_app = app.clone();
+    let thought_stream = stream_id.clone();
+    commands::resume_interrupted_turn(
+        &engine,
+        session_id,
+        &mut |delta| {
+            let _ = app.emit(
+                "chat-delta",
+                serde_json::json!({ "stream_id": stream_id, "delta": delta }),
+            );
+        },
+        &mut |delta| {
+            let _ = thought_app.emit(
+                "chat-reasoning",
+                serde_json::json!({ "stream_id": thought_stream, "delta": delta }),
+            );
+        },
+    )
+}
+
 /// Rust-native equivalent of DELETE /api/messages (backend/main.py).
 #[tauri::command(async)]
 fn clear_messages_rust(
@@ -2642,6 +2873,22 @@ fn check_connector_rust(
     commands::probe_connector(&engine, &name)
 }
 
+/// Rust-native equivalent of GET /api/connectors/recipes.
+#[tauri::command(async)]
+fn connector_recipes_rust(engine: tauri::State<LlmEngine>) -> Vec<connectors::recipes::RecipeView> {
+    commands::connector_recipes(&engine)
+}
+
+/// Rust-native equivalent of POST /api/connectors/recipes/add.
+#[tauri::command(async)]
+fn add_connector_recipe_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    folder: Option<String>,
+) -> Result<connectors::Server, String> {
+    commands::add_connector_recipe(&engine, &id, folder.as_deref())
+}
+
 /// Rust-native equivalent of GET /api/browser/status.
 #[tauri::command(async)]
 fn browser_status_rust(engine: tauri::State<LlmEngine>) -> browser::Status {
@@ -2681,6 +2928,22 @@ fn allow_connector_tool_rust(
     commands::allow_connector_tool(&engine, &name, &tool, allowed)
 }
 
+/// Rust-native equivalent of POST /api/connectors/try.
+#[tauri::command(async)]
+fn try_connector_tool_rust(
+    engine: tauri::State<LlmEngine>,
+    name: String,
+    tool: String,
+    arguments: Option<serde_json::Value>,
+) -> Result<connectors::Attempt, String> {
+    commands::try_connector_tool(
+        &engine,
+        &name,
+        &tool,
+        &arguments.unwrap_or(serde_json::Value::Null),
+    )
+}
+
 /// Rust-native equivalent of GET /api/vault/notes.
 #[tauri::command(async)]
 fn vault_notes_rust(engine: tauri::State<LlmEngine>) -> Vec<vault::reader::NoteSummary> {
@@ -2713,6 +2976,18 @@ fn vault_restore_note_rust(
     name: String,
 ) -> Result<vault::Saved, String> {
     commands::vault_restore_note(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/accept.
+#[tauri::command(async)]
+fn vault_seal_accept_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_accept(&engine, &name)
+}
+
+/// Rust-native equivalent of POST /api/vault/seal/restore.
+#[tauri::command(async)]
+fn vault_seal_restore_rust(engine: tauri::State<LlmEngine>, name: String) -> Result<(), String> {
+    commands::vault_seal_restore(&engine, &name)
 }
 
 /// Rust-native equivalent of GET /api/vault/graph.
@@ -4044,6 +4319,10 @@ fn open_llm_engine() -> LlmEngine {
             // different answer -- build and test tools, confined to one project folder,
             // and inert until the operator turns the `run` permission on.
             code_workspace::seed_starter_allowlist(&db);
+            // And the skill that ships with the program, copied into the operator's
+            // skills folder once so that `compose_song` has the language to hand. See
+            // tools::skills::seed_bundled for why it is copied rather than read in place.
+            tools::skills::seed_bundled(&db);
             // Any provider key still sitting in the settings table as plain text moves
             // into the system credential store here, once, rather than on the day its
             // owner happens to press Save in Settings again -- which for a key typed in
@@ -4106,6 +4385,14 @@ fn main() {
             model_socket.as_deref(),
             argv,
         ));
+    }
+    /* The PDF parser, in the same place and for the same reason as the relay above: no
+    tray, no database, no window, and nothing of the app's own setup. It parses one file,
+    prints the pages as JSON and exits -- and if the parser aborts on a damaged document,
+    the process that dies is this one rather than the companion. See
+    `tools::document::pdf_pages_in_child`. */
+    if let cli::Invocation::ReadPdf { path } = &invocation {
+        std::process::exit(tools::document::read_pdf_entry_point(path));
     }
     let open_face_at_launch = matches!(invocation, cli::Invocation::Face);
     let open_ask_at_launch = matches!(invocation, cli::Invocation::Ask);
@@ -4235,9 +4522,13 @@ fn main() {
             pending_actions_rust,
             approve_action_rust,
             resume_after_action_rust,
+            answer_question_rust,
+            interrupted_turn_rust,
+            resume_interrupted_turn_rust,
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,
+            set_press_only_rust,
             persona_access_rust,
             set_persona_access_rust,
             get_messages_rust,
@@ -4255,7 +4546,10 @@ fn main() {
             connectors_rust,
             save_connectors_rust,
             check_connector_rust,
+            connector_recipes_rust,
+            add_connector_recipe_rust,
             allow_connector_tool_rust,
+            try_connector_tool_rust,
             browser_status_rust,
             browser_take_over_rust,
             browser_stop_rust,
@@ -4264,6 +4558,8 @@ fn main() {
             vault_note_rust,
             vault_save_note_rust,
             vault_restore_note_rust,
+            vault_seal_accept_rust,
+            vault_seal_restore_rust,
             vault_graph_rust,
             vault_related_rust,
             vault_between_rust,
@@ -4312,8 +4608,19 @@ fn main() {
             code_task_kind_rust,
             code_task_model_rust,
             code_task_done_rust,
+            code_task_brief_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_review_now_rust,
+            code_unattended_rust,
+            code_unattended_start_rust,
+            code_unattended_stop_rust,
+            code_plan_rust,
+            code_plan_mint_rust,
+            code_scratch_list_rust,
+            code_scratch_read_rust,
+            code_scratch_publish_rust,
+            code_scratch_clear_rust,
             code_conventions_rust,
             test_speech_rust,
             list_personas_rust,
@@ -4336,6 +4643,7 @@ fn main() {
             member_rename_rust,
             member_authority_rust,
             member_age_rust,
+            member_shares_aurora_rust,
             house_rules_rust,
             house_rules_save_rust,
             household_flags_rust,

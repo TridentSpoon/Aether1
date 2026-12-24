@@ -13,6 +13,23 @@ pub mod ledger;
 mod persona;
 mod pricing;
 pub(crate) mod providers;
+mod recap;
+
+/// The vault folder the conversation recaps live in, for `vault::ensure`.
+///
+/// A function rather than a re-export because `recap` is private to this module: what the
+/// vault needs to know about recaps is the name of their folder and nothing else.
+pub fn recap_dir() -> &'static str {
+    recap::RECAP_DIR
+}
+
+/// Where this conversation's recap note is, for the one caller outside this module that has
+/// to delete it: see `commands::forget_recap`. Deliberately the ungated path -- a note left
+/// by a conversation folded before journalling was switched off still has to go when that
+/// conversation is cleared.
+pub fn recap_note_path(db: &db::MemoryDb, session_id: &str) -> Option<std::path::PathBuf> {
+    recap::where_the_note_would_be(db, session_id)
+}
 pub mod routing;
 pub mod seats;
 mod stt;
@@ -567,20 +584,31 @@ const DELIBERATION_HISTORY: usize = 2;
 /// prompt itself does not carry, so the texts are not reliably equal. And a turn whose
 /// generation failed leaves a user row behind with no reply after it, which is the same
 /// malformed shape arriving by a different route.
-fn without_trailing_user_turn(mut history: Vec<Message>) -> Vec<Message> {
+/// Returns the history and how many rows were dropped off its end. The last of them is this
+/// turn's own prompt, which is about to be sent; any before it are stranded questions whose
+/// generation failed, and those really are missing from the turn -- see `stranded` at the
+/// call site, which counts them so the notice cannot say "nothing was left out" while an
+/// earlier question had been.
+fn without_trailing_user_turn(mut history: Vec<Message>) -> (Vec<Message>, usize) {
+    let before = history.len();
     while history.last().is_some_and(|m| m.sender == "user") {
         history.pop();
     }
-    history
+    let popped = before - history.len();
+    (history, popped)
 }
 
 /// The most stored messages a turn will ever read back, whatever the window can hold.
 ///
 /// A ceiling rather than the budget itself: the budget decides how many of these are sent,
 /// and this only keeps the query, and the estimating loop over it, from growing with a
-/// conversation that has thousands of rows in it. Twenty exchanges is far past what any
-/// window this app serves can carry alongside a system prompt and twenty-two tool
-/// definitions, so the ceiling never binds before the budget does.
+/// conversation that has thousands of rows in it.
+///
+/// It used to say here that the ceiling never binds before the budget does. Driven on
+/// 2026-12-12 with a 16,384-token window and short questions, it binds at the twenty-sixth:
+/// forty rows of "ack" cost far less than forty rows of real answers. So it is a second
+/// limit on the conversation, not a safety net above the first, and what it removes is
+/// counted in the notice the operator is given.
 const HISTORY_ROWS_CEILING: u32 = 40;
 
 /// The rows a turn falls back to when nothing is known about the window.
@@ -609,10 +637,142 @@ const REPLY_RESERVE: u64 = 4;
 /// 16,384-token window for bytes that are not separately sent -- halving the conversation
 /// on exactly the path a model that refuses a tool list lands on.
 fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
-    let fixed = estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas);
     window
         .saturating_sub(window / REPLY_RESERVE)
-        .saturating_sub(fixed)
+        .saturating_sub(fixed_cost(system_prompt, prompt, schemas))
+}
+
+/// What this turn costs before a word of the conversation is counted: the prompt itself,
+/// the question, and the tool definitions where they are sent separately.
+fn fixed_cost(system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
+    estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(schemas)
+}
+
+/// What the model is told about its own budget, in the same arithmetic the harness just
+/// used to decide what fits.
+///
+/// **The operator has had this since #311 and the model has never had any of it.** Driven
+/// against a recording server on 2026-12-13: the prompt as it went over the wire contained
+/// the word "token" nought times, "context" nought, "window" nought. The request carried
+/// `num_ctx` -- so the window was known exactly and told to the *server*, never to the
+/// model. The only thing the model was ever told was the `[EARLIER IN THIS CONVERSATION]`
+/// notice, which is said after an exchange has already fallen off the front: it learns the
+/// window is full one turn too late to do anything about it, and so cannot choose to keep
+/// an answer short, write a result to a note instead of carrying it, or say plainly that
+/// the conversation is getting long.
+///
+/// Every figure here was already worked out by `conversation_budget` and then discarded.
+/// It goes at the very end of the prompt, after the readings, for the reason in
+/// `system_prompt`: it differs every turn by construction, so on the trailing part of the
+/// prompt it costs the attention cache nothing. Nothing above it moves.
+///
+/// Estimates are named as estimates. `estimate_tokens` is four characters to a token, so
+/// the honest word for what it yields is "about"; a figure dressed up as exact would be the
+/// one thing the never-fabricate rule forbids.
+///
+/// `measured` says whether the window came from the model's own server. Where it did not --
+/// Anthropic, OpenAI and Gemini, which report no context length -- the figure is the floor in
+/// `providers::declared_window`, and calling that the model's window would be the invented
+/// fact this block exists to avoid: the real window is likely larger. So it is named as what
+/// it is, the budget AETHER1 holds the turn to.
+/// How many partly-read documents the prompt names at most. Past a handful the block stops
+/// being a caveat and becomes the prompt.
+const MAX_PARTLY_READ: usize = 4;
+
+/// What the model is told about documents this conversation read only part of.
+///
+/// The marker lines come from `tools::partial_line`, written by the read that was cut, and
+/// are repeated here word for word rather than paraphrased: the figures are the ones the
+/// cut actually used, and a second wording of the same fact is a second fact to keep in
+/// step. Empty when nothing was cut, so the usual turn pays nothing for this.
+///
+/// It sits with the other trailing blocks for the reason in `system_prompt`: it changes
+/// turn to turn by construction, so on the end of the prompt it costs the attention cache
+/// nothing.
+fn partly_read_block(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let list = lines
+        .iter()
+        .map(|line| format!("- {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n[PARTLY READ IN THIS CONVERSATION]\nEach of these was opened and only partly \
+         read. The text itself is no longer in the conversation, so what you have of it is \
+         whatever you said about it at the time -- which covers only the part you were \
+         given. If the operator asks about one of these again, read it again rather than \
+         answering from what you said before, and never characterise the whole of it.\n\
+         {list}\n"
+    )
+}
+
+fn budget_block(
+    window: Option<u64>,
+    measured: bool,
+    fixed: u64,
+    sent: usize,
+    stored: usize,
+) -> String {
+    let conversation = format!(
+        "{sent} of the {stored} message{} in this conversation {} in the history above",
+        if stored == 1 { "" } else { "s" },
+        if sent == 1 { "is" } else { "are" }
+    );
+    match window {
+        Some(window) => {
+            let reserve = window / REPLY_RESERVE;
+            let size = if measured {
+                format!("This model's context window is {window} tokens.")
+            } else {
+                format!(
+                    "This provider does not report the model's context window, so AETHER1 \
+                     holds each turn to a budget of {window} tokens; the model's real window \
+                     may be larger."
+                )
+            };
+            format!(
+                "\n[YOUR BUDGET THIS TURN]\n{size} \
+                 This prompt, the question and the tool definitions come to about {fixed} of \
+                 them, and {reserve} are held back so you have room to answer. {conversation}. \
+                 The figures are estimates from the text's length, not a count from the \
+                 server. If the room left is tight, keep the answer short and put anything \
+                 worth keeping in a note rather than carrying it in the conversation.\n"
+            )
+        }
+        /* No window to report, and inventing one would be worse than saying so: the model
+        would then reason about a budget nobody measured. The blind path is the gateway and
+        the first turn against a local server, before its probe has answered. */
+        None => format!(
+            "\n[YOUR BUDGET THIS TURN]\nThis provider does not say how big this model's \
+             context window is, so the conversation is held to a fixed number of messages \
+             instead of being measured. {conversation}.\n"
+        ),
+    }
+}
+
+/// What a turn decided to send of its conversation, and what that cost.
+struct Sent {
+    /// Every message the turn read, in the order they were said -- not only the ones it is
+    /// sending. The front of this is what the recap fold reads, and holding the whole
+    /// window is what lets the fold run without going back to the database (see
+    /// `recap::start`).
+    window: Vec<Message>,
+    /// How many were left off the front because they did not fit, which is also the index
+    /// in `window` where what is sent begins.
+    dropped: usize,
+    /// The tokens the sent ones came to. Read by `recap::due`, which starts the next fold
+    /// once a conversation has spent most of its budget -- *before* the window cuts, so the
+    /// recap is on disk by the time it does.
+    spent: u64,
+}
+
+impl Sent {
+    /// The messages actually going to the model.
+    fn kept(&self) -> &[Message] {
+        &self.window[self.dropped..]
+    }
 }
 
 /// How many of these messages fit in `budget` tokens, counting back from the newest.
@@ -620,7 +780,7 @@ fn conversation_budget(window: u64, system_prompt: &str, prompt: &str, schemas: 
 /// Returns them in the order they were said, with the number left off the front. Counting
 /// backwards is the point: the newest turns are the ones the question is about, and a
 /// forward walk would spend the budget on what the conversation has moved past.
-fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, usize) {
+fn history_within_budget(history: Vec<Message>, budget: u64) -> Sent {
     let total = history.len();
     let mut spent = 0u64;
     let mut kept = 0usize;
@@ -633,7 +793,11 @@ fn history_within_budget(history: Vec<Message>, budget: u64) -> (Vec<Message>, u
         kept += 1;
     }
     let kept = kept.min(total);
-    (history[total - kept..].to_vec(), total - kept)
+    Sent {
+        window: history,
+        dropped: total - kept,
+        spent,
+    }
 }
 
 impl Config {
@@ -784,10 +948,31 @@ pub struct LlmEngine {
     /// Conversations that have already been told Auto is sending them off this machine, so
     /// the fuller notice is the first online turn's and not every one's.
     told_going_online: Mutex<std::collections::HashSet<String>>,
-    /// Conversations that have already been told the window is cutting their oldest turns,
-    /// for the same reason: it is true of every turn from then on, and saying it every
-    /// turn would train the operator to stop reading the line.
-    told_history_cut: Mutex<std::collections::HashSet<String>>,
+    /// Conversations with a turn being answered *right now*, by storage key and how many.
+    /// Held for the length of `generate_response_streamed_with_media` and nothing longer,
+    /// so it is only ever a fact about this instant -- never stored, which is the whole
+    /// point (see `code_tasks.rs` on why a stored "running" is a lie after a crash). Its one
+    /// reader asks whether a turn that has tool results and no reply is *interrupted* or
+    /// merely *still going*, and those need opposite answers.
+    turns_in_flight: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Marks a conversation as mid-turn until it is dropped, on every path out of the turn.
+struct TurnInFlight<'a> {
+    map: &'a Mutex<std::collections::HashMap<String, usize>>,
+    key: String,
+}
+
+impl Drop for TurnInFlight<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// How long the endpoint's model list is trusted before asking again. Short enough that
@@ -805,8 +990,16 @@ impl LlmEngine {
             reported_missing: Mutex::new(std::collections::HashSet::new()),
             routing_notice: Mutex::new(None),
             told_going_online: Mutex::new(std::collections::HashSet::new()),
-            told_history_cut: Mutex::new(std::collections::HashSet::new()),
+            turns_in_flight: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Whether a turn is being answered in this conversation at this moment.
+    pub fn turn_in_flight(&self, session_key: &str) -> bool {
+        self.turns_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_key)
     }
 
     /// What the configured endpoint can run, cached for `AVAILABLE_TTL`.
@@ -887,6 +1080,12 @@ impl LlmEngine {
         tools go on the request -- the local ones still answer a question about this
         machine, which is most of what `needs_fresh_facts` means here. */
         let web = crate::tools::web_tools_enabled(&self.db) && !config.local_only;
+        /* Whether there is any thinking for Auto to take away: the operator's reasoning
+        setting is not Off, and this install has not turned the behaviour off. Asked here
+        and passed in for the same reason as the other two -- the router may narrow what
+        the operator's switches leave, never widen it. */
+        let thinking = config.reasoning != providers::Reasoning::Off
+            && self.db.get_setting_bool(auto::DIRECT_SETTING, true);
         match auto::route(
             &self.db,
             &config.persona,
@@ -894,11 +1093,44 @@ impl LlmEngine {
             &config.model_name,
             &config.endpoint,
             prompt,
-            auto::Reach { tools, web },
+            auto::Reach {
+                tools,
+                web,
+                thinking,
+            },
         ) {
-            Ok(routed) => {
+            Ok(mut routed) => {
                 let model = (!routed.model.is_empty()).then_some(routed.model.as_str());
-                let config = self.load_config_as(Some(routed.provider), model);
+                let mut config = self.load_config_as(Some(routed.provider), model);
+                /* Narrowing only. `Reasoning::Off` is the least this can be, and
+                `routed.direct` is already false wherever the operator's own setting was
+                Off -- so this turns thinking down for one question and can never turn it
+                up for any. The next turn reads the setting again.
+
+                And said only where it was really done. `decide` judged the question;
+                whether `Off` differs from what the operator set depends on the provider
+                and the model the turn landed on, which only this point in the code knows
+                -- `load_config_as` has just resolved both. On LM Studio, and on a
+                reasoning setting of `Auto` anywhere but Ollama, the request would not
+                change by a byte, and a line claiming a direct answer there would be
+                Aurora1 fabricating about itself. So the claim and the change are made
+                together or not at all. */
+                if routed.direct {
+                    let can_think = config.provider == Provider::Ollama
+                        && providers::ollama_facts(&config.endpoint, &config.model_name)
+                            .thinking
+                            .unwrap_or(false);
+                    if providers::off_is_a_different_request(
+                        config.provider,
+                        config.reasoning,
+                        can_think,
+                    ) {
+                        config.reasoning = providers::Reasoning::Off;
+                        routed.why = auto::said_direct(&routed.why);
+                    } else {
+                        routed.direct = false;
+                    }
+                }
                 (config, Some(routed))
             }
             Err(why) => {
@@ -952,16 +1184,25 @@ impl LlmEngine {
     /// After a turn on a local model, ask the server what that model is -- once per
     /// endpoint-and-model pair, and never again until one of them changes.
     fn refresh_capability(&self, config: &Config) {
-        if Self::telemetry_mode(config.provider, &config.endpoint) != "local"
-            || config.provider != Provider::Ollama
-        {
+        if Self::telemetry_mode(config.provider, &config.endpoint) != "local" {
             return;
         }
         let key = format!("{}|{}", config.endpoint, config.model_name);
         if matches!(self.capability.lock().unwrap().as_ref(), Some((known, _)) if *known == key) {
             return;
         }
-        if let Some(found) = providers::ollama_capability(&config.endpoint, &config.model_name) {
+        // One probe per server shape. LM Studio's answer comes off its native API rather
+        // than the OpenAI-compatible one the turn itself uses -- see `lmstudio_capability`,
+        // which exists because this arm used to return early for anything but Ollama and
+        // left the conversation budget with no window to measure against.
+        let found = match config.provider {
+            Provider::Ollama => providers::ollama_capability(&config.endpoint, &config.model_name),
+            Provider::LmStudio => {
+                providers::lmstudio_capability(&config.endpoint, &config.model_name)
+            }
+            _ => return,
+        };
+        if let Some(found) = found {
             *self.capability.lock().unwrap() = Some((key, found));
         }
     }
@@ -969,10 +1210,22 @@ impl LlmEngine {
     /// How many tokens this turn's model will actually be given, where that is known.
     ///
     /// The same figure the Performance panel shows as the first half of "16k of 256k": the
-    /// window this app asks the server for, not the one the model was built with. `None`
-    /// for a provider that does not say (every cloud one), and on the first turn against a
-    /// local server, because `refresh_capability` runs after a turn rather than before it.
+    /// window this app asks the server for, not the one the model was built with.
+    ///
+    /// A probe first, where the server answers one, and otherwise the floor a provider is
+    /// known to be above (`providers::declared_window`). Still `None` on the first turn
+    /// against a local server, because `refresh_capability` runs after a turn rather than
+    /// before it, and for the gateway, whose window is a property of whatever it forwards
+    /// to. Those are the cases `HISTORY_ROWS_BLIND` is for, and the turn now says so.
     fn window_tokens(&self, config: &Config) -> Option<u64> {
+        self.probed_window(config)
+            .or_else(|| providers::declared_window(config.provider))
+    }
+
+    /// The window as the model's own server reported it, and nothing else: `None` where
+    /// `window_tokens` would fall back to the floor assumed for a cloud provider. Kept
+    /// apart so the model can be told whether its figure was measured or assumed.
+    fn probed_window(&self, config: &Config) -> Option<u64> {
         let key = format!("{}|{}", config.endpoint, config.model_name);
         self.capability
             .lock()
@@ -1167,7 +1420,13 @@ impl LlmEngine {
              answer as current.\n\
              3. Persona is light flavor, not a requirement -- always prioritize a clear, accurate, directly \
              useful answer over staying in character.\n\
-             4. Refer to yourself as {agent_name}.\n\
+             4. Refer to yourself as {agent_name}. People shorten the names of those they \
+             talk to every day: when the operator addresses you by a nickname, diminutive, \
+             shortening or near-miss spelling of {agent_name}, that is you being spoken to. \
+             Take it and answer as naturally as you would to {agent_name} itself, in the same \
+             breath as whatever else they said. Never correct the operator about your name, \
+             never open a reply by restating it, and say what your name is only if they ask \
+             outright.\n\
              5. {citation_rule}{operator_instruction}",
             agent_name = config.agent_name,
             /* The operator's own rule, and the one this whole prompt is held to: "I never
@@ -2119,11 +2378,13 @@ impl LlmEngine {
                         sender: "user".to_string(),
                         text: current_prompt,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     history.push(Message {
                         sender: "assistant".to_string(),
                         text: raw,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     current_prompt = crate::tools::protocol::malformed_notice(&malformed);
                     continue;
@@ -2174,11 +2435,13 @@ impl LlmEngine {
                         sender: "user".to_string(),
                         text: current_prompt,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     history.push(Message {
                         sender: "assistant".to_string(),
                         text: raw,
                         timestamp: String::new(),
+                        mode: None,
                     });
                     current_prompt = crate::tools::protocol::forged_notice();
                     continue;
@@ -2250,11 +2513,13 @@ impl LlmEngine {
                             sender: "user".to_string(),
                             text: current_prompt,
                             timestamp: String::new(),
+                            mode: None,
                         });
                         history.push(Message {
                             sender: "assistant".to_string(),
                             text: raw,
                             timestamp: String::new(),
+                            mode: None,
                         });
                         current_prompt = notice;
                     }
@@ -2375,11 +2640,13 @@ impl LlmEngine {
                     sender: "user".to_string(),
                     text: current_prompt,
                     timestamp: String::new(),
+                    mode: None,
                 });
                 history.push(Message {
                     sender: "assistant".to_string(),
                     text: raw,
                     timestamp: String::new(),
+                    mode: None,
                 });
                 current_prompt = crate::tools::protocol::format_results(&results);
             }
@@ -2410,6 +2677,18 @@ impl LlmEngine {
     ) -> String {
         let config = self.load_config();
         let start = Instant::now();
+        let _in_flight = {
+            *self
+                .turns_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(session_id.to_string())
+                .or_insert(0) += 1;
+            TurnInFlight {
+                map: &self.turns_in_flight,
+                key: session_id.to_string(),
+            }
+        };
         /* Opened first, before anything can return, so that whatever the caller drains
         afterwards belongs to this turn even when it was answered without a model. */
         crate::tools::sources::begin();
@@ -2475,11 +2754,30 @@ impl LlmEngine {
         once the system prompt is finished and the window is known. A fixed count read
         here was the whole rule until then, and it cut a conversation at four exchanges
         on a 16,384-token window that was under half full -- see `history_within_budget`. */
-        let history = without_trailing_user_turn(
-            self.db
-                .get_messages(session_id, HISTORY_ROWS_CEILING)
-                .unwrap_or_default(),
-        );
+        /* Where this window sits in the whole conversation comes back with it, from one
+        transaction -- see `db::history_window`. Two things need it. The recap records its
+        coverage as a count from the conversation's first message, so it needs the offset to
+        place the rows it is handed; and the `dropped` arithmetic below needs the whole
+        conversation's length, which the query cannot otherwise say, because it asks for the
+        newest `HISTORY_ROWS_CEILING` and anything older never arrives.
+
+        One call rather than a read and a count, which is what #359 and #360 each wrote
+        separately: both numbers are only true of each other if nothing was stored between
+        them, and two requests at once on one conversation is not exotic here -- the
+        companion, the LAN page and `--serve` all reach the same engine. */
+        let (stored, first_index) = self
+            .db
+            .history_window(session_id, HISTORY_ROWS_CEILING)
+            .unwrap_or_default();
+        let stored_rows = first_index + stored.len();
+        /* Only the trailing trim can shorten this window, and never at its front, so
+        `first_index` stays true of `history[0]`. */
+        let (history, popped) = without_trailing_user_turn(stored);
+        /* Of the rows taken off the end, the last is this turn's prompt and is on its way;
+        anything before it is a question whose generation died, left in the table with no
+        reply after it. Those are as absent from this turn as the ones the window cuts, and
+        review caught that neither count included them. */
+        let stranded = popped.saturating_sub(1);
         let telem = Telemetry::snapshot();
         let mut system_prompt = self.system_prompt(&config);
         /* A child's turn follows child-safe rules (`moderation`). The same text for every
@@ -2705,45 +3003,308 @@ impl LlmEngine {
         system_prompt.push_str(&per_turn);
         system_prompt.push_str(&self.host_telemetry(&config, &telem));
 
+        /* When the turns that do not fit are named below, they are named by the day they
+        happened on, so the dates have to be taken while the whole history is still here.
+        Timestamps only: the text of a dropped turn is not wanted, and this runs on every
+        turn of every conversation. */
+        let history_stamps: Vec<String> = history.iter().map(|m| m.timestamp.clone()).collect();
+
+        /* What the dropped part of this conversation said, from the last background fold --
+        see `recap`. Read before the budget is worked out because it is charged against the
+        same budget the conversation is: a recap that crowded out the recent turns would be
+        protecting the beginning of a conversation by cutting its end. The note's path is
+        resolved here, on the answering thread, because `vault::vault_path` reads a
+        thread-local for whose vault this is.
+
+        **This and `dropped_turns_note` below are two halves of one answer, not two answers.**
+        #352 established where the dropped turns really are -- `daily/`, verbatim, written by
+        the journal all along -- and told the operator and the model to go and read them. The
+        recap is the other half: a pointer costs the model a tool round and lands a whole
+        day's transcript in a window that could not hold the conversation in the first place,
+        so it is the right thing to have and the wrong thing to need. The recap carries the
+        gist inside the budget, every turn, for nothing; the pointer stays for when the gist
+        is not enough and the exact words are wanted. */
+        let recap_note = recap::note_name(session_id);
+        let recap_path = recap::note_path(&self.db, session_id);
+        let recap = recap_path.as_deref().and_then(recap::read);
+        let recap_preamble = recap
+            .as_ref()
+            .map(|recap| recap::preamble(recap, &recap_note));
+
+        /* What this conversation has read only part of. Added here, while the prompt is
+        still being counted, rather than with the two notices below: those two are about the
+        conversation's own history and are written after it has been measured, and this one
+        is a fact about a document outside it that the turn should pay for honestly. A
+        database that cannot be read is not a reason to refuse a turn -- the block is then
+        simply absent, which is what shipped before it existed. */
+        let partly_read = self
+            .db
+            .partial_reads_in(session_id, MAX_PARTLY_READ)
+            .unwrap_or_default();
+        system_prompt.push_str(&partly_read_block(&partly_read));
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
-        let (history, dropped) = match self.window_tokens(&config) {
+        let window_for_budget = self.window_tokens(&config);
+        // Whether that figure came from the model's own server or is the floor AETHER1
+        // assumes for a cloud provider that does not report one -- the model is told which.
+        let window_measured = self.probed_window(&config).is_some();
+        // Kept so the model can be told the same arithmetic further down; 0 on the blind
+        // path, where `budget_block` says there was nothing to measure against instead.
+        let mut fixed_cost_tokens = 0u64;
+        let (sent, budget, blind) = match window_for_budget {
             Some(window) => {
                 let schemas = if tools_on && native_tools_for(&config) {
                     registry.schemas_json()
                 } else {
                     String::new()
                 };
-                history_within_budget(
-                    history,
-                    conversation_budget(window, &system_prompt, prompt, &schemas),
-                )
+                let budget = conversation_budget(window, &system_prompt, prompt, &schemas);
+                let recap_cost = recap_preamble
+                    .as_ref()
+                    .map(|preamble| estimate_tokens(&preamble.text))
+                    .unwrap_or(0);
+                // The recap is sent ahead of the conversation, so it is part of what this
+                // turn costs before the conversation is counted.
+                fixed_cost_tokens = fixed_cost(&system_prompt, prompt, &schemas) + recap_cost;
+                let budget = budget.saturating_sub(recap_cost);
+                (history_within_budget(history, budget), budget, false)
             }
             /* Nothing to budget against, so the rule that applied before a budget existed
-            still does: the newest few rows and no claim about why. */
+            still does: the newest few rows -- but with a count now, because saying nothing
+            was the worse half of #359's fault. The blind path is reached by the gateway, and
+            on the first turn against a local server before its probe has run.
+
+            The whole window is handed over with the count of what is not sent, rather than
+            a shortened one: `Sent::kept` is what goes to the model, and the rows in front of
+            it are what the recap fold reads. A budget of zero here says "unknown", and
+            `recap::due` reads it that way -- but a cut is a cut however it was decided, so a
+            blind turn that drops messages does start a fold. */
             None => {
-                let blind = HISTORY_ROWS_BLIND as usize;
-                let over = history.len().saturating_sub(blind);
-                (history[over..].to_vec(), 0)
+                let rows = HISTORY_ROWS_BLIND as usize;
+                let over = history.len().saturating_sub(rows);
+                (
+                    Sent {
+                        window: history,
+                        dropped: over,
+                        spent: 0,
+                    },
+                    0,
+                    true,
+                )
             }
         };
-        /* Said once a conversation, like the going-online line above it and for the same
-        reason: from the turn the window starts cutting, it is true of every turn after. */
-        let cut_trace = if dropped > 0
-            && self
-                .told_history_cut
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string())
-        {
+        /* What this turn's own window left off its front, which is the part the recap fold
+        can read and `dropped_turns_note` can name, because this turn holds those rows. */
+        let dropped_from_read = sent.dropped;
+        /* The next fold, started here and waited for nowhere. At three quarters of the
+        budget rather than at the cut, so the recap for the turn that *does* cut is already
+        on disk -- which is the whole difference between this and making the operator watch
+        a summary being written. */
+        if let Some(path) = recap_path.clone() {
+            if recap::due(sent.spent, budget, dropped_from_read) {
+                recap::start(
+                    path,
+                    session_id,
+                    &sent.window,
+                    first_index,
+                    recap::through(dropped_from_read, sent.window.len()),
+                );
+            }
+        }
+        /* The recap goes in front of the turns it summarises. */
+        let mut history = sent.kept().to_vec();
+        // Counted before the recap goes in: the model is told how many of the stored
+        // messages it has, and a summary is not one of them.
+        let messages_sent = history.len();
+        if let Some(preamble) = recap_preamble {
+            history.insert(0, preamble);
+        }
+        /* Rows older than the ceiling never reached either arm above: the read asked for
+        `HISTORY_ROWS_CEILING` and the rest were left in the table. They are as absent from
+        the turn as the ones the budget cut, so #359 counted them here -- without it, a long
+        conversation was told that four messages had been left out while forty were. Kept
+        apart from `dropped_from_read` above, which is a count of rows this turn is holding
+        and is therefore the only one the note lookup can name. */
+        let dropped = dropped_from_read
+            + stranded
+            + stored_rows.saturating_sub(HISTORY_ROWS_CEILING as usize);
+        /* Which notes hold the turns that did not fit, verbatim. Worked out once and used
+        twice: the operator is told in the trace below, and the model is told in the prompt
+        after it. */
+        let dropped_turns_in = if dropped_from_read > 0 {
+            crate::vault::dropped_turns_note(
+                &self.db,
+                &history_stamps[..dropped_from_read.min(history_stamps.len())],
+            )
+        } else {
+            None
+        };
+
+        /* What the operator is told, and it is said **every time the cut moves** rather than
+        once a conversation, or once until the count doubles.
+
+        That is a change to the rule #352 set and #359 refined, so here is the evidence for
+        it rather than an assertion. The old reasoning -- from the turn the window starts
+        cutting it is true of every turn after, so saying it again would train the operator
+        to stop reading the line -- is right about a *state* and wrong about a *loss*. Driven
+        at `48bdd10`: turns five through eight of one conversation dropped one, three, five
+        and seven messages, and only the first said anything. The number is the news, and it
+        is different every turn. #359's doubling rule was reaching for the same thing from
+        the other side -- it exists because a two-message notice must not stand in for forty
+        -- and with the line said every time there is nothing left for it to fix. (The model
+        was already told every turn, for the same reason, by #352.)
+
+        #359's two readings of *why* are kept, because they are not the same event: a window
+        that filled up, and a provider that never said how big its window is. The second is
+        the gateway and the first turn before a local probe, and the operator can act on it.
+
+        Five shapes after that, because the operator can act on a different thing in each:
+        the recap was sent and covers the cut, the recap was sent but is a fold or two behind
+        it, the recap is being written and arrives next turn, journalling is off so there
+        will never be one, or there is no local model to write one. The last two are the ones
+        they can do something about, so they are the ones that say what. The first three name
+        where the exact words are, which is #352's point and does not stop being true -- and
+        the fourth is the one case where there are no exact words to name, which is the whole
+        reason it has to be said differently. */
+        let kept_in = match &dropped_turns_in {
+            Some(notes) => format!(", kept in full in {notes}"),
+            None => String::new(),
+        };
+        /* Both halves agree with the count. "1 older messages" was in the line #359
+        replaced, and a conversation crosses the budget one message at a time, so one is the
+        count the operator sees first and most often. */
+        let s = if dropped == 1 { "" } else { "s" };
+        let went = if blind {
+            format!(
+                "{dropped} older message{s} {} not sent with this one: {} does not say how \
+                 big this model's window is, so the conversation is held to the newest \
+                 {HISTORY_ROWS_BLIND}",
+                if dropped == 1 { "was" } else { "were" },
+                config.provider.key()
+            )
+        } else {
+            format!("{dropped} older message{s} did not fit this model's window")
+        };
+        /* The conversation index of the oldest message that was sent, which is also how many
+        are missing from the front of it: the ones the forty-row ceiling never read, plus the
+        ones this turn's budget cut. What a recap has to reach to be able to claim it covers
+        the cut -- see `recap::covers_cut`. */
+        let cut_at = first_index + dropped_from_read;
+        /* How much of that the recap on disk actually reaches. Everything below branches on
+        this rather than on whether a recap exists, because a fold runs in the background and
+        the cut can move past it. */
+        let recap_reach = recap
+            .as_ref()
+            .map(|r| (recap::covers_cut(r, cut_at), r.covers));
+        let cut_trace = if dropped == 0 {
+            String::new()
+        } else if matches!(recap_reach, Some((true, _))) {
             crate::tools::protocol::trace_of(&format!(
-                "{dropped} older messages did not fit this model's window and were \
-                 not sent with this one"
+                "{went}{kept_in}. What they said was sent as `{recap_note}` in their place"
+            ))
+        } else if let Some((false, covers)) = recap_reach {
+            let behind = cut_at.saturating_sub(covers);
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. `{recap_note}` was sent in their place, and it is {behind} \
+                 message{} short of this cut -- those are in the note above and not in the \
+                 summary until the next one is written",
+                if behind == 1 { "" } else { "s" }
+            ))
+        } else if recap_path.is_none() {
+            /* Journalling is off, so there is no recap and no transcript either -- see
+            `recap::note_path`. Driving the fix for that found this line promising a summary
+            that could never arrive, on every turn of every long conversation: the branch
+            below asks whether a *model* is available and nothing asked whether a note was
+            allowed. The one thing the operator can do about it is the one thing this says. */
+            crate::tools::protocol::trace_of(&format!(
+                "{went}, and {} not kept anywhere: \"Keep a dated note of each \
+                 conversation\" is switched off, so neither the transcript nor a summary of \
+                 it is written. Switch it on and the earlier turns will be summarised into \
+                 `{recap_note}` and sent instead of left out",
+                if dropped == 1 { "it is" } else { "they are" }
+            ))
+        } else if crate::tools::support::any_local_checker().is_some() {
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. A summary of them is being written to `{recap_note}` and \
+                 will be sent from the next question on"
             ))
         } else {
-            String::new()
+            crate::tools::protocol::trace_of(&format!(
+                "{went}{kept_in}. No model is running on this machine to summarise them, and \
+                 a summary is never asked of a cloud one -- start a local server and they \
+                 will be sent as `{recap_note}` instead of left out"
+            ))
         };
         let auto_trace = format!("{auto_trace}{cut_trace}");
+
+        /* And the model is told the same thing, because the trace above is the operator's
+        line and the model never sees it. Said on **every** turn the window is cutting,
+        unlike the trace, which is said once: the operator only needs telling that this
+        conversation has started overflowing, while the model needs to know on the turn it
+        is actually asked about something it cannot see.
+
+        Appended here rather than in `per_turn` because `dropped` is not known until the
+        prompt has been assembled and measured -- that is the whole point of budgeting
+        against the finished prompt. It therefore adds a line the budget did not count;
+        `REPLY_RESERVE` holds back a quarter of the window, which absorbs one sentence
+        comfortably. It lands after the telemetry, on the part of the prompt that differs
+        every turn anyway, so it costs the attention cache nothing. */
+        if let Some(notes) = &dropped_turns_in {
+            /* What to do about it depends on whether this turn has tools. Review caught
+            this: the turn below is sent without tool definitions when they are off, and
+            there is no tool loop, so telling the model to `read_file` would be telling it
+            to do something it cannot do on this turn. That is not a harmless extra
+            sentence -- a model told it can look something up, and then unable to, answers
+            from a guess instead, which is the one failure this whole notice exists to
+            prevent. With tools off the honest instruction is the opposite: say you cannot
+            see it, and say where it is, so the operator can open the file themselves. */
+            let what_to_do = if tools_on {
+                "If the operator refers to something you cannot see, read that with \
+                 read_file rather than saying you do not recall it."
+            } else {
+                "You have no tools on this turn, so you cannot open it yourself. If the \
+                 operator refers to something you cannot see, say so plainly and tell them \
+                 which note it is in."
+            };
+            /* Whether a recap went out changes what is true of the history above, so it
+            changes this sentence. Left as it was, a turn carrying a recap would tell the
+            model its oldest messages "are not in the history above" while a summary of
+            exactly those messages sits at the front of it -- and a model told something is
+            missing goes looking for it, which is a tool round spent on a question already
+            answered one message up. */
+            let what_is_there = if matches!(recap_reach, Some((true, _))) {
+                "so its {dropped} oldest messages were replaced by the summary at the top \
+                 of the history above. The summary is a summary: it is lossy on purpose, and \
+                 every exchange is also written to the vault word for word, in {notes}."
+            } else if recap_reach.is_some() {
+                "so its {dropped} oldest messages are not in the history above. The summary \
+                 at the top of it covers the earlier ones but not the most recent of them, \
+                 so do not treat it as holding all of them. Every exchange is written to the \
+                 vault word for word, in {notes}."
+            } else {
+                "so its {dropped} oldest messages are not in the history above. They are not \
+                 lost: every exchange is written to the vault word for word, and these are \
+                 in {notes}."
+            }
+            .replace("{dropped}", &dropped.to_string())
+            .replace("{notes}", notes);
+            system_prompt.push_str(&format!(
+                "\n[EARLIER IN THIS CONVERSATION]\nThis conversation is longer than this \
+                 model's window, {what_is_there} {what_to_do} Never answer from a guess \
+                 about what was said earlier.\n"
+            ));
+        }
+        /* And last of all, what the budget actually is. After the cut notice because the
+        notice explains what already happened and this explains what is left, and after the
+        readings for the cache reason in `system_prompt`. */
+        system_prompt.push_str(&budget_block(
+            window_for_budget,
+            window_measured,
+            fixed_cost_tokens,
+            messages_sent,
+            stored_rows,
+        ));
         /* What the conversation already vouches for, for the link audit: every link the
         operator typed, and from each earlier answer only the sources it cited -- see
         `sources::vouched` for why an answer's other links are not taken on trust. */
@@ -2955,7 +3516,7 @@ impl LlmEngine {
             start.elapsed().as_secs_f64(),
             reported,
         );
-        self.record_benchmark_sample(&config, reported);
+        self.record_benchmark_sample(&config, reported, start.elapsed().as_secs_f64());
         self.absorb_provider_readings();
         self.refresh_capability(&config);
         reply
@@ -3045,6 +3606,17 @@ impl LlmEngine {
         let _ = self.db.add_message(session_id, sender, text);
     }
 
+    /// A message, with the mode it was said in. See `MemoryDb::add_message_in`.
+    pub fn add_message_in(
+        &self,
+        session_id: &str,
+        sender: &str,
+        text: &str,
+        mode: Option<crate::turn_mode::Mode>,
+    ) {
+        let _ = self.db.add_message_in(session_id, sender, text, mode);
+    }
+
     /// The companion's own model as a checker, when it is a local one -- for the checks
     /// that may only ever ask a model on this machine (`tools::support`, `moderation`).
     pub fn local_checker(&self) -> Option<crate::tools::support::Checker> {
@@ -3123,12 +3695,21 @@ impl LlmEngine {
     /// -- which is why the first reply after launch looks half as fast as every one after
     /// it. Either one alone turns the scoreboard into a ranking of measurement error.
     ///
+    /// `wall_seconds` is kept beside them and under the same guard, because it answers
+    /// the other question -- how long the operator waited -- and a board with the wait on
+    /// some rows and not others is harder to read than one with neither.
+    ///
     /// So a sample is only kept when the provider reported both. Today that means Ollama,
     /// which returns `eval_count` and `eval_duration` on the last object of its stream. A
     /// server that reports neither simply never appears on the scoreboard, and the panel
     /// says so -- an empty row is a true statement about what can be measured, and an
     /// invented one is not.
-    fn record_benchmark_sample(&self, config: &Config, reported: Option<providers::TokenUsage>) {
+    fn record_benchmark_sample(
+        &self,
+        config: &Config,
+        reported: Option<providers::TokenUsage>,
+        wall_seconds: f64,
+    ) {
         let Some(usage) = reported else { return };
         let Some(nanos) = usage.eval_nanos.filter(|nanos| *nanos > 0) else {
             return;
@@ -3141,6 +3722,7 @@ impl LlmEngine {
             &config.model_name,
             usage.completion_tokens,
             nanos as f64 / 1_000_000_000.0,
+            wall_seconds,
         );
     }
 
@@ -3173,6 +3755,73 @@ impl LlmEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The meter has to agree with the cut, or it is worse than no meter: a model told it
+    /// has room, on the turn the harness is dropping an exchange, would be reasoning from
+    /// a number the harness itself does not believe.
+    #[test]
+    fn the_budget_the_model_is_told_is_the_budget_the_harness_used() {
+        let window = 16_384u64;
+        let prompt = "a question";
+        let system = "x".repeat(20_000); // about 5,000 tokens
+        let schemas = "y".repeat(8_000); // about 2,000 tokens
+        let fixed = fixed_cost(&system, prompt, &schemas);
+        let block = budget_block(Some(window), true, fixed, 4, 5);
+
+        assert!(block.contains(&window.to_string()), "{block}");
+        assert!(block.contains(&fixed.to_string()), "{block}");
+        // The reply reserve named to the model is the one history_within_budget was held to.
+        assert!(
+            block.contains(&(window / REPLY_RESERVE).to_string()),
+            "{block}"
+        );
+        assert_eq!(
+            window - window / REPLY_RESERVE - fixed,
+            conversation_budget(window, &system, prompt, &schemas),
+            "the three figures in the block must account for the budget exactly"
+        );
+    }
+
+    /// No window is a thing to say, not a number to invent.
+    ///
+    /// A fabricated window is the worst possible content for this block: the model would
+    /// trim an answer, or decline to look something up, against a limit nobody measured.
+    #[test]
+    fn a_provider_that_reports_no_window_is_told_as_much() {
+        let block = budget_block(None, false, 0, 2, 9);
+        assert!(
+            !block.contains('0'),
+            "no figure may be stated at all: {block}"
+        );
+        assert!(block.contains("does not say how big"), "{block}");
+        assert!(block.contains("2 of the 9 messages"), "{block}");
+    }
+
+    /// A cloud provider's figure is the floor AETHER1 assumes, not the model's window, and
+    /// the model is told so rather than told its window is that small.
+    #[test]
+    fn an_assumed_window_is_called_a_budget_not_the_window() {
+        let block = budget_block(Some(16_384), false, 100, 3, 3);
+        assert!(!block.contains("context window is"), "{block}");
+        assert!(block.contains("budget of 16384 tokens"), "{block}");
+        assert!(block.contains("may be larger"), "{block}");
+        let measured = budget_block(Some(16_384), true, 100, 3, 3);
+        assert!(
+            measured.contains("context window is 16384 tokens"),
+            "{measured}"
+        );
+    }
+
+    /// One message is one message. The count a conversation crosses first is 1, and
+    /// "1 messages are" is the kind of seam an operator reads as carelessness.
+    #[test]
+    fn the_budget_block_counts_one_message_in_english() {
+        let block = budget_block(Some(8_192), true, 100, 1, 1);
+        assert!(
+            block.contains("1 of the 1 message in this conversation is"),
+            "{block}"
+        );
+    }
 
     /// A Config with only the fields these tests care about set; everything else is the
     /// cheapest valid value, because a provider decision must not depend on a persona or
@@ -3434,6 +4083,7 @@ mod tests {
     /// the heaviest part of the body to be told so again.
     #[test]
     fn a_server_that_refused_the_tool_field_is_not_asked_again() {
+        let _facts = providers::local_facts_guard();
         // Nothing is listening, so `/api/show` cannot answer and the unknown default
         // applies -- which is the case worth pinning: unknown means yes until a refusal
         // is on record, and then it means no.
@@ -3892,11 +4542,11 @@ mod tests {
 
         engine
             .db
-            .record_benchmark("Ollama", "llama3.1:8b", 300, 10.0)
+            .record_benchmark("Ollama", "llama3.1:8b", 300, 10.0, 11.0)
             .unwrap();
         engine
             .db
-            .record_benchmark("Ollama", "mistral:latest", 300, 20.0)
+            .record_benchmark("Ollama", "mistral:latest", 300, 20.0, 21.0)
             .unwrap();
 
         let board = engine.usage_snapshot().benchmarks;
@@ -4298,6 +4948,44 @@ mod tests {
         );
     }
 
+    /// The name was picked for its nicknames, so being told "Good evening Rori" and
+    /// answering "I'm Aurora, not Rori" is the one reply it must never give. The prompt
+    /// carries the rule generically -- phrased around whatever name is configured -- so an
+    /// operator who renames the companion gets the same courtesy without a list of
+    /// diminutives having to exist anywhere.
+    #[test]
+    fn the_prompt_tells_the_companion_to_answer_to_a_nickname() {
+        let _guard = env_guard();
+        let engine = temp_engine("nicknames");
+
+        let config = engine.load_config();
+        let prompt = engine.system_prompt(&config);
+        assert!(
+            prompt.contains("nickname")
+                && prompt.contains("Never correct the operator about your name"),
+            "the default name must answer to its nicknames: {prompt}"
+        );
+
+        // A name of the operator's own: the same instruction, around their name, and no
+        // Aurora-shaped list smuggled in behind it.
+        let _ = engine
+            .db
+            .set_setting("agent_name", &serde_json::Value::String("Zephyr".into()));
+        let config = engine.load_config();
+        assert_eq!(config.agent_name, "Zephyr", "a chosen name is never moved");
+        let prompt = engine.system_prompt(&config);
+        assert!(
+            prompt.contains("near-miss spelling of Zephyr"),
+            "the rule must be phrased around the configured name: {prompt}"
+        );
+        for family in ["Aurora", "Rory", "Rori", "Auro", "Rora", "Aura"] {
+            assert!(
+                !prompt.contains(family),
+                "{family} is hardcoded into the prompt of a companion called Zephyr: {prompt}"
+            );
+        }
+    }
+
     #[test]
     fn the_vault_is_what_primes_the_prompt() {
         let _guard = env_guard();
@@ -4305,6 +4993,8 @@ mod tests {
         crate::vault::ensure(engine.db()).unwrap();
         let profile = crate::vault::vault_path(engine.db()).join("profile.md");
         std::fs::write(&profile, "# Profile\n\nThe operator prefers helix.\n").unwrap();
+        // Written by hand, an edit from outside the app: the operator keeps it, which seals it.
+        crate::vault::seal::accept(engine.db(), "profile.md").unwrap();
 
         let config = engine.load_config();
         let prompt = engine.system_prompt(&config);
@@ -4646,7 +5336,11 @@ mod tests {
         let stored = engine.db.get_messages("s", 8).unwrap();
         assert_eq!(stored.len(), 3, "all three rows are in the table");
 
-        let history = without_trailing_user_turn(stored);
+        let (history, popped) = without_trailing_user_turn(stored);
+        assert_eq!(
+            popped, 1,
+            "the question about to be asked, and nothing else"
+        );
         let shape: Vec<&str> = history.iter().map(|m| m.sender.as_str()).collect();
         assert_eq!(
             shape,
@@ -4672,13 +5366,14 @@ mod tests {
                 sender: if i % 2 == 0 { "user" } else { "a1" }.to_string(),
                 text: format!("turn {i}, which is a short line of about twenty tokens or so"),
                 timestamp: String::new(),
+                mode: None,
             })
             .collect();
         // 16,384 less a quarter for the reply, less a generous 8,000 for prompt and tools.
-        let (kept, dropped) = history_within_budget(rows, 16_384 - 4_096 - 8_000);
-        assert_eq!(dropped, 0, "every row fits, so none is dropped");
+        let sent = history_within_budget(rows, 16_384 - 4_096 - 8_000);
+        assert_eq!(sent.dropped, 0, "every row fits, so none is dropped");
         assert_eq!(
-            kept.len(),
+            sent.kept().len(),
             20,
             "and all twenty are sent, not the first eight"
         );
@@ -4693,17 +5388,24 @@ mod tests {
                 sender: "user".to_string(),
                 text: "x".repeat(400), // 100 tokens at four characters each
                 timestamp: i.to_string(),
+                mode: None,
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 250);
-        assert_eq!(kept.len(), 2, "two of 100 tokens fit in 250");
-        assert_eq!(dropped, 8);
+        let sent = history_within_budget(rows, 250);
+        assert_eq!(sent.kept().len(), 2, "two of 100 tokens fit in 250");
+        assert_eq!(sent.dropped, 8);
         assert_eq!(
-            kept.iter()
+            sent.kept()
+                .iter()
                 .map(|m| m.timestamp.as_str())
                 .collect::<Vec<_>>(),
             ["8", "9"],
             "the newest two, in the order they were said"
+        );
+        assert_eq!(
+            sent.window.len(),
+            10,
+            "and the whole window is kept, so the recap fold can read what was dropped"
         );
     }
 
@@ -4717,11 +5419,12 @@ mod tests {
                 sender: "user".to_string(),
                 text: "x".repeat(4_000),
                 timestamp: String::new(),
+                mode: None,
             })
             .collect();
-        let (kept, dropped) = history_within_budget(rows, 0);
-        assert_eq!(kept.len(), HISTORY_ROWS_FLOOR);
-        assert_eq!(dropped, 4);
+        let sent = history_within_budget(rows, 0);
+        assert_eq!(sent.kept().len(), HISTORY_ROWS_FLOOR);
+        assert_eq!(sent.dropped, 4);
     }
 
     /// The text protocol writes the catalogue into the system prompt, so charging the
@@ -4767,9 +5470,9 @@ mod tests {
 
     #[test]
     fn an_empty_history_drops_nothing() {
-        let (kept, dropped) = history_within_budget(Vec::new(), 1_000);
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 0);
+        let sent = history_within_budget(Vec::new(), 1_000);
+        assert!(sent.kept().is_empty());
+        assert_eq!(sent.dropped, 0);
     }
 
     /// A turn whose generation failed leaves a user row with no reply after it. That is the
@@ -4781,8 +5484,12 @@ mod tests {
         engine.add_message("s", "user", "one that died");
         engine.add_message("s", "user", "and the one just asked");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert!(history.is_empty());
+        assert_eq!(
+            popped, 2,
+            "both came off, and the one that died is a message the turn has to own up to"
+        );
     }
 
     /// Nothing is trimmed from a history that ends the way most do, with the last reply.
@@ -4792,7 +5499,8 @@ mod tests {
         engine.add_message("s", "user", "a question");
         engine.add_message("s", "a1", "an answer");
 
-        let history = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
+        let (history, popped) = without_trailing_user_turn(engine.db.get_messages("s", 8).unwrap());
         assert_eq!(history.len(), 2);
+        assert_eq!(popped, 0);
     }
 }

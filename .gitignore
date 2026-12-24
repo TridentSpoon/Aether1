@@ -1,5 +1,11 @@
 # Runtime data — machine-specific, may contain API keys pasted into Settings
 backend/aether1_memory.db
+backend/vault-seal/
+# A member's or the household's vault, made beside the database when somebody other than
+# the owner speaks (`crate::spaces`). Somebody's notes, like the owner's own vault, and
+# running the app from the checkout puts them here.
+backend/members/
+backend/household/
 backend/audio_cache/
 backend/engine/
 backend/serve_token.hash
@@ -37,3 +43,9 @@ backend/serve_local_open.html
 /graft/
 # and the .ignore graft writes beside it, which re-admits that cache to ripgrep.
 /.ignore
+backend/vault-seal/
+# A member's or the household's vault, made beside the database when somebody other than
+# the owner speaks (`crate::spaces`). Somebody's notes, like the owner's own vault, and
+# running the app from the checkout puts them here.
+backend/members/
+backend/household/

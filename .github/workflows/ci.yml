@@ -435,6 +435,14 @@ jobs:
       - name: Check the content security policy still holds
         run: ./scripts/check_csp.sh
 
+      # The soundtrack must never reach the network, and that is a property of the six
+      # scores rather than of the player: a synthesiser note is made out of nothing, a
+      # sampled one has to be fetched. `sound("bd")` is the obvious way to write a kick
+      # drum in that language and it is a sampled one, so this is a mistake that looks
+      # like no mistake in a diff.
+      - name: Check no mode's music needs a downloaded sound
+        run: ./scripts/check_soundtrack_offline.sh
+
       # A window label that matches nothing in capabilities/default.json gets no core API,
       # and the page says so only when a human opens it: the AETHER CODE board drew
       # correctly and answered every question with "plugin:event:listen not allowed by ACL".
@@ -467,3 +475,18 @@ jobs:
       # which is how the live chat socket first leaked: its ticket remembered nobody.
       - name: Check every conversation and note route opens the caller's space
         run: ./scripts/check_member_spaces.sh
+
+      # A secret is only kept off the wire if something knows it is one. secrets.rs files a
+      # secret under whatever name it is given -- a plain settings row on a machine with no
+      # credential store -- so the reader that answers the page, --serve and every paired
+      # device has to ask one declaration rather than guess from the shape of a name.
+      - name: Check every stored secret's name is declared
+        run: ./scripts/check_secret_names.sh
+
+      # A document read in part has to stay a document read in part. The marker that says so
+      # is written by tools::partial_line and found again in action_log by
+      # MemoryDb::partial_reads_in, which is a string agreement across two files: a tool that
+      # truncates and writes its own sentence instead is invisible to the reader, and the
+      # conversation goes quietly back to characterising documents it read a third of.
+      - name: Check the partial-read marker has one writer and one reader
+        run: ./scripts/check_partial_marker.sh

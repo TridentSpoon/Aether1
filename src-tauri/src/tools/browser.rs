@@ -189,9 +189,9 @@ impl Tool for Browser {
         false
     }
 
-    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> bool {
+    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> Option<&'static str> {
         let Ok(action) = parse(args) else {
-            return false;
+            return None;
         };
         let owners_turn = crate::spaces::current() == crate::spaces::Space::Owner;
         runs_without_asking(
@@ -199,6 +199,7 @@ impl Tool for Browser {
             &browser::allowed_sites(ctx.db),
             owners_turn,
         )
+        .then_some("allowed site")
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {

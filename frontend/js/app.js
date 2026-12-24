@@ -102,6 +102,36 @@ function apiFetch(path, options) {
         });
 }
 
+/* The same request, read as the JSON it answered with -- and a refusal is not that.
+ *
+ * `apiFetch` hands back the response whatever its status, which is right for the callers that
+ * want to read a failure themselves. Everywhere else was written `(await apiFetch(path)).json()`,
+ * and that is the bug: a refused request answers with a JSON body of its own --
+ * `{"error": "pairing required", "hint": ...}` is what an unpaired device gets -- so the object
+ * is truthy, reaches the page as though it were data, and the first reader of a field it has
+ * not got throws. Driven on a browser whose token is not accepted: every request 401s and the
+ * page raises two uncaught TypeErrors (`data.current.provider`, `codeTasks.find`) instead of
+ * showing that it is not paired. A device can be unpaired at any time, so that is a real
+ * screen, not a setup-only one.
+ *
+ * So anything but a 2xx throws, carrying what the server said. Every caller of this was
+ * already inside a `try` with somewhere sensible to land, because a network failure could
+ * always happen here -- a refusal is the same kind of event and now behaves like one. */
+async function apiJson(path, options) {
+    const response = await apiFetch(path, options);
+    if (response.ok) return await response.json();
+    const said = await response.text().catch(() => '');
+    let why = said;
+    try {
+        const parsed = JSON.parse(said);
+        why = parsed.error || parsed.detail || said;
+    } catch (e) {
+        /* Not JSON, so the body as it stands is the best thing to carry. */
+    }
+    why = String(why || '').trim().slice(0, 300);
+    throw new Error(`${path} was refused (${response.status})${why ? `: ${why}` : ''}`);
+}
+
 /* A clip the server synthesized, as something an `<audio>` element can play.
  *
  * The server hands back a path under `/api/audio`, which is behind the token like every other
@@ -1261,7 +1291,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (voicePickerLists) return voicePickerLists;
         const data = IS_TAURI
             ? await tauriInvoke('voice_pickers_rust')
-            : await (await apiFetch('/api/voice/pickers')).json();
+            : await apiJson('/api/voice/pickers');
         voicePickerLists = data;
         return voicePickerLists;
     }
@@ -2343,6 +2373,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.loaded) renderHubChips();
 
         const cpuPct = data.cpu ? data.cpu.total_percent : 0;
+        /* The soundtrack's intensity is this machine's load. Every other app that embeds a
+           music engine has to invent that number out of its own state; this one is already
+           reading it for the meter two lines down. */
+        window.Aether1Soundtrack?.setLoad(cpuPct);
         setChinStat(elCpuCell, elCpuVal, elCpuMeter, `${cpuPct}%`, cpuPct, loadLevel(cpuPct),
             `Processor load: ${cpuPct}%`);
 
@@ -2477,9 +2511,17 @@ document.addEventListener('DOMContentLoaded', () => {
         updateCostView(tokens);
     }
 
-    /* The scoreboard: every model this machine has been timed running, fastest first.
+    /* The scoreboard: every model this machine has been timed running, quickest to
+       answer first.
        Rebuilt from the snapshot on each tick rather than diffed, because it is at most a
-       handful of rows and a diff would be more code than the thing it saves. */
+       handful of rows and a diff would be more code than the thing it saves.
+
+       The bar is the wait, not the rate. Those disagree, and when they do the rate is the
+       misleading one: a model generating at 116 tok/s that writes two thousand tokens of
+       reasoning before answering takes seventeen seconds, and one generating at 43 that
+       writes twenty-five takes one. A board ordered by rate put the first on top with a
+       bar four times longer and the caption "Higher is faster". The rate is still here --
+       it is a true reading of the card -- but it is on the row, not the ranking. */
     function updateSpeedView(tokens) {
         const board = document.getElementById('speed-board');
         const current = document.getElementById('speed-current');
@@ -2502,11 +2544,16 @@ document.addEventListener('DOMContentLoaded', () => {
         /* Bars are scaled against the fastest model on the board, not against a fixed
            ceiling. The question is which of these is quicker than which, and a fixed scale
            answers that worse the further the machine is from whatever number was picked. */
+        const timed = rows.filter(row => row.average_wall_secs != null);
+        const longest = timed.reduce((max, row) => Math.max(max, row.average_wall_secs), 0);
         const fastest = rows.reduce((max, row) => Math.max(max, row.average_tps || 0), 0);
         rows.forEach(row => {
             const line = document.createElement('div');
             line.className = 'speed-row';
-            line.title = `${row.samples} ${row.samples === 1 ? 'reply' : 'replies'} measured · best ${row.best_tps} tok/s · last used ${row.last_used}`;
+            line.title = `${row.samples} ${row.samples === 1 ? 'reply' : 'replies'} measured`
+                + ` · ${row.average_tps} tok/s average, best ${row.best_tps}`
+                + ` · ${Math.round(row.tokens_per_reply).toLocaleString()} tokens a reply`
+                + ` · last used ${row.last_used}`;
 
             const name = document.createElement('span');
             name.className = 'speed-row-name';
@@ -2517,13 +2564,20 @@ document.addEventListener('DOMContentLoaded', () => {
             track.className = 'speed-row-track';
             const fill = document.createElement('span');
             fill.className = 'speed-row-fill';
-            fill.style.width = `${fastest > 0 ? Math.max(4, (row.average_tps / fastest) * 100) : 0}%`;
+            /* Longest wait fills the track. A model with no wall clock recorded -- every
+               row written before the column existed -- draws nothing rather than a bar
+               derived from a figure that was never taken. */
+            fill.style.width = row.average_wall_secs != null && longest > 0
+                ? `${Math.max(4, (row.average_wall_secs / longest) * 100)}%`
+                : '0%';
             if (tokens.model && row.model === tokens.model) fill.classList.add('speed-row-fill-current');
             track.appendChild(fill);
 
             const value = document.createElement('span');
             value.className = 'speed-row-value';
-            value.textContent = `${row.average_tps}`;
+            value.textContent = row.average_wall_secs != null
+                ? `${row.average_wall_secs.toFixed(1)}s`
+                : `${row.average_tps} tok/s`;
 
             line.append(name, track, value);
             board.appendChild(line);
@@ -2532,7 +2586,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (note) {
             if (rows.length) {
                 const total = rows.reduce((sum, row) => sum + row.samples, 0);
-                let text = `Tokens per second, averaged over ${total} ${total === 1 ? 'reply' : 'replies'} the model timed itself. Higher is faster.`;
+                let text = timed.length
+                    ? `Seconds from your question to a finished answer, averaged over ${total} ${total === 1 ? 'reply' : 'replies'}. Shorter is better — hover a row for its rate and how many tokens it spends a reply.`
+                    : `Tokens per second, averaged over ${total} ${total === 1 ? 'reply' : 'replies'} the model timed itself. No reply has had its wait recorded yet.`;
                 /* The board is a record of this machine, so it keeps showing models measured
                    earlier even once the configured model has changed. Without this clause a
                    cloud model would sit above a board of local ones with nothing saying why
@@ -2776,7 +2832,23 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number.isNaN(when.getTime()) ? null : when;
     }
 
-    function appendMessage(sender, text, audioUrl = null, stamp = null) {
+    /* The mark beside a turn in a shared transcript: CHAT or CODE.
+
+       Drawn only when the stored turn says so. A turn written before a transcript could
+       hold both has no tag, and marking it anyway would be a label nobody recorded -- see
+       src-tauri/src/turn_mode.rs, which reads the column the same way. */
+    function modeMark(mode) {
+        if (mode !== 'chat' && mode !== 'code') return null;
+        const mark = document.createElement('span');
+        mark.className = 'turn-mark';
+        mark.textContent = mode === 'chat' ? 'Chat' : 'Code';
+        mark.title = mode === 'chat'
+            ? 'Said in Chat, in this piece of work'
+            : 'Said in AETHER CODE';
+        return mark;
+    }
+
+    function appendMessage(sender, text, audioUrl = null, stamp = null, mode = null) {
         const msgDiv = document.createElement('div');
         const isUser = sender === 'user';
         msgDiv.className = `p-3 rounded my-2 text-sm leading-relaxed ${isUser ? 'msg-user self-end ml-8' : 'msg-agent self-start mr-8'}`;
@@ -2785,9 +2857,21 @@ document.addEventListener('DOMContentLoaded', () => {
         headerDiv.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         
         const senderSpan = document.createElement('span');
-        const label = isUser ? '👤 <strong>OPERATOR</strong>' : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`;
+        /* Who said it. In an ordinary conversation that is the companion, and in a piece of
+           work it is whichever of the two answered: a turn said in Code was written by the
+           coding model, and signing it with the companion's name here would be the same
+           misattribution the Code panel used to make in the other direction -- found by
+           driving this, where every Code turn came back signed AURORA. */
+        const saidInCode = mode === 'code';
+        const label = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInCode
+                ? '⌨ <strong>AETHER CODE</strong>'
+                : `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`);
         senderSpan.innerHTML = label;
         headerDiv.appendChild(senderSpan);
+        const mark = modeMark(mode);
+        if (mark) senderSpan.appendChild(mark);
 
         const timeSpan = document.createElement('span');
         /* The time the message was *sent*, not the time this node was built. Restoring a
@@ -3348,7 +3432,151 @@ document.addEventListener('DOMContentLoaded', () => {
         return resp.status === 204 ? null : resp.json();
     }
 
+    /* A question the companion cannot answer for herself. It is a proposal underneath -- it
+       survives a restart, expires, and is answered by a route that checks who is asking --
+       but it asks for words, not permission, so it does not wear the approval card: no
+       "stop asking", no approver gate. Whoever's conversation it is answers it, and the
+       answer goes back to the model the way an approved action's result does.
+
+       With options the answer is a tap on one of them; without, a line of text. A reply the
+       backend refuses saves nothing and leaves the card answerable. */
+    function renderQuestionCard(action) {
+        const args = action.args || {};
+        const options = Array.isArray(args.options) ? args.options : [];
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/50 bg-cyan-950/20';
+        card.dataset.actionId = action.id;
+        card.dataset.question = 'true';
+
+        const header = document.createElement('div');
+        header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/30 text-xs font-mono text-cyan-300';
+        header.innerHTML = `<span>\u2753 <strong>ASKING YOU</strong></span><span>${new Date().toLocaleTimeString()}</span>`;
+        card.appendChild(header);
+
+        const question = document.createElement('div');
+        question.className = 'text-cyan-100 text-sm my-2 break-words';
+        question.textContent = args.question || action.preview || '';
+        card.appendChild(question);
+
+        const status = document.createElement('div');
+        status.className = 'text-xs font-mono text-slate-400 mt-2';
+        const controls = document.createElement('div');
+        controls.className = 'flex flex-wrap gap-2 mt-2';
+        const all = [];
+
+        const settle = (text, tone) => {
+            all.forEach((el) => { el.disabled = true; });
+            controls.classList.add('hidden');
+            status.textContent = text;
+            status.className = `text-xs font-mono mt-2 ${tone || 'text-slate-400'}`;
+        };
+
+        const send = async (text) => {
+            const typed = (text || '').trim();
+            if (!typed) return;
+            all.forEach((el) => { el.disabled = true; });
+            status.textContent = 'Sending\u2026';
+            try {
+                const data = IS_TAURI
+                    ? await tauriInvoke('answer_question_rust', { id: action.id, answer: typed })
+                    : await toolsApi(`/api/actions/${action.id}/answer`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ answer: typed })
+                    });
+                const elsewhere = data && data.session_id && data.session_id !== currentSessionId;
+                settle(`\u2714 You answered: ${typed}${elsewhere ? ' \u2014 Aurora\u2019s reply goes to that conversation' : ''}`, 'text-emerald-300');
+                if (data && data.session_id) await resumeAfterAction(action.id, { quiet: elsewhere });
+            } catch (e) {
+                // Refused answers save nothing, so the question is still there to answer.
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+
+        if (options.length) {
+            options.forEach((option) => {
+                const btn = document.createElement('button');
+                btn.className = 'text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+                btn.textContent = String(option);
+                btn.onclick = () => send(String(option));
+                controls.appendChild(btn);
+                all.push(btn);
+            });
+        } else {
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.maxLength = 500;
+            input.placeholder = 'Type your answer';
+            input.className = 'flex-1 min-w-[12rem] text-xs font-mono bg-slate-900 border border-cyan-500/40 text-cyan-100 px-2 py-1 rounded';
+            const sendBtn = document.createElement('button');
+            sendBtn.className = 'text-xs font-mono border border-emerald-500/50 text-emerald-300 px-3 py-1 rounded bg-emerald-950/40 hover:bg-emerald-900/40 cursor-pointer';
+            sendBtn.textContent = '\u2714 Answer';
+            sendBtn.onclick = () => send(input.value);
+            input.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') { ev.preventDefault(); send(input.value); }
+            });
+            controls.appendChild(input);
+            controls.appendChild(sendBtn);
+            all.push(input, sendBtn);
+        }
+
+        const skip = document.createElement('button');
+        skip.className = 'text-xs font-mono border border-slate-500/50 text-slate-300 px-3 py-1 rounded bg-slate-900/40 hover:bg-slate-800/40 cursor-pointer';
+        skip.textContent = 'Skip';
+        skip.onclick = async () => {
+            all.forEach((el) => { el.disabled = true; });
+            try {
+                if (IS_TAURI) await tauriInvoke('reject_action_rust', { id: action.id });
+                else await toolsApi(`/api/actions/${action.id}/reject`, { method: 'POST' });
+                settle('Skipped', 'text-slate-400');
+            } catch (e) {
+                all.forEach((el) => { el.disabled = false; });
+                status.textContent = `\u2716 ${e.message || e}`;
+                status.className = 'text-xs font-mono mt-2 text-red-400';
+            }
+        };
+        controls.appendChild(skip);
+        all.push(skip);
+
+        card.appendChild(controls);
+        card.appendChild(status);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+        voiceEngine.playSFX('alert');
+        return card;
+    }
+
+    /* Why a tool that refuses "stop asking" refuses it, in its own words.
+       Served by /api/tools from the classification packet in src/tools/packet.rs, which is
+       checked against the registry on every build -- so the sentence on the card cannot
+       drift from what the tool actually is. It used to be written here, and it was wrong
+       for every such tool but one: `install_update`, `self_repair`, `browser` and
+       `add_connector` are all asked about every time, and the card told the operator that
+       "approving it once would approve every command", which is true of `run_command`
+       alone. A hand-written sentence about a list of tools goes stale the moment the list
+       does, which is the same fault the packet exists to end. */
+    const toolReasons = new Map();
+
+    async function loadToolReasons() {
+        if (toolReasons.size) return;
+        try {
+            const catalog = IS_TAURI
+                ? await tauriInvoke('get_tools_rust')
+                : await toolsApi('/api/tools');
+            for (const entry of (catalog && catalog.classification) || []) {
+                if (entry && entry.tool && entry.why) toolReasons.set(entry.tool, entry.why);
+            }
+        } catch (e) {
+            /* The card falls back to its own wording rather than waiting on a request: a
+               missing sentence is a worse card, an unanswered one is no card at all. */
+            console.warn('[AETHER1] could not load why a tool is asked about:', e);
+        }
+    }
+
     function renderApprovalCard(action) {
+        if (action.tool === 'ask_operator') return renderQuestionCard(action);
         const card = document.createElement('div');
         card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-amber-500/50 bg-amber-950/20';
         card.dataset.actionId = action.id;
@@ -3407,7 +3635,44 @@ document.addEventListener('DOMContentLoaded', () => {
                    ticked at all. The tick that exists is per tool, in Settings. */
                 : action.tool === 'use_connector'
                     ? 'Approving this runs one tool of one connector, once. To stop being asked about this tool, tick it under Connectors in Settings — which allows that tool alone.'
-                    : `${action.tool} is asked about every time — approving it once would approve every command.`;
+                    /* The tool's own reason where there is one, and only the bare fact
+                       where there is not -- never another tool's reason. */
+                    : toolReasons.has(action.tool)
+                        ? `${action.tool} is asked about every time. ${toolReasons.get(action.tool)}`
+                        : `${action.tool} is asked about every time.`;
+        }
+
+        /* The other half of "stop asking": a tool whose answer must come from someone at
+           this machine, not from anything holding its key. Offered only in the desktop
+           window, because switching it on is itself something only a press may do and a
+           checkbox that the backend would refuse is worse than no checkbox. Shown ticked
+           when the mark is already set, so the same box is how it comes off again. */
+        const pressOnly = Array.isArray(studio.settings?.tool_press_only)
+            && studio.settings.tool_press_only.includes(action.tool);
+        let pressBox = null;
+        const press = document.createElement('label');
+        if (IS_TAURI && action.mutating) {
+            press.className = 'flex items-center gap-2 text-[10px] font-mono text-slate-400 mt-1 cursor-pointer';
+            pressBox = document.createElement('input');
+            pressBox.type = 'checkbox';
+            pressBox.className = 'rounded bg-slate-900 border-sky-500 text-sky-400 focus:ring-0';
+            pressBox.checked = pressOnly;
+            press.appendChild(pressBox);
+            press.appendChild(document.createTextNode(
+                `Only let ${action.tool} be approved here, at this machine`
+            ));
+            /* The two say opposite things — one asks for a person every time, the other
+               for nobody ever — and Rust refuses the pair. Shown as mutually exclusive
+               rather than letting the save fail, because a box that ticks and then errors
+               is a worse answer than a box that will not tick. */
+            pressBox.addEventListener('change', () => {
+                if (pressBox.checked && alwaysBox.checked) alwaysBox.checked = false;
+                alwaysBox.disabled = pressBox.checked;
+            });
+            alwaysBox.addEventListener('change', () => {
+                if (alwaysBox.checked && pressBox.checked) pressBox.checked = false;
+                pressBox.disabled = alwaysBox.checked;
+            });
         }
 
         const buttons = document.createElement('div');
@@ -3424,18 +3689,33 @@ document.addEventListener('DOMContentLoaded', () => {
         const settle = (text, tone) => {
             buttons.remove();
             always.remove();
+            press.remove();
             status.className = `text-xs font-mono mt-2 ${tone}`;
             status.textContent = text;
         };
 
-        approveBtn.onclick = async () => {
+        /* `event.isTrusted` is false for a click a script synthesised, and that is the one
+           thing this page knows that Rust cannot: over HTTP every caller looks the same,
+           and on loopback they are all recorded as the owner. Sent only on the Tauri path
+           because the HTTP path is `api` whatever this page believes — see
+           `tools::consent::Approval`. It is not a lock against a script already in the
+           page; it separates a finger from a program, which is what the log was getting
+           wrong. */
+        approveBtn.onclick = async (event) => {
+            const trusted = event?.isTrusted === true;
             approveBtn.disabled = true;
             rejectBtn.disabled = true;
             status.textContent = 'Running…';
             try {
+                // Press-only first: Rust clears any always-allow row when the mark goes
+                // on, so doing it the other way round would write a setting and then
+                // take it away again in the same click.
+                if (pressBox && pressBox.checked !== pressOnly) {
+                    await setPressOnly(action.tool, pressBox.checked, trusted);
+                }
                 if (alwaysAllowable && alwaysBox.checked) await setAlwaysAllowed(action.tool, true);
                 const data = IS_TAURI
-                    ? await tauriInvoke('approve_action_rust', { id: action.id })
+                    ? await tauriInvoke('approve_action_rust', { id: action.id, trusted })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
                 /* Asked for in another household member's conversation. The tool ran in
                    their space and the answer went back into their conversation, which is
@@ -3509,6 +3789,7 @@ document.addEventListener('DOMContentLoaded', () => {
         card.appendChild(buttons);
         card.appendChild(notAllowed);
         card.appendChild(always);
+        if (pressBox) card.appendChild(press);
         card.appendChild(status);
         chatContainer.appendChild(card);
         chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -3520,6 +3801,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // The record of what the companion has done, and the only place an action can be
     // taken back. Undo is offered exactly where it exists: a tool that recorded no way
     // back says so rather than showing a button that fails.
+
+    /* How an action's go-ahead reached the machine — `tools::consent::Approval`. A press
+       is the only one that says a person was at the keyboard, so it is the only one drawn
+       in a colour that reads as reassuring; the rest are stated plainly rather than
+       flagged, because none of them is wrong on its own. An unknown value draws nothing,
+       which is also what a row written before the column does. */
+    const ACTION_ROUTES = {
+        pressed: { text: '· pressed here', tone: 'text-emerald-400/70' },
+        window: { text: '· from the window, not a press', tone: 'text-amber-400/70' },
+        api: { text: '· over the API', tone: 'text-sky-400/70' },
+        rule: { text: '· by a standing rule', tone: 'text-slate-500' }
+    };
 
     const ACTION_TONES = {
         executed: 'text-emerald-300 border-emerald-500/30',
@@ -3539,8 +3832,16 @@ document.addEventListener('DOMContentLoaded', () => {
         // refuses an unknown name before anything is written down. Escaped anyway: that
         // is a property of a different file, and this row is the one place a name the
         // model chose would become markup if it ever stopped holding.
+        /* Who, and then how. `approved_by` alone said "Operator" for an answer that came
+           from a program holding this machine's key, because on loopback the caller *is*
+           the owner -- so the log read as if a person had been there. The second half is
+           the door the answer came through, and a row from before the column simply has
+           none rather than being guessed at. */
+        const via = ACTION_ROUTES[action.approved_via];
         head.innerHTML = `<span><strong>${escapeHtml(action.tool)}</strong> — ${escapeHtml(action.status)}${
             action.approved_by ? ` <span class="text-slate-500">(${escapeHtml(action.approved_by)})</span>` : ''
+        }${
+            via ? ` <span class="${via.tone}">${escapeHtml(via.text)}</span>` : ''
         }</span><span class="text-slate-500">${escapeHtml(action.timestamp)}</span>`;
         row.appendChild(head);
 
@@ -3671,7 +3972,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('persona_access_rust')
-                : await (await apiFetch('/api/persona/access')).json();
+                : await apiJson('/api/persona/access');
             box.value = (data.extra_roots || []).join(', ');
             if (who) who.textContent = (data.speciality || 'it').toUpperCase();
             const note = document.getElementById('persona-roots-note');
@@ -3695,11 +3996,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('set_persona_access_rust', { paths })
-                : await (await apiFetch('/api/persona/access', {
+                : await apiJson('/api/persona/access', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ paths })
-                })).json();
+                });
             box.value = (data.accepted || []).join(', ');
             return data;
         } catch (e) {
@@ -3717,10 +4018,32 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    /// Marks a tool as answerable only at this machine, or clears the mark. Rust refuses
+    /// to switch it *on* from anywhere but a press, so `trusted` is carried through rather
+    /// than assumed; the HTTP path can only ever clear it.
+    async function setPressOnly(tool, required, trusted) {
+        const stored = studio.settings || {};
+        const list = (Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [])
+            .filter((t) => t !== tool);
+        if (required) list.push(tool);
+        if (IS_TAURI) await tauriInvoke('set_press_only_rust', { tool, required, trusted });
+        else {
+            await toolsApi('/api/tools/press-only', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool, required })
+            });
+        }
+        // Kept in step here rather than by refetching: the next card drawn reads this, and
+        // a box that came back unticked after a successful save reads as a failed save.
+        if (studio.settings) studio.settings.tool_press_only = list.sort();
+    }
+
     /// Draws a card for anything still waiting that isn't already on screen. Called after
     /// each turn and on load, because a proposal outlives the conversation that made it.
     async function refreshPendingApprovals() {
         try {
+            await loadToolReasons();
             const pending = IS_TAURI
                 ? await tauriInvoke('pending_actions_rust')
                 : await toolsApi('/api/actions/pending');
@@ -3754,6 +4077,12 @@ document.addEventListener('DOMContentLoaded', () => {
     /// Resolves with the authoritative final reply -- the deltas are for display, the
     /// return value is what gets rendered as final text.
     async function streamChat(text, sessionId, onDelta, onHandover, media = [], onReasoning = () => {}) {
+        /* Where this turn goes. `null` is an ordinary conversation; a task id is the piece
+           of work the strip over the conversation says Chat is open on, and the backend
+           derives the transcript from it (commands::chat_task). Read here rather than
+           passed down from the send handler so there is one answer, read at the moment the
+           turn leaves. */
+        const codeTask = chatWorkTask();
         if (IS_TAURI) {
             const streamId = `s${Date.now()}${Math.random().toString(16).slice(2)}`;
             const unlisten = await window.__TAURI__.event.listen('chat-delta', (event) => {
@@ -3776,7 +4105,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             try {
                 return await tauriInvoke('generate_response_streaming_rust', {
-                    prompt: text, sessionId, streamId, media
+                    prompt: text, sessionId, streamId, media, codeTask
                 });
             } finally {
                 unlisten();
@@ -3792,7 +4121,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const wsBase = (API_BASE || window.location.origin).replace(/^http/, 'ws');
             const socket = new WebSocket(`${wsBase}/ws/chat`, chatProtocols);
             socket.onopen = () => socket.send(JSON.stringify({
-                message: text, session_id: sessionId, generate_voice: false, media
+                message: text, session_id: sessionId, generate_voice: false, media,
+                code_task: codeTask
             }));
             socket.onmessage = (event) => {
                 let data;
@@ -3815,12 +4145,16 @@ document.addEventListener('DOMContentLoaded', () => {
     /// operator has just watched the tool run and knows what is happening. It speaks the
     /// finished reply rather than chunking it as it arrives -- a resumed answer is short,
     /// and the chunked speech chain is the send path's complication, not this one's.
-    async function resumeAfterAction(actionId) {
-        const replyDiv = appendMessage(currentAgentName, '');
-        answerBegan();
+    async function resumeAfterAction(actionId, opts = {}) {
+        // `opts.quiet`: the action belongs to a conversation that is not the one on screen.
+        // The backend still resumes it and stores the reply in its own session; drawing it
+        // here would put the answer under the wrong conversation's history.
+        const quiet = !!opts.quiet;
+        const replyDiv = quiet ? null : appendMessage(currentAgentName, '');
+        if (!quiet) answerBegan();
         let rendered = '';
         const onDelta = (delta) => {
-            if (!delta) return;
+            if (!delta || quiet) return;
             rendered += delta;
             paintReply(replyDiv, rendered);
             answerProgressed(rendered);
@@ -3835,28 +4169,37 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (event.payload && event.payload.stream_id === streamId) onDelta(event.payload.delta);
                 });
                 const unlistenReasoning = await window.__TAURI__.event.listen('chat-reasoning', (event) => {
-                    if (event.payload && event.payload.stream_id === streamId) {
+                    if (!quiet && event.payload && event.payload.stream_id === streamId) {
                         appendReasoning(replyDiv, event.payload.delta);
                     }
                 });
                 try {
-                    data = await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
+                    data = opts.turn
+                        ? await tauriInvoke('resume_interrupted_turn_rust', { sessionId: currentSessionId, streamId })
+                        : await tauriInvoke('resume_after_action_rust', { id: actionId, streamId });
                 } finally {
                     unlisten();
                     unlistenReasoning();
                 }
             } else {
-                data = await toolsApi(`/api/actions/${actionId}/resume`, { method: 'POST' });
+                data = await toolsApi(
+                    opts.turn
+                        ? `/api/turn/resume?session_id=${encodeURIComponent(currentSessionId)}`
+                        : `/api/actions/${actionId}/resume`,
+                    { method: 'POST' }
+                );
             }
         } catch (e) {
             // The tool ran and its output is on the card above; only the second answer
             // failed. Say that, rather than letting an empty bubble stand.
+            if (quiet) return;
             replyDiv.bodyDiv.innerHTML = formatMarkdown(
                 `_The result is above, but I could not answer from it: ${e.message || e}_`
             );
             return;
         }
 
+        if (quiet) return;
         const reply = (data && data.reply) || rendered;
         paintReply(replyDiv, reply);
         attachSources(replyDiv, data && data.sources);
@@ -4030,7 +4373,12 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         chatInput.value = '';
-        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`);
+        /* The mark goes on the live turn too, not only on the reloaded transcript: in a
+           piece of work every other turn on screen carries one, and the pair that has just
+           been said being the only unmarked rows reads as two turns that went somewhere
+           else. `null` outside a piece of work, which draws nothing. */
+        const saidIn = chatWorkTask() ? 'chat' : null;
+        const userMessage = appendMessage('user', `${text}${media.length ? `\n\n[${media.length} image${media.length === 1 ? '' : 's'} attached]` : ''}`, null, null, saidIn);
         media.forEach((image, index) => {
             const preview = document.createElement('img');
             preview.src = pendingChatImages[index].dataUrl;
@@ -4048,12 +4396,16 @@ document.addEventListener('DOMContentLoaded', () => {
         supersedeSpeech();
 
         isWaitingForResponse = true;
+        /* The soundtrack lifts while she is working, even on a cloud model that costs this
+           machine no load at all -- the question "is it doing something?" is the one the
+           music is answering. */
+        window.Aether1Soundtrack?.setAnswering(true);
         setAvatarState('THINKING');
         if (voiceEngine.onStateChange) voiceEngine.onStateChange('THINKING');
 
         // The reply's own message node, created empty and filled in as deltas arrive --
         // the cursor class marks it as still being written.
-        const replyDiv = appendMessage(currentAgentName, '');
+        const replyDiv = appendMessage(currentAgentName, '', null, null, saidIn);
         /* The Answer window is told now rather than when the first word lands, so it clears
            the previous answer at the moment the question is asked. A window still showing
            the last answer while a new one is being worked on is a window that cannot be
@@ -4240,6 +4592,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // transport -- leaves the counter running. This is the backstop.
             stopWaiting();
             isWaitingForResponse = false;
+            window.Aether1Soundtrack?.setAnswering(false);
         }
     }
 
@@ -4829,7 +5182,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('start_local_server_rust')
-                : await (await apiFetch('/api/setup/start-server', { method: 'POST' })).json();
+                : await apiJson('/api/setup/start-server', { method: 'POST' });
             setSetupStatus(data.ok ? data.message : `⚠ ${data.message}`, data.ok ? 'good' : 'bad');
             if (!data.ok) { btnSetupStartServer.disabled = false; return; }
             // It takes a moment to bind its port; re-probe a couple of times rather than
@@ -5146,6 +5499,9 @@ document.addEventListener('DOMContentLoaded', () => {
            environment can force it on. */
         modeFacts.brains = brainState.data || null;
         window.A1Modes.paint(modeFacts);
+        /* The second line of the same block, and it has to follow the mode: it is drawn in
+           Chat alone. */
+        paintWorkStrip();
     }
 
     /* Reads what the mode in force needs, and nothing else: asking the coding model which
@@ -5159,6 +5515,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 modeFacts.tools = IS_TAURI
                     ? await tauriInvoke('get_tools_rust')
                     : await toolsApi('/api/tools');
+                for (const entry of (modeFacts.tools.classification) || []) {
+                    if (entry && entry.tool && entry.why) toolReasons.set(entry.tool, entry.why);
+                }
             } else if (mode === 'code') {
                 modeFacts.settings = await fetchStoredSettings();
                 modeFacts.codeAdvice = await fetchCodeAdvice();
@@ -5171,6 +5530,113 @@ document.addEventListener('DOMContentLoaded', () => {
             console.warn('[AETHER1] could not refresh what this mode brings:', e);
         }
         paintModeStrip();
+    }
+
+    /* ====================== THE WORK CHAT IS OPEN ON ======================
+     *
+     * Step one of the shared workspace, 2026-12-18: a Code task is the piece of work that
+     * Chat, Code and Terminal all open. The strip under the mode strip names the task in
+     * focus and carries the switch that puts this conversation into it.
+     *
+     * Three properties worth keeping:
+     *
+     * - **Off at every start, and not remembered.** A switch that came back on would mean a
+     *   question typed into Chat landing in a piece of work because of a window somebody
+     *   closed yesterday. The task in focus IS remembered -- that is the backend's row, and
+     *   it is what the Code panel opens on -- but whether Chat is pointed at it is this
+     *   window's, this session.
+     * - **The id goes to the backend, never the session.** A task's transcript key is
+     *   derived from its id (src-tauri/src/code_tasks.rs) and that is the whole of why a
+     *   task cannot be aimed at somebody else's words. The switch sends `code_task`.
+     * - **The owner's window only.** A task has no space of its own, so a member's turn
+     *   into one would write into the owner's transcript. The strip is not drawn for
+     *   anybody else, and commands::chat_task refuses it even if it were.
+     */
+    let workInChat = false;
+
+    /* Which piece of work the chat window is *showing*. Not the same as the one the switch
+       points at, and keeping the two apart is the point: the Code panel can switch task
+       while Chat is open on one, and then the strip and the send path mean task B while the
+       window still shows task A -- so the next turn is drawn under A's words and stored in
+       B's. Caught by review. `paintWorkStrip` compares the two and reloads. */
+    let chatWorkShown = null;
+    let reloadingWork = false;
+
+    /* The task the switch is pointed at, or null. Read by the send path and by the history
+       load, so there is one answer to "where is this conversation going" rather than two. */
+    function chatWorkTask() {
+        return workInChat && codeTaskId ? codeTaskId : null;
+    }
+
+    function paintWorkStrip() {
+        const strip = document.getElementById('work-strip');
+        if (!strip) return;
+        const inChat = !window.A1Modes || window.A1Modes.active() === 'conversation';
+        /* `callerState` is null until whoami has answered, and every reader of it treats
+           that as "assume nothing" -- so the strip stays hidden rather than flashing a
+           control that may be about to be refused. */
+        const owner = !!callerState && callerState.kind === 'owner';
+        const open = codeTasks.find(t => t.id === codeTaskId) || null;
+        const show = inChat && owner && !!open;
+        strip.classList.toggle('hidden', !show);
+        if (!show) return;
+        const name = document.getElementById('work-strip-name');
+        if (name) name.textContent = open.title;
+        const box = document.getElementById('work-strip-open');
+        if (box) box.checked = workInChat;
+        const note = document.getElementById('work-strip-note');
+        if (note) {
+            note.textContent = workInChat
+                ? 'What you say here goes into this piece of work, marked Chat.'
+                : 'Off: this is your ordinary conversation.';
+        }
+        followTheWork();
+    }
+
+    /* Puts the chat window on the piece of work the switch is pointed at, whenever the two
+       have come apart -- which they do when the task is switched in the Code panel, in the
+       board window, or by anything else that moves the backend's focus row. Guarded against
+       re-entering because the load paints the strip again on its way through. */
+    function followTheWork() {
+        const want = chatWorkTask();
+        if (reloadingWork || want === chatWorkShown) return;
+        reloadingWork = true;
+        Promise.resolve(loadChatHistory()).finally(() => { reloadingWork = false; });
+    }
+
+    function initWorkInChat() {
+        const box = document.getElementById('work-strip-open');
+        if (!box) return;
+        box.checked = false;
+        box.addEventListener('change', async () => {
+            workInChat = box.checked && !!codeTaskId;
+            box.checked = workInChat;
+            paintWorkStrip();
+            /* The conversation on screen changes with the switch, because what is on
+               screen has to be the transcript the next question is going into. Anything
+               else draws one conversation and writes to another. */
+            await loadChatHistory();
+        });
+        /* The task in focus is the backend's, and the Code panel may not have been opened
+           yet -- so the strip reads the list itself rather than waiting for that tab. */
+        loadCodeTasksForStrip();
+    }
+
+    /* The task list, for the strip, without touching the Code panel's transcript.
+       `loadCodeTasks` repaints the whole panel and re-reads its conversation, which is
+       several requests nobody in Chat asked for. */
+    async function loadCodeTasksForStrip() {
+        try {
+            const rows = await codeTasksFetch();
+            codeTasks = rows || [];
+            if (!codeTasks.find(t => t.id === codeTaskId)) {
+                const open = codeTasks.find(t => t.current);
+                codeTaskId = open ? open.id : null;
+            }
+        } catch (e) {
+            /* No list, no strip. A piece of work nobody can name is not one to offer. */
+        }
+        paintWorkStrip();
     }
 
     function switchChatTab(which) {
@@ -5381,7 +5847,7 @@ document.addEventListener('DOMContentLoaded', () => {
                were the map is how the first draft of this never showed the line at all. */
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             const s = data?.settings || {};
             /* The folder the panel actually works in: the one named for it, or else the
                project picked in Graft, which is what code_workspace::root falls back to. */
@@ -5741,10 +6207,22 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    /* Programs that open a window on the desktop. Commands Aurora1 runs are boxed in a
+       sandbox with no desktop, so `xdg-open index.html` could never show the page there; on
+       2026-12-12 it was offered a Run with Aurora1 button anyway. These rows get To terminal
+       only. Mirrors DESKTOP_OPENERS and opens_on_the_desktop in commands.rs. */
+    const CODE_DESKTOP_OPENER = /^\s*(?:xdg-open|gnome-open|kde-open[56]?|open|start|explorer(?:\.exe)?|firefox|chromium(?:-browser)?|google-chrome(?:-stable)?|brave(?:-browser)?|microsoft-edge|gio\s+open)(?:\s|$)/;
+
     /* One command, with the button that puts it in the terminal.
        In a browser the button is replaced by the command alone: there is no terminal
-       behind it, and a button that cannot work is worse than no button. */
-    function codeCommandRow(command) {
+       behind it, and a button that cannot work is worse than no button.
+
+       `before` is the lines above it in the same suggestion. A `cd` among them moves this
+       line into its folder for both buttons, the way it would if the block were typed into
+       one shell: on 2026-12-12 `cd my-html-project` did nothing for the line after it, and
+       `xdg-open index.html` looked one folder too high. The backend works the folder out
+       (carried_folder in commands.rs) and refuses a plan that leaves the project folder. */
+    function codeCommandRow(command, before = []) {
         const wrapper = document.createElement('div');
         wrapper.className = 'mt-1';
         const row = document.createElement('div');
@@ -5769,12 +6247,14 @@ document.addEventListener('DOMContentLoaded', () => {
                Aurora1 uses, so `cd my-html-project` after a sandboxed `mkdir` finds the
                folder that mkdir made. On 2026-12-12 the terminal was in the home folder and
                said it did not exist. Still only typed: Return is the operator's. */
-            const place = await codeRunFolder(command);
-            /* A project folder whose name cannot be typed in front of the command: typing
-               the command alone would run it in the home folder, so nothing is typed. */
-            if (place.folder && !place.terminal_line) {
-                button.textContent = '⚠ folder name';
-                button.title = place.why || 'The project folder name cannot be typed safely.';
+            const place = await codeRunFolder(command, before);
+            /* A folder whose name cannot be typed in front of the command, or a plan whose
+               cd left the project folder: typing the command alone would run it in the home
+               folder, so nothing is typed, and the reason goes under the row. */
+            if (!place.terminal_line) {
+                button.textContent = place.folder ? '⚠ folder name' : '⚠ outside project';
+                button.title = place.why || 'The folder this runs in cannot be typed safely.';
+                showCodeRowNote(wrapper, place.why || button.title, true);
                 setTimeout(() => { button.textContent = '⌨ To terminal'; }, 2500);
                 return;
             }
@@ -5789,7 +6269,8 @@ document.addEventListener('DOMContentLoaded', () => {
         /* `cd`, `export` and the like are words a shell understands, not programs, and every
            approved command starts afresh in the project folder, so running one alone does
            nothing. The terminal button stays: in a terminal they mean what they say. */
-        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)) {
+        if (/^\s*(?:cd|pushd|popd|export|source|\.|alias|unalias|set|unset|exit)(?:\s|$)/.test(command)
+            || CODE_DESKTOP_OPENER.test(command)) {
             wrapper.appendChild(row);
             return wrapper;
         }
@@ -5827,7 +6308,7 @@ document.addEventListener('DOMContentLoaded', () => {
             remember.className = 'cyber-btn text-[10px] py-1 px-2';
             remember.textContent = 'Allow similar & run';
             choices.appendChild(remember);
-            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices));
+            remember.addEventListener('click', () => runApprovedCodeCommand(command, true, approval, choices, before));
         }
         const cancel = document.createElement('button');
         cancel.type = 'button';
@@ -5841,27 +6322,91 @@ document.addEventListener('DOMContentLoaded', () => {
             approval.classList.toggle('hidden');
             if (externalWrite || githubCommand || approval.classList.contains('hidden')) return;
             /* Said on the card, so the operator knows where a file it makes will be. */
-            const place = await codeRunFolder(command);
-            explain.textContent = place.folder
-                ? `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder. Allow once, or remember this build/test command class for this project.`
-                : `No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.`;
+            const place = await codeRunFolder(command, before);
+            if (!place.folder) {
+                explain.textContent = place.why && before.length
+                    ? place.why
+                    : 'No project folder is set, so this cannot run yet. Choose one with Choose folder... or in Settings.';
+                return;
+            }
+            const notYet = place.exists === false
+                ? ' That folder is not there yet, so run the line above that makes it first.'
+                : '';
+            const missing = Array.isArray(place.missing) && place.missing.length
+                ? ` ${codeMissingWords(place.missing, place.folder)}`
+                : '';
+            explain.textContent = `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder.${notYet}${missing} Allow once, or remember this build/test command class for this project.`;
         });
-        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices));
+        runOnce.addEventListener('click', () => runApprovedCodeCommand(command, false, approval, choices, before));
+        wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
         return wrapper;
+    }
+
+    /* Wrapped so the row check below can run for To terminal-only rows too, where the
+       function above returned early. */
+    function codeCommandRowChecked(command, before) {
+        const wrapper = codeCommandRow(command, before);
+        if (IS_TAURI && !wrapper.codeCheck) wrapper.codeCheck = () => refreshCodeRowNote(wrapper, command, before);
+        return wrapper;
+    }
+
+    function codeMissingWords(missing, folder) {
+        const names = missing.join(', ');
+        return missing.length === 1
+            ? `${names} is not in ${folder}. Ask Aurora1 to write it before this step.`
+            : `${names} are not in ${folder}. Ask Aurora1 to write them before this step.`;
+    }
+
+    /* One line under a row, replaced rather than stacked. */
+    function showCodeRowNote(wrapper, words, warn) {
+        let note = wrapper.querySelector('.code-row-note');
+        if (!words) { note?.remove(); return; }
+        if (!note) {
+            note = document.createElement('p');
+            note.className = 'code-row-note mt-1 text-[10px] font-mono';
+            const row = wrapper.firstElementChild;
+            row ? row.after(note) : wrapper.appendChild(note);
+        }
+        note.classList.toggle('text-amber-300', !!warn);
+        note.classList.toggle('text-slate-400', !warn);
+        note.textContent = words;
+    }
+
+    /* Says, before anything is pressed, the two things the 2026-12-12 session found out only
+       from an error: a plan that cd's out of the project folder, and a file the step opens
+       that nothing has written. A file is only named once its folder exists, because before
+       the steps above have run a missing file is expected rather than a fault. */
+    async function refreshCodeRowNote(wrapper, command, before) {
+        const place = await codeRunFolder(command, before);
+        if (!place.folder) {
+            showCodeRowNote(wrapper, before.length ? place.why : '', true);
+            return;
+        }
+        if (place.exists && Array.isArray(place.missing) && place.missing.length) {
+            showCodeRowNote(wrapper, codeMissingWords(place.missing, place.folder), true);
+            return;
+        }
+        showCodeRowNote(wrapper, '', false);
+    }
+
+    function refreshCodeStripNotes(strip) {
+        strip?.querySelectorAll(':scope > div').forEach(row => row.codeCheck?.());
     }
 
     /* Where an approved command runs, and the line To terminal should type to run it in
        the same folder. Falls back to the bare command when the backend cannot say. */
-    async function codeRunFolder(command) {
+    async function codeRunFolder(command, before = []) {
         if (!IS_TAURI) return { folder: null, terminal_line: command };
         try {
-            return await tauriInvoke('code_run_folder_rust', { command });
+            return await tauriInvoke('code_run_folder_rust', { command, before });
         } catch (e) {
-            return { folder: null, terminal_line: command };
+            /* Only the bare command when nothing above it could have moved it: with a cd
+               above, typing it alone would run it in the wrong folder. */
+            return { folder: null, terminal_line: before.length ? null : command, why: `${e.message || e}` };
         }
     }
 
-    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices) {
+    async function runApprovedCodeCommand(command, rememberSimilar, approval, choices, before = []) {
         choices.querySelectorAll('button').forEach(button => { button.disabled = true; });
         /* One result per command, replaced by the next run rather than stacked under it. The
            buttons stay live after a run, so the command can be run again on purpose, but on
@@ -5878,7 +6423,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             let result;
             if (IS_TAURI) {
-                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar });
+                result = await tauriInvoke('code_run_approved_rust', { command, rememberSimilar, before });
             } else {
                 throw new Error('Run approvals are available only in the Aurora1 desktop window.');
             }
@@ -5891,10 +6436,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const first = choices.querySelector('button');
             if (first && !rememberSimilar) first.textContent = 'Run again';
             approval.classList.remove('hidden');
+            /* A run can make the folder or the file a later row was waiting for. */
+            refreshCodeStripNotes(approval.closest('.code-command-strip'));
         }
     }
 
-    function appendCodeMessage(sender, text, commands, stamp) {
+    function appendCodeMessage(sender, text, commands, stamp, mode = null) {
         if (!codeChatMessages) return null;
         const isUser = sender === 'user';
         const msgDiv = document.createElement('div');
@@ -5903,8 +6450,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const header = document.createElement('div');
         header.className = 'flex items-center justify-between mb-1 pb-1 border-b border-cyan-500/20 text-xs font-mono text-cyan-400/80';
         const who = document.createElement('span');
-        who.innerHTML = isUser ? '👤 <strong>OPERATOR</strong>' : '⌨ <strong>AETHER CODE</strong>';
+        /* Who actually said it. A turn said in Chat was answered by the companion on the
+           companion's model, so signing it AETHER CODE would put the coding panel's name
+           on words a different model wrote -- which is the confusion the mode strip above
+           was built to end, repeated inside the transcript. */
+        const saidInChat = mode === 'chat';
+        who.innerHTML = isUser
+            ? '👤 <strong>OPERATOR</strong>'
+            : (saidInChat
+                ? `🌐 <strong>${escapeHtml(currentAgentName.toUpperCase())}</strong>`
+                : '⌨ <strong>AETHER CODE</strong>');
         header.appendChild(who);
+        const mark = modeMark(mode);
+        if (mark) who.appendChild(mark);
         const when = document.createElement('span');
         /* When it was said, as the main conversation does (see storedTime). With `new Date()`
            a reopened transcript came back with every message stamped the moment it was
@@ -5945,7 +6503,9 @@ document.addEventListener('DOMContentLoaded', () => {
             ? 'Nothing below has been run. A button types it in; your Return key runs it.'
             : 'Copy these into a terminal -- the button only exists in the desktop app.';
         strip.appendChild(label);
-        commands.forEach(command => strip.appendChild(codeCommandRow(command)));
+        strip.classList.add('code-command-strip');
+        commands.forEach((command, i) => strip.appendChild(codeCommandRowChecked(command, commands.slice(0, i))));
+        refreshCodeStripNotes(strip);
     }
 
     /* ---------------------------------------------------------------------- */
@@ -5961,7 +6521,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function codeTasksFetch() {
         if (IS_TAURI) return await tauriInvoke('code_tasks_rust');
-        return await (await apiFetch('/api/code/tasks')).json();
+        return await apiJson('/api/code/tasks');
     }
 
     async function loadCodeJournal() {
@@ -6001,6 +6561,617 @@ document.addEventListener('DOMContentLoaded', () => {
         loadCodeJournal();
     });
 
+    /* The scratch space, as the operator sees it: the drop box, and nothing of a task's own
+       slot. Published results carry the task that produced them because AETHER1 wrote that
+       field, not the box -- see src-tauri/src/code_scratch.rs for why that matters.
+
+       Nothing here renders a result as markup or runs it. A result is whatever some model
+       wrote inside a box, and it gets the caution a web page gets: shown as text, on
+       request. */
+    async function loadCodeScratch() {
+        const panel = document.getElementById('code-scratch-list');
+        if (!panel || panel.classList.contains('hidden')) return;
+        panel.textContent = 'Loading hand-offs...';
+        let rows;
+        try {
+            rows = IS_TAURI
+                ? await tauriInvoke('code_scratch_list_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/scratch');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read the hand-offs');
+            return;
+        }
+        panel.textContent = '';
+        panel.appendChild(codeScratchPublishForm());
+        if (!rows.length) {
+            const empty = document.createElement('div');
+            empty.className = 'py-1 text-slate-500';
+            empty.textContent = 'Nothing has been handed over yet. A piece of work leaves a file in its own space, and publishing it is what lets another one read it.';
+            panel.appendChild(empty);
+            return;
+        }
+        for (const row of rows) {
+            const item = document.createElement('div');
+            item.className = 'py-1 border-b border-cyan-500/10 font-mono flex items-start gap-2';
+            const label = document.createElement('span');
+            label.className = 'flex-1 min-w-0 break-words';
+            label.textContent = `${row.shape}  ${row.title}  — from ${row.task}, ${row.bytes} bytes`;
+            const show = document.createElement('button');
+            show.type = 'button';
+            show.className = 'text-slate-500 hover:text-cyan-300 shrink-0';
+            show.textContent = 'read';
+            const body = document.createElement('pre');
+            body.className = 'hidden mt-1 whitespace-pre-wrap text-slate-300';
+            show.addEventListener('click', async () => {
+                if (!body.classList.contains('hidden')) {
+                    body.classList.add('hidden');
+                    return;
+                }
+                body.classList.remove('hidden');
+                body.textContent = 'Reading...';
+                try {
+                    body.textContent = IS_TAURI
+                        ? await tauriInvoke('code_scratch_read_rust', { id: row.id })
+                        : (await apiJson(`/api/code/scratch/read?id=${encodeURIComponent(row.id)}`)).text;
+                } catch (err) {
+                    body.textContent = String((err && (err.message || err)) || 'could not read that result');
+                }
+            });
+            const line = document.createElement('div');
+            line.className = 'flex-1 min-w-0';
+            const top = document.createElement('div');
+            top.className = 'flex items-start gap-2';
+            top.appendChild(label);
+            top.appendChild(show);
+            line.appendChild(top);
+            line.appendChild(body);
+            item.appendChild(line);
+            panel.appendChild(item);
+        }
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'mt-2 text-slate-500 hover:text-amber-300';
+        clear.textContent = 'clear the hand-offs';
+        clear.title = "Empties the drop box. Each task's own working space is left alone.";
+        clear.addEventListener('click', async () => {
+            try {
+                if (IS_TAURI) await tauriInvoke('code_scratch_clear_rust');
+                else await apiFetch('/api/code/scratch/clear', { method: 'POST' });
+            } catch (err) {
+                panel.textContent = String((err && (err.message || err)) || 'could not clear the hand-offs');
+                return;
+            }
+            loadCodeScratch();
+        });
+        panel.appendChild(clear);
+    }
+
+    /* Publishing is AETHER1's and not the box's -- that is what lets a published result say
+       truthfully which piece of work produced it -- so this is the operator's way to do it:
+       a file the task in focus left in its own space, and what kind of value it is.
+
+       The kinds are written out here rather than fetched. They are a closed list in
+       src-tauri/src/code_scratch.rs (Shape::all), and the backend refuses anything outside
+       it by name, so a list that drifts says so rather than failing quietly. */
+    function codeScratchPublishForm() {
+        const form = document.createElement('div');
+        form.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+
+        const name = document.createElement('input');
+        name.type = 'text';
+        name.placeholder = 'file this task left, e.g. spoken.txt';
+        name.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+
+        const shape = document.createElement('select');
+        shape.className = 'bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 font-mono';
+        for (const kind of ['text', 'json', 'markdown', 'patch', 'path']) {
+            const option = document.createElement('option');
+            option.value = kind;
+            option.textContent = kind;
+            shape.appendChild(option);
+        }
+
+        const title = document.createElement('input');
+        title.type = 'text';
+        title.placeholder = 'what it is';
+        title.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'cyber-btn px-2 py-1 text-xs rounded shrink-0';
+        go.textContent = 'Publish';
+
+        const said = document.createElement('div');
+        said.className = 'hidden text-amber-400';
+
+        go.addEventListener('click', async () => {
+            said.classList.add('hidden');
+            const args = { task: codeTaskId || null, name: name.value, shape: shape.value, title: title.value };
+            try {
+                if (IS_TAURI) await tauriInvoke('code_scratch_publish_rust', args);
+                else {
+                    const response = await apiFetch('/api/code/scratch', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(args),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                said.textContent = String((err && (err.message || err)) || 'that could not be published');
+                said.classList.remove('hidden');
+                return;
+            }
+            name.value = '';
+            title.value = '';
+            loadCodeScratch();
+        });
+
+        const row = document.createElement('div');
+        row.className = 'flex-1 min-w-0';
+        const line = document.createElement('div');
+        line.className = 'flex items-center gap-2';
+        line.appendChild(name);
+        line.appendChild(shape);
+        line.appendChild(title);
+        line.appendChild(go);
+        row.appendChild(line);
+        row.appendChild(said);
+        form.appendChild(row);
+        return form;
+    }
+
+    /* The foreman, as the operator meets it: a goal in, a list of jobs back, and nothing on
+       the board until they press the button.
+
+       Two steps rather than one, and that is the design rather than a convenience. A plan is
+       a model's output, so it is read before it counts -- titles can be edited, a job can be
+       unticked, and the notes say what was dropped on the way in. See
+       src-tauri/src/code_foreman.rs. */
+    let codePlanBriefs = [];
+
+    function codePlanSay(panel, text) {
+        const line = document.createElement('div');
+        line.className = 'py-1 text-amber-400';
+        line.textContent = text;
+        panel.appendChild(line);
+    }
+
+    async function askCodePlan(goal, panel) {
+        panel.innerHTML = '';
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        waiting.textContent = 'Asking the model earmarked for planning...';
+        panel.appendChild(waiting);
+        let plan;
+        try {
+            plan = IS_TAURI
+                ? await tauriInvoke('code_plan_rust', { goal })
+                : await (async () => {
+                    const response = await apiFetch('/api/code/plan', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ goal }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.innerHTML = '';
+            paintCodePlanGoal(panel, goal);
+            codePlanSay(panel, String((err && (err.message || err)) || 'no plan could be written'));
+            return;
+        }
+        codePlanBriefs = plan.briefs || [];
+        paintCodePlan(panel, plan);
+    }
+
+    function paintCodePlanGoal(panel, goal) {
+        const row = document.createElement('div');
+        row.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        const box = document.createElement('input');
+        box.type = 'text';
+        box.value = goal || '';
+        box.placeholder = 'what you want done, in a sentence';
+        box.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400 font-mono';
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'cyber-btn px-2 py-1 text-xs rounded shrink-0';
+        go.textContent = 'Break it up';
+        const ask = () => { if (box.value.trim()) askCodePlan(box.value.trim(), panel); };
+        go.addEventListener('click', ask);
+        box.addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
+        row.appendChild(box);
+        row.appendChild(go);
+        panel.appendChild(row);
+        return box;
+    }
+
+    function paintCodePlan(panel, plan) {
+        panel.innerHTML = '';
+        const box = paintCodePlanGoal(panel, plan.goal);
+        box.blur();
+
+        const by = document.createElement('div');
+        by.className = 'py-1 text-[10px] tracking-widest text-slate-500';
+        by.textContent = `WRITTEN BY ${plan.model}`;
+        panel.appendChild(by);
+
+        /* Said rather than hidden: a plan quietly edited on the way in is a plan the
+           operator cannot judge. */
+        (plan.notes || []).forEach(note => codePlanSay(panel, note));
+
+        if (!codePlanBriefs.length) {
+            const empty = document.createElement('div');
+            empty.className = 'py-1 text-slate-500';
+            empty.textContent = 'No jobs came back. A smaller goal, or a larger model earmarked for planning, usually helps.';
+            panel.appendChild(empty);
+            return;
+        }
+
+        const kept = codePlanBriefs.map(() => true);
+        codePlanBriefs.forEach((brief, at) => {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10';
+
+            const top = document.createElement('div');
+            top.className = 'flex items-center gap-2';
+            const tick = document.createElement('input');
+            tick.type = 'checkbox';
+            tick.checked = true;
+            tick.className = 'shrink-0';
+            tick.addEventListener('change', () => { kept[at] = tick.checked; });
+            const title = document.createElement('input');
+            title.type = 'text';
+            title.value = brief.title;
+            title.className = 'flex-1 min-w-0 bg-slate-900/80 border border-cyan-500/40 rounded px-2 py-1 text-xs text-cyan-100 focus:outline-none focus:border-cyan-400 font-mono';
+            title.addEventListener('input', () => { brief.title = title.value; });
+            const kind = document.createElement('span');
+            kind.className = 'shrink-0 text-slate-500';
+            kind.textContent = brief.kind || 'no kind';
+            top.appendChild(tick);
+            top.appendChild(title);
+            top.appendChild(kind);
+
+            /* The brief exactly as the task will carry it, composed by the backend rather
+               than re-assembled here. A preview that rendered the parts itself left out the
+               hand-offs line, which is the one part the operator most needs to see before
+               approving: a job that starts from another task's result is a dependency, and
+               approving one unseen is not approving it. See `code_foreman::Brief::text`. */
+            const body = document.createElement('pre');
+            body.className = 'mt-1 whitespace-pre-wrap text-slate-300 font-mono';
+            body.textContent = brief.text || brief.work;
+
+            row.appendChild(top);
+            row.appendChild(body);
+            panel.appendChild(row);
+        });
+
+        const make = document.createElement('button');
+        make.type = 'button';
+        make.className = 'cyber-btn mt-2 px-2 py-1 text-xs rounded';
+        make.textContent = 'Put these on the board';
+        make.addEventListener('click', async () => {
+            const briefs = codePlanBriefs.filter((_, at) => kept[at]);
+            if (!briefs.length) { codePlanSay(panel, 'Nothing is ticked.'); return; }
+            try {
+                if (IS_TAURI) await tauriInvoke('code_plan_mint_rust', { briefs });
+                else {
+                    const response = await apiFetch('/api/code/plan/mint', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ briefs }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                codePlanSay(panel, String((err && (err.message || err)) || 'they could not be put on the board'));
+                /* The board is reloaded even though nothing should have reached it: `mint`
+                   checks every job before it creates any, so a refusal leaves the list safe
+                   to press again -- and if the write itself failed part way, the error says
+                   how many were made and this is what puts them on screen. */
+                await loadCodeTasks({ keepTranscript: true });
+                return;
+            }
+            codePlanBriefs = [];
+            panel.classList.add('hidden');
+            await loadCodeTasks();
+        });
+        panel.appendChild(make);
+    }
+
+    /* Unattended work, as the operator meets it when they come back.
+
+       There is no "running" line anywhere in here, and that is the design rather than an
+       omission: a run only ever says when it started and, once it is over, how it ended. A
+       run AETHER1 was killed in the middle of says so in those words, with the time it was
+       noticed rather than an ending nobody saw. See src-tauri/src/code_unattended.rs. */
+    function codeRunSays(run) {
+        const started = new Date(run.started_at * 1000).toLocaleString();
+        if (!run.ended) return `started ${started} — going now`;
+        if (run.ended.how === 'unknown') {
+            const seen = new Date((run.ended_at || 0) * 1000).toLocaleString();
+            return `started ${started} — Aurora1 stopped while this was going; gone by ${seen}`;
+        }
+        if (run.ended.how === 'failed') return `started ${started} — did not run: ${run.ended.why}`;
+        const round = run.round > 1 ? `round ${run.round}, ` : '';
+        const finished = run.ended.status === 0
+            ? `${round}started ${started} — finished`
+            : `${round}started ${started} — finished, exit ${run.ended.status}`;
+        /* The verdict is appended rather than replacing the ending, because they are two
+           different facts: the engine exited, and a reviewer read what it changed. A run
+           with no `marked` at all was not marked and says nothing here -- the one thing
+           this must never do is let a blank read as a pass. */
+        if (!run.marked) return finished;
+        return `${finished} · ${run.marked.clean ? 'reviewed' : 'review'}: ${run.marked.says}`;
+    }
+
+    /* While the panel is open and something is still in flight, it has to come back and ask:
+       the work finishes in a worker thread with nothing to push the news, so without this the
+       board keeps saying "going now" long after the result was written, until the operator
+       closes and reopens it. Found by Codex on #376. One timer only, cancelled the moment
+       nothing is in flight, so an idle panel is not polling. */
+    let codeUnattendedTimer = null;
+
+    function codeUnattendedWatch(board) {
+        if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) return;
+        const inFlight = (board.queue || []).length > 0
+            || (board.runs || []).some(run => !run.ended);
+        if (!inFlight) return;
+        codeUnattendedTimer = setTimeout(() => loadCodeUnattended(), 4000);
+    }
+
+    /* How many times a piece of work may be sent back, as a control rather than a number
+       only this file knows. Two settings have shipped in this program with no control
+       anywhere able to set them (`vision_eyes_model` and `auto_router_judge`, found while
+       building the seat table), so a new one arrives with its own control or not at all.
+
+       The number is read from the settings rather than carried on the board: the board is
+       what is waiting and what has run, and how many rounds are allowed is neither. */
+    /* A review on the screen: a line per file, and what it says about each.
+
+       The three states are drawn differently on purpose. "Not checked" is the one that
+       must never be mistaken for a pass -- it is the answer for a file too big to fit in
+       the window, which on this hardware is not rare. */
+    function paintCodeReview(into, review) {
+        const head = document.createElement('div');
+        head.className = 'text-slate-400';
+        const looked = (review.looked || []);
+        const gaps = looked.filter(look => look.saw === 'gap').length;
+        const unread = looked.filter(look => look.saw === 'not_checked').length;
+        if (!looked.length) {
+            head.textContent = `Nothing has changed since this work started, so there was nothing to review. (${review.model})`;
+            into.appendChild(head);
+            return;
+        }
+        head.textContent = gaps
+            ? `${gaps} ${gaps === 1 ? 'thing' : 'things'} to fix in ${looked.length} ${looked.length === 1 ? 'file' : 'files'} (${review.model})`
+            : `Nothing to fix in ${looked.length} ${looked.length === 1 ? 'file' : 'files'} (${review.model})`;
+        if (unread) head.textContent += ` — ${unread} not checked`;
+        into.appendChild(head);
+        for (const look of looked) {
+            const row = document.createElement('div');
+            row.className = 'font-mono pl-2 '
+                + (look.saw === 'gap' ? 'text-amber-300'
+                    : look.saw === 'not_checked' ? 'text-slate-500' : 'text-slate-400');
+            const mark = look.saw === 'gap' ? '!' : look.saw === 'not_checked' ? '?' : '·';
+            row.textContent = look.says
+                ? `${mark} ${look.file} — ${look.says}`
+                : `${mark} ${look.file}`;
+            into.appendChild(row);
+        }
+    }
+
+    async function codeRoundsControl() {
+        const wrap = document.createElement('label');
+        wrap.className = 'flex items-center gap-1 text-slate-500';
+        wrap.title = 'After a piece of work finishes, the model earmarked for reviewing a change reads what it changed. A round is one more go at it. Zero still reviews and never sends it back.';
+        const box = document.createElement('input');
+        box.type = 'number';
+        box.min = '0';
+        box.max = '10';
+        box.className = 'w-12 bg-slate-900 border border-cyan-500/30 rounded px-1 py-0.5 text-cyan-200';
+        box.value = '3';
+        try {
+            const data = IS_TAURI
+                ? await tauriInvoke('get_settings_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/settings');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+            const set = (data && data.settings && data.settings.review_rounds);
+            if (set !== undefined && set !== null && `${set}`.trim() !== '') box.value = `${set}`;
+        } catch (err) {
+            /* The default in the box is the backend's own default, so a settings read that
+               failed leaves the control saying what will happen anyway. */
+        }
+        box.addEventListener('change', async () => {
+            const rounds = Math.max(0, Math.min(10, Number(box.value) || 0));
+            box.value = `${rounds}`;
+            try {
+                if (IS_TAURI) await tauriInvoke('save_settings_rust', { settings: { review_rounds: rounds } });
+                else {
+                    const response = await apiFetch('/api/settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ review_rounds: rounds }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                box.title = String((err && (err.message || err)) || 'that could not be saved');
+            }
+        });
+        const said = document.createElement('span');
+        said.textContent = 'rounds';
+        wrap.appendChild(box);
+        wrap.appendChild(said);
+        return wrap;
+    }
+
+    async function loadCodeUnattended() {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel || panel.classList.contains('hidden')) {
+            if (codeUnattendedTimer) { clearTimeout(codeUnattendedTimer); codeUnattendedTimer = null; }
+            return;
+        }
+        let board;
+        try {
+            board = IS_TAURI
+                ? await tauriInvoke('code_unattended_rust')
+                : await (async () => {
+                    const response = await apiFetch('/api/code/unattended');
+                    if (!response.ok) throw new Error(await response.text());
+                    return response.json();
+                })();
+        } catch (err) {
+            panel.textContent = String((err && (err.message || err)) || 'could not read what has run');
+            return;
+        }
+        panel.innerHTML = '';
+        codeUnattendedWatch(board);
+
+        const start = document.createElement('button');
+        start.type = 'button';
+        start.className = 'cyber-btn px-2 py-1 text-xs rounded';
+        start.textContent = 'Set this task going on its own';
+        start.addEventListener('click', async () => {
+            if (!codeTaskId) return;
+            try {
+                if (IS_TAURI) await tauriInvoke('code_unattended_start_rust', { tasks: [codeTaskId] });
+                else {
+                    const response = await apiFetch('/api/code/unattended/start', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tasks: [codeTaskId] }),
+                    });
+                    if (!response.ok) throw new Error(await response.text());
+                }
+            } catch (err) {
+                const said = document.createElement('div');
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be set going');
+                panel.appendChild(said);
+                return;
+            }
+            loadCodeUnattended();
+        });
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 pb-2 mb-1 border-b border-cyan-500/20';
+        head.appendChild(start);
+
+        /* Asking for a review without setting anything going. Titus's loop is entered by a
+           person typing one phrase at work that is already done, and a review only reachable
+           by queueing unattended work would not meet that. */
+        const now = document.createElement('button');
+        now.type = 'button';
+        now.className = 'text-slate-500 hover:text-cyan-300';
+        now.textContent = 'review what changed';
+        now.title = 'Reads what this piece of work has changed since its checkpoint, one file at a time, and says whether it meets the brief. Sends nothing back by itself.';
+        now.addEventListener('click', async () => {
+            now.disabled = true;
+            const said = document.createElement('div');
+            said.className = 'py-1 text-slate-400';
+            said.textContent = 'Reading what changed...';
+            panel.appendChild(said);
+            try {
+                const review = IS_TAURI
+                    ? await tauriInvoke('code_review_now_rust', { task: codeTaskId })
+                    : await (async () => {
+                        const response = await apiFetch('/api/code/review', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ task: codeTaskId }),
+                        });
+                        if (!response.ok) throw new Error(await response.text());
+                        return response.json();
+                    })();
+                said.textContent = '';
+                said.className = 'py-1';
+                paintCodeReview(said, review);
+            } catch (err) {
+                said.className = 'py-1 text-amber-400';
+                said.textContent = String((err && (err.message || err)) || 'that could not be reviewed');
+            }
+            now.disabled = false;
+        });
+        head.appendChild(now);
+        head.appendChild(await codeRoundsControl());
+        if ((board.queue && board.queue.length) || (board.again && board.again.length)) {
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'text-slate-500 hover:text-amber-300';
+            stop.textContent = 'stop after this one';
+            stop.title = 'Takes everything off the queue, including work sent back for another round. Anything already going finishes.';
+            stop.addEventListener('click', async () => {
+                try {
+                    if (IS_TAURI) await tauriInvoke('code_unattended_stop_rust');
+                    else await apiFetch('/api/code/unattended/stop', { method: 'POST' });
+                } catch (err) { /* reported by the reload below */ }
+                loadCodeUnattended();
+            });
+            head.appendChild(stop);
+        }
+        panel.appendChild(head);
+
+        const queued = (board.queue || []).length;
+        const again = (board.again || []).length;
+        const waiting = document.createElement('div');
+        waiting.className = 'py-1 text-slate-500';
+        const parts = [];
+        if (queued) parts.push(`${queued} waiting`);
+        /* Named separately from the queue because it is a different thing to come back to:
+           work that was looked at and sent back, rather than work that has not begun. */
+        if (again) parts.push(`${again} sent back for another round`);
+        waiting.textContent = parts.length ? parts.join(', ') : 'Nothing is waiting.';
+        panel.appendChild(waiting);
+
+        const runs = (board.runs || []).slice().reverse();
+        if (!runs.length) {
+            const none = document.createElement('div');
+            none.className = 'py-1 text-slate-500';
+            none.textContent = 'Nothing has run on its own yet. A task needs a brief, or one question asked in it, before it can be set going.';
+            panel.appendChild(none);
+            return;
+        }
+        for (const run of runs) {
+            const row = document.createElement('div');
+            row.className = 'py-1 border-b border-cyan-500/10 font-mono';
+            row.textContent = `${run.title || run.task} — ${codeRunSays(run)}`;
+            panel.appendChild(row);
+        }
+    }
+
+    document.getElementById('btn-code-unattended')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-unattended-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeUnattended();
+    });
+
+    document.getElementById('btn-code-plan')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-plan-panel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        if (panel.classList.contains('hidden')) return;
+        panel.innerHTML = '';
+        paintCodePlanGoal(panel, '').focus();
+    });
+
+    document.getElementById('btn-code-scratch')?.addEventListener('click', () => {
+        const panel = document.getElementById('code-scratch-list');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        loadCodeScratch();
+    });
+
     /* Each of these returns the task it changed, which is what the backend hands back, so
        nothing here has to guess what the list now looks like -- it reloads. */
     async function codeTaskCall(name, path, args) {
@@ -6038,7 +7209,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const seats = IS_TAURI
                 ? await tauriInvoke('task_seats_rust')
-                : await (await apiFetch('/api/task/models')).json();
+                : await apiJson('/api/task/models');
             codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
         } catch (e) {
             codeTaskKinds = [];
@@ -6090,6 +7261,66 @@ document.addEventListener('DOMContentLoaded', () => {
             const others = codeTasks.length - 1;
             count.textContent = others > 0 ? `${others} more` : '';
         }
+    }
+
+    /* What this task is for, when the foreman wrote it rather than the operator.
+
+       Shown rather than typed into the composer. A brief nobody said out loud should not sit
+       in the box as though it had been typed, and the operator may want to change it before
+       it is asked -- so there is a button that puts it there, and until it is pressed the
+       box is theirs. The text is set with textContent and never as markup: a brief is a
+       model's words. */
+    function paintCodeTaskBrief() {
+        const strip = document.getElementById('code-task-brief');
+        if (!strip) return;
+        const open = codeTasks.find(t => t.id === codeTaskId);
+        const brief = open && open.brief;
+        if (!brief) {
+            strip.classList.add('hidden');
+            strip.innerHTML = '';
+            return;
+        }
+        strip.innerHTML = '';
+        strip.classList.remove('hidden');
+
+        const head = document.createElement('div');
+        head.className = 'flex items-center gap-2 mb-1';
+        const label = document.createElement('span');
+        label.className = 'flex-1 text-[10px] tracking-widest text-slate-500';
+        label.textContent = 'WHAT THIS TASK IS FOR';
+        const use = document.createElement('button');
+        use.type = 'button';
+        use.className = 'text-slate-500 hover:text-cyan-300 shrink-0';
+        use.textContent = 'put it in the box';
+        use.addEventListener('click', () => {
+            if (codeChatInput) {
+                codeChatInput.value = brief;
+                codeChatInput.focus();
+            }
+        });
+        const drop = document.createElement('button');
+        drop.type = 'button';
+        drop.className = 'text-slate-500 hover:text-amber-300 shrink-0';
+        drop.textContent = 'clear';
+        drop.addEventListener('click', async () => {
+            try {
+                await codeTaskCall('code_task_brief_rust', '/api/code/tasks/brief', { id: open.id, brief: null });
+            } catch (err) {
+                label.textContent = String((err && (err.message || err)) || 'could not clear it');
+                return;
+            }
+            await loadCodeTasks({ keepTranscript: true });
+        });
+        head.appendChild(label);
+        head.appendChild(use);
+        head.appendChild(drop);
+
+        const body = document.createElement('pre');
+        body.className = 'whitespace-pre-wrap text-slate-300 font-mono';
+        body.textContent = brief;
+
+        strip.appendChild(head);
+        strip.appendChild(body);
     }
 
     /* The switch menu. Names and nothing else: this is the thing pressed to get back to
@@ -6325,6 +7556,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const moved = !open || open.id !== codeTaskId;
         codeTaskId = open ? open.id : null;
         paintCodeTaskBar();
+        /* The same list the strip in Chat names its task from, so switching task in the
+           Code panel moves what Chat says it is open on rather than leaving two answers. */
+        paintWorkStrip();
+        paintCodeTaskBrief();
         paintCodeTaskMenu();
         paintCodeTaskRail();
         loadCodeJournal();
@@ -6354,13 +7589,13 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const history = IS_TAURI
                 ? await tauriInvoke('code_chat_history_rust', { task })
-                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`)).json();
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`);
             /* A late answer for a task the operator has already switched away from is
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
             if (task !== codeTaskId) return;
             (history || []).forEach(m => {
-                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp);
+                const msgDiv = appendCodeMessage(m.sender, m.text, m.commands, m.timestamp, m.mode);
                 if (msgDiv) attachSources(msgDiv, m.sources);
             });
             const saved = codeTasks.find(t => t.id === task)?.checkpoint;
@@ -7746,6 +8981,10 @@ document.addEventListener('DOMContentLoaded', () => {
                not a secret from the person being checked. */
             if (member.age_group === 'child') meta.textContent += ' \u00b7 child: checked, and the owner can read their conversations';
             if (member.age_group === 'teen') meta.textContent += ' \u00b7 teen: checked against the house rules, conversations private';
+            /* Said in the list for the same reason the age is: everybody who shares a
+               companion should be able to see that they do, because what she settles about
+               herself with one of them is settled for all of them. */
+            if (member.shares_aurora) meta.textContent += ' \u00b7 shares the household\u2019s companion';
             text.append(name, meta);
             row.appendChild(text);
 
@@ -7753,8 +8992,46 @@ document.addEventListener('DOMContentLoaded', () => {
             // pane's "What should it call you?", which is the same name by another route,
             // and removing the owner is refused by the database -- offering a button for
             // either would be offering something that cannot happen.
-            if (!isOwner && mayEdit) {
+            /* The owner's row gets a container too, which it did not before, because
+               sharing a companion is the one decision on this pane that applies to the owner
+               as much as to anybody: a house with one companion for everybody includes the
+               person who runs it. Renaming and removing still do not appear there. */
+            if (mayEdit) {
                 const buttons = document.createElement('div');
+                buttons.className = 'household-member-actions';
+
+                const shares = !!member.shares_aurora;
+                const share = document.createElement('button');
+                share.type = 'button';
+                share.className = 'cyber-btn text-[10px] py-1 px-2';
+                share.dataset.memberShares = member.id;
+                share.textContent = shares ? 'Own companion' : 'Share companion';
+                share.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    /* Asked, because it changes who can read what she has settled about
+                       herself, and said as what it does rather than as a switch's name. */
+                    const ask = shares
+                        ? `Give ${member.name} a companion of their own again? What she has already settled stays in each note as it is; from now on she settles things with ${member.name} alone.`
+                        : `Let ${member.name} share the household's companion? From now on anything she settles about herself with ${member.name} is settled for everybody who shares her, and the other way round. Notes already written are left as they are.`;
+                    if (!confirm(ask)) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/shares-aurora', 'member_shares_aurora_rust',
+                            { id: member.id, shares: !shares });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(share);
+                // Appended here so the block below finds it rather than making a second
+                // row of buttons beside it.
+                row.appendChild(buttons);
+            }
+
+            if (!isOwner && mayEdit) {
+                const buttons = row.querySelector('.household-member-actions')
+                    || document.createElement('div');
                 buttons.className = 'household-member-actions';
 
                 const rename = document.createElement('button');
@@ -8238,6 +9515,8 @@ document.addEventListener('DOMContentLoaded', () => {
             document.documentElement.dataset.caller = callerState ? callerState.kind : 'unknown';
             renderWhoami();
             paintWhoHere();
+            /* The work strip is the owner's, so it cannot be drawn until this has answered. */
+            paintWorkStrip();
         })();
         return callerKnown;
     }
@@ -9377,7 +10656,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const voices = await (IS_TAURI
                 ? tauriInvoke('system_voices_rust')
-                : (await apiFetch('/api/voice/voices')).json());
+                : await apiJson('/api/voice/voices'));
             if (!(voices.voices || []).some(item => item.id === voice)) {
                 throw new Error('That voice is no longer available. Refresh the list and select an installed voice.');
             }
@@ -11850,7 +13129,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_quants_rust', { repo: repoId })
-                : await (await apiFetch(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`)).json();
+                : await apiJson(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`);
             hub.hfQuants[repoId] = data.quants || [];
             if (data.error) setHubStatus(`⚠ ${data.error}`, 'bad');
         } catch (error) {
@@ -11872,7 +13151,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_search_rust', { query })
-                : await (await apiFetch(`/api/models/huggingface?q=${encodeURIComponent(query)}`)).json();
+                : await apiJson(`/api/models/huggingface?q=${encodeURIComponent(query)}`);
             // A reply for a query nobody is looking at any more is dropped rather than
             // drawn: two searches in flight otherwise finish in whichever order the network
             // decides, and the box stops agreeing with the list under it.
@@ -11962,10 +13241,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const modelName = model.name;
             const data = IS_TAURI
                 ? await tauriInvoke('start_download_rust', { modelName, endpoint })
-                : await (await apiFetch(
+                : await apiJson(
                     `/api/setup/download?model_name=${encodeURIComponent(modelName)}&endpoint=${encodeURIComponent(endpoint)}`,
                     { method: 'POST' }
-                )).json();
+                );
             if (!data.ok) {
                 setHubStatus(`⚠ ${data.message}`, 'bad');
                 button.disabled = false;
@@ -12243,7 +13522,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             data = IS_TAURI
                 ? await tauriInvoke('brains_rust')
-                : await (await apiFetch('/api/models/brains')).json();
+                : await apiJson('/api/models/brains');
         } catch (error) {
             data = null;
         }
@@ -12700,7 +13979,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             studio.settings = data.settings || {};
         } catch (error) {
             studio.settings = null;
@@ -12835,6 +14114,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     : 'Nothing that changes this machine runs as a side effect of a conversation.';
                 state.appendChild(sub);
                 rows.push(state);
+
+                /* The other direction, and only when it is in use: a tool nobody may
+                   approve from a phone or a script is a standing fact about this machine,
+                   and the only place it was visible before was the card that set it. */
+                const here = Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [];
+                if (here.length) {
+                    const onlyHere = document.createElement('div');
+                    onlyHere.className = 'chat-chip-menu-item';
+                    onlyHere.setAttribute('role', 'menuitem');
+                    onlyHere.textContent = `${here.length} can only be approved at this machine`;
+                    const where = document.createElement('span');
+                    where.className = 'chat-chip-menu-sub';
+                    where.textContent = `${here.join(', ')} — a card for these is refused over the API, however it signs in.`;
+                    onlyHere.appendChild(where);
+                    rows.push(onlyHere);
+                }
 
                 const open_ = document.createElement('button');
                 open_.type = 'button';
@@ -13660,11 +14955,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('forget_provider_account_rust', { provider: account.provider })
-                : await (await apiFetch('/api/models/accounts/forget', {
+                : await apiJson('/api/models/accounts/forget', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ provider: account.provider }),
-                })).json();
+                });
             providerAccounts = data;
             providerScratch.delete(account.provider);
             // The form is showing what was just deleted, so it has to stop showing it --
@@ -13683,7 +14978,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             providerAccounts = IS_TAURI
                 ? await tauriInvoke('provider_accounts_rust')
-                : await (await apiFetch('/api/models/accounts')).json();
+                : await apiJson('/api/models/accounts');
         } catch (error) {
             return;
         }
@@ -13850,8 +15145,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             let html = '';
 
-            if (data.cloud_keys.detected_key) {
-                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || 'cloud')}) via Environment</div>`;
+            // The names of the variables, never their values: the reply does not carry
+            // the key itself and must not start to -- see `model_scanner::CloudKeys`.
+            const envKeys = data.cloud_keys.detected_env_keys || [];
+            if (envKeys.length) {
+                html += `<div class="text-green-400">✔ Detected Provider API Key (${escapeHtml(data.cloud_keys.detected_provider || envKeys.join(', '))}) via Environment</div>`;
             } else {
                 html += `<div class="text-slate-400">⚪ No Provider API keys found in environment.</div>`;
             }
@@ -15875,6 +17173,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function loadChatHistory() {
+        /* Chat is open on a piece of work, so what is on screen is that work's transcript
+           -- every turn of it, Chat's and Code's alike, each with its mark. Read through
+           the same call the Code panel reads it with, so the two cannot show different
+           transcripts for one task. */
+        const work = chatWorkTask();
+        chatWorkShown = work;
+        if (work) {
+            await loadWorkTranscript(work);
+            return;
+        }
         try {
             const msgs = IS_TAURI
                 ? await tauriInvoke('get_messages_rust', { limit: 25, sessionId: currentSessionId })
@@ -15895,11 +17203,89 @@ document.addEventListener('DOMContentLoaded', () => {
                     appendMessage(currentAgentName, `Greetings Operator. **${currentAgentName}** online and ready for deployment.`);
                 }
             } else {
-                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp));
+                msgs.forEach(m => appendMessage(m.sender, m.text, null, m.timestamp, m.mode));
             }
         } catch (e) {
             console.warn("Could not load messages", e);
         }
+        await offerInterruptedTurn();
+    }
+
+    /* One piece of work's transcript, in the chat window.
+       No interrupted-turn offer under it: that notice is about the conversation the
+       companion was in the middle of, and a piece of work is not one of them. */
+    async function loadWorkTranscript(task) {
+        try {
+            const history = IS_TAURI
+                ? await tauriInvoke('code_chat_history_rust', { task })
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task)}`);
+            /* The switch may have been turned off, or the task switched, while this was in
+               flight -- in which case what came back is not what the window is showing. */
+            if (chatWorkTask() !== task) { chatWorkShown = chatWorkTask(); return; }
+            chatContainer.innerHTML = '';
+            (history || []).forEach(m => {
+                const div = appendMessage(m.sender, m.text, null, m.timestamp, m.mode);
+                if (div) attachSources(div, m.sources);
+            });
+            if (!(history || []).length) {
+                /* No mode on it: nobody said this, so it carries no mark and is signed by
+                   the companion, which is what an untagged turn means everywhere else the
+                   chat window draws one. */
+                appendMessage(currentAgentName, 'Nothing has been said in this piece of work yet. Ask, and it goes in here.');
+            }
+        } catch (e) {
+            console.warn('Could not load this piece of work', e);
+        }
+    }
+
+    /* A question that was asked, had tools run for it, and was never answered: the app
+       stopped between the two. The log holds what the tools did, so this says so and offers
+       to answer from it. The notice costs nothing to find out, and "Continue" hands the finished
+       results to the model without re-running any of them.
+
+       Offered once the history is on screen, and only for the newest question: asking
+       anything new moves it on, so there is no dismiss to build and nothing to forget. */
+    async function offerInterruptedTurn() {
+        let turn;
+        try {
+            turn = IS_TAURI
+                ? await tauriInvoke('interrupted_turn_rust', { sessionId: currentSessionId })
+                : await (async () => {
+                    const resp = await apiFetch(`/api/turn/interrupted?session_id=${encodeURIComponent(currentSessionId)}`);
+                    return resp.ok ? resp.json() : null;
+                })();
+        } catch (e) {
+            console.warn('Could not check for an interrupted turn', e);
+            return;
+        }
+        if (!turn || !turn.interrupted) return;
+
+        const by = (...statuses) => turn.steps.filter((s) => statuses.includes(s.status));
+        const finished = by('executed', 'failed');
+        const parts = [];
+        if (finished.length) parts.push(`${finished.length} tool${finished.length === 1 ? '' : 's'} finished (${finished.map((s) => s.tool).join(', ')})`);
+        if (by('running').length) parts.push(`${by('running').length} was cut off partway, so what it did is not known`);
+        if (by('rejected').length) parts.push(`${by('rejected').length} was declined`);
+        if (by('undone').length) parts.push(`${by('undone').length} was undone`);
+
+        const card = document.createElement('div');
+        card.className = 'p-3 rounded my-2 text-sm msg-agent self-start mr-8 border border-cyan-500/40 bg-cyan-950/20';
+        card.dataset.interruptedTurn = 'true';
+        const text = document.createElement('div');
+        text.className = 'text-xs font-mono text-cyan-100';
+        text.textContent = `This question was never answered. The app stopped after ${parts.join('; ')}. Continue answers from what is already recorded, without re-running it.`;
+        const button = document.createElement('button');
+        button.className = 'mt-2 text-xs font-mono border border-cyan-500/50 text-cyan-200 px-3 py-1 rounded bg-cyan-950/40 hover:bg-cyan-900/40 cursor-pointer';
+        button.textContent = '\u25B6 Continue';
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            card.remove();
+            await resumeAfterAction(null, { turn: true });
+        });
+        card.appendChild(text);
+        card.appendChild(button);
+        chatContainer.appendChild(card);
+        chatContainer.scrollTop = chatContainer.scrollHeight;
     }
 
     /* Fetched once and reused: the catalogue depends on nothing but the build, so re-fetching
@@ -16073,6 +17459,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // Absent means `auto`, matching llm::REASONING_SETTING's own default -- an
             // install that has never saved this is not an install with reasoning off.
             document.getElementById('setting-reasoning').value = s.llm_reasoning || 'auto';
+            // Defaults on, as the engine's own default does: an unset key and a key set
+            // to true have to look the same here, or the box would say off on an install
+            // where the behaviour is on.
+            document.getElementById('setting-auto-direct').checked = s.auto_router_direct !== false;
             document.getElementById('setting-persona').value = s.persona_type || 'default';
             document.getElementById('setting-custom-directive').value = s.custom_directive || '';
             toggleCustomPersonaField();
@@ -16164,6 +17554,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // allowed to change -- since before anything read it: the HUD beeped either
             // way. Now the saved value reaches the engine that does the beeping.
             applySfx(s.enable_sfx !== false);
+            /* The soundtrack. Off unless it has been asked for, so an untouched install is
+               silent; the volume is a part of one here and a percentage in the control. */
+            applySoundtrack(s.soundtrack_enabled === true,
+                typeof s.soundtrack_volume === 'number' ? s.soundtrack_volume : 0.5);
             // Likewise color_theme: set_aether_setting has been able to write it all
             // along, and the HUD only ever read the browser's own copy, so asking the
             // companion to change its colours changed nothing anyone could see.
@@ -16227,7 +17621,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             personas = IS_TAURI
                 ? await tauriInvoke('list_personas_rust')
-                : await (await apiFetch('/api/personas')).json();
+                : await apiJson('/api/personas');
         } catch (e) {
             // The placeholder option in the markup stays, so the field is still usable.
             console.warn('Could not load the persona list', e);
@@ -16304,6 +17698,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 llm_gateway_url: document.getElementById('setting-gateway-url').value.trim(),
                 llm_gateway_key: document.getElementById('setting-gateway-key').value,
                 llm_reasoning: document.getElementById('setting-reasoning').value,
+                auto_router_direct: document.getElementById('setting-auto-direct').checked,
                 persona_type: document.getElementById('setting-persona').value,
                 custom_directive: document.getElementById('setting-custom-directive').value.trim(),
                 voice_name: document.getElementById('setting-voice').value,
@@ -16364,6 +17759,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .split(',').map(p => p.trim()).filter(Boolean),
                 auto_speak: document.getElementById('setting-autospeak').checked,
                 enable_sfx: document.getElementById('setting-sfx')?.checked !== false,
+                soundtrack_enabled: document.getElementById('setting-soundtrack')?.checked === true,
+                soundtrack_volume:
+                    Number(document.getElementById('setting-soundtrack-volume')?.value ?? 50) / 100,
                 // The theme lives in the browser's own storage, which is where it has to
                 // live for the page to paint before any request completes. Saved here as
                 // well so the two agree -- otherwise the companion's own writes to it are
@@ -16616,6 +18014,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const connectorsList = document.getElementById('connectors-list');
 
+    /* Splits the ARGUMENTS field into arguments, honouring quotes around one that holds a
+       space.
+
+       Splitting on every space is wrong for the commonest connector there is: a program and
+       a path. `dotnet "C:\Users\me\My Projects\BoredMCP.dll"` became two arguments, neither
+       of them a file, and the pane then painted them back joined by a space -- so the field
+       read exactly as it was typed while the stored command could never start. The quotes
+       are the field's own, not a shell's: nothing here is run through a shell, and a quote
+       inside an argument is kept by doubling it or by quoting with the other mark. */
+    function splitArguments(text) {
+        const out = [];
+        let current = '';
+        let started = false;
+        let quote = '';
+        for (const ch of text || '') {
+            if (quote) {
+                if (ch === quote) quote = '';
+                else current += ch;
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+                started = true;
+            } else if (ch === ' ' || ch === '\t') {
+                if (started) out.push(current);
+                current = '';
+                started = false;
+            } else {
+                current += ch;
+                started = true;
+            }
+        }
+        if (started) out.push(current);
+        return out;
+    }
+
     async function fetchConnectors() {
         if (IS_TAURI) return tauriInvoke('connectors_rust');
         const res = await apiFetch('/api/connectors');
@@ -16656,6 +18088,275 @@ document.addEventListener('DOMContentLoaded', () => {
         return res.json();
     }
 
+    async function tryConnectorTool(name, tool, args) {
+        if (IS_TAURI) return tauriInvoke('try_connector_tool_rust', { name, tool, arguments: args });
+        const res = await apiFetch('/api/connectors/try', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, tool, arguments: args }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    /* A scalar the pane can put a field in front of. Anything else -- an object, an array,
+       a schema with no type at all -- falls back to one JSON box for the whole arguments,
+       rather than a form that quietly cannot express what the tool takes. */
+    function simpleField(spec) {
+        if (!spec || typeof spec !== 'object') return null;
+        if (Array.isArray(spec.enum)) return 'enum';
+        if (spec.type === 'string') return 'string';
+        if (spec.type === 'number' || spec.type === 'integer') return spec.type;
+        if (spec.type === 'boolean') return 'boolean';
+        return null;
+    }
+
+    /* The bench: the tool's own schema as a form, the call, and what came back.
+
+       The point of running it here rather than in an outside inspector is that this is the
+       box the AI's call will get -- no network, no home directory, a folder of its own --
+       so a server that works elsewhere and fails here fails here, where it matters. */
+    function buildBench(bench, server, tool, onAnswered) {
+        const schema = tool.input_schema || {};
+        const properties = (schema && typeof schema.properties === 'object' && schema.properties) || {};
+        const names = Object.keys(properties);
+        const required = Array.isArray(schema.required) ? schema.required : [];
+        const kinds = {};
+        names.forEach((n) => { kinds[n] = simpleField(properties[n]); });
+        const asForm = names.length > 0 && names.every((n) => kinds[n]);
+
+        const fields = {};
+        if (asForm) {
+            names.forEach((name) => {
+                const spec = properties[name] || {};
+                const wrap = document.createElement('div');
+                wrap.className = 'mt-1';
+                const label = document.createElement('label');
+                label.className = 'text-[10px] font-mono text-cyan-300 block';
+                label.textContent = name + (required.includes(name) ? ' *' : '')
+                    + (spec.description ? ` — ${spec.description}` : '');
+                let input;
+                if (kinds[name] === 'enum') {
+                    input = document.createElement('select');
+                    spec.enum.forEach((choice) => {
+                        const option = document.createElement('option');
+                        option.value = String(choice);
+                        option.textContent = String(choice);
+                        input.appendChild(option);
+                    });
+                } else if (kinds[name] === 'boolean') {
+                    input = document.createElement('select');
+                    ['', 'true', 'false'].forEach((choice) => {
+                        const option = document.createElement('option');
+                        option.value = choice;
+                        option.textContent = choice || '(left out)';
+                        input.appendChild(option);
+                    });
+                } else {
+                    input = document.createElement('input');
+                    input.type = kinds[name] === 'string' ? 'text' : 'number';
+                    if (kinds[name] === 'integer') input.step = '1';
+                }
+                input.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 '
+                    + 'text-[10px] font-mono text-slate-200';
+                fields[name] = { input, kind: kinds[name] };
+                wrap.append(label, input);
+                bench.appendChild(wrap);
+            });
+        } else if (names.length) {
+            const label = document.createElement('label');
+            label.className = 'text-[10px] font-mono text-cyan-300 block mt-1';
+            label.textContent = 'ARGUMENTS as JSON (this tool takes more than plain values)';
+            const box = document.createElement('textarea');
+            box.rows = 3;
+            box.value = '{}';
+            box.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 '
+                + 'text-[10px] font-mono text-slate-200';
+            fields.__json = { input: box, kind: 'json' };
+            bench.append(label, box);
+        } else {
+            const none = document.createElement('p');
+            none.className = 'text-[10px] font-mono text-slate-500 mt-1';
+            none.textContent = 'This tool takes no arguments.';
+            bench.appendChild(none);
+        }
+
+        const run = document.createElement('button');
+        run.type = 'button';
+        run.className = 'mt-1 text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+            + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer';
+        run.textContent = 'Run it';
+
+        const out = document.createElement('div');
+        out.className = 'font-mono text-[10px] leading-snug mt-1 whitespace-pre-wrap break-words';
+
+        run.addEventListener('click', async () => {
+            let args = {};
+            if (fields.__json) {
+                try {
+                    args = JSON.parse(fields.__json.input.value || '{}');
+                } catch (err) {
+                    out.textContent = `That is not JSON: ${err.message}`;
+                    return;
+                }
+            } else {
+                Object.entries(fields).forEach(([name, field]) => {
+                    const raw = field.input.value;
+                    if (raw === '') return;
+                    if (field.kind === 'boolean') args[name] = raw === 'true';
+                    else if (field.kind === 'number' || field.kind === 'integer') args[name] = Number(raw);
+                    else args[name] = raw;
+                });
+            }
+            run.disabled = true;
+            run.textContent = 'Running…';
+            out.textContent = '';
+            try {
+                const attempt = await tryConnectorTool(server.name, tool.name, args);
+                showAttempt(out, attempt);
+                if (attempt.answered && onAnswered) onAnswered();
+            } catch (err) {
+                out.textContent = `AETHER1 could not run it: ${err.message || err}`;
+            } finally {
+                run.disabled = false;
+                run.textContent = 'Run it';
+            }
+        });
+
+        bench.append(run, out);
+    }
+
+    /* What came back, in the order it is worth reading: whether the tool answered, the
+       words the AI would have been handed, then the server's own result and error output
+       for when those words are not enough. */
+    function showAttempt(out, attempt) {
+        out.textContent = '';
+        const verdict = document.createElement('p');
+        verdict.className = attempt.answered ? 'text-emerald-300' : 'text-red-400';
+        verdict.textContent = attempt.answered
+            ? `It answered in ${attempt.millis} ms. It can now be allowed to run without being asked.`
+            : `It did not answer (${attempt.millis} ms). It stays on the ask-me list.`;
+        out.appendChild(verdict);
+
+        const said = document.createElement('p');
+        said.className = 'text-slate-300 mt-1';
+        said.textContent = `What the AI would be given:\n${attempt.model_text}`;
+        out.appendChild(said);
+
+        if (attempt.result) {
+            const raw = document.createElement('details');
+            raw.className = 'mt-1 text-slate-400';
+            const summary = document.createElement('summary');
+            summary.className = 'cursor-pointer text-cyan-300';
+            summary.textContent = 'What the server actually sent';
+            const body = document.createElement('pre');
+            body.className = 'whitespace-pre-wrap break-words';
+            body.textContent = JSON.stringify(attempt.result, null, 2);
+            raw.append(summary, body);
+            out.appendChild(raw);
+        }
+
+        if (attempt.stderr) {
+            const err = document.createElement('p');
+            err.className = 'text-amber-300 mt-1';
+            err.textContent = `On its error output:\n${attempt.stderr}`;
+            out.appendChild(err);
+        }
+    }
+
+    async function fetchConnectorRecipes() {
+        if (IS_TAURI) return tauriInvoke('connector_recipes_rust');
+        const res = await apiFetch('/api/connectors/recipes');
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        return res.json();
+    }
+
+    async function addConnectorRecipe(id, folder) {
+        if (IS_TAURI) return tauriInvoke('add_connector_recipe_rust', { id, folder: folder || null });
+        const res = await apiFetch('/api/connectors/recipes/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id, folder: folder || null }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    /* The recipes the backend knows, one row each. Text goes in with textContent: a recipe's
+       words are ours, but the habit costs nothing and the folder box is the operator's. */
+    async function renderConnectorRecipes() {
+        const box = document.getElementById('connector-recipes');
+        const errorEl = document.getElementById('connector-recipe-error');
+        if (!box) return;
+        let recipes = [];
+        try {
+            recipes = await fetchConnectorRecipes();
+        } catch (err) {
+            box.textContent = `The recipes could not be read: ${err.message || err}`;
+            return;
+        }
+        box.textContent = '';
+        for (const r of recipes) {
+            const row = document.createElement('div');
+            row.className = 'border border-cyan-500/40 rounded p-2 bg-slate-900';
+            row.dataset.recipe = r.id;
+            const head = document.createElement('div');
+            head.className = 'text-xs font-mono text-cyan-300';
+            head.textContent = `${r.title} (${r.command})`;
+            row.appendChild(head);
+            const about = document.createElement('p');
+            about.className = 'text-[10px] font-mono text-slate-400 leading-snug';
+            about.textContent = r.summary + (r.caveat ? ` ${r.caveat}` : '');
+            row.appendChild(about);
+            let folderEl = null;
+            if (r.folder) {
+                folderEl = document.createElement('input');
+                folderEl.type = 'text';
+                folderEl.placeholder = '/absolute/path/to/a/folder';
+                folderEl.autocomplete = 'off';
+                folderEl.setAttribute('aria-label', `Folder for ${r.title}`);
+                folderEl.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200 mt-1';
+                row.appendChild(folderEl);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'flex items-center gap-2 mt-1';
+            if (r.needs_network) {
+                const no = document.createElement('span');
+                no.className = 'text-[10px] font-mono text-slate-400';
+                no.textContent = 'Cannot be added yet.';
+                actions.appendChild(no);
+            } else if (r.added) {
+                const done = document.createElement('span');
+                done.className = 'text-[10px] font-mono text-slate-400';
+                done.textContent = 'Already added.';
+                actions.appendChild(done);
+            } else {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'text-xs font-mono text-cyan-300 hover:text-cyan-100 border border-cyan-500/40 rounded px-2 py-1 bg-cyan-950/40 cursor-pointer';
+                btn.textContent = 'Add';
+                btn.addEventListener('click', async () => {
+                    if (errorEl) errorEl.textContent = '';
+                    btn.disabled = true;
+                    try {
+                        await addConnectorRecipe(r.id, folderEl ? folderEl.value.trim() : '');
+                        await loadConnectors();
+                    } catch (err) {
+                        if (errorEl) errorEl.textContent = String(err.message || err);
+                        btn.disabled = false;
+                    }
+                });
+                actions.appendChild(btn);
+                const install = document.createElement('span');
+                install.className = 'text-[10px] font-mono text-slate-500';
+                install.textContent = r.install || '';
+                actions.appendChild(install);
+            }
+            row.appendChild(actions);
+            box.appendChild(row);
+        }
+    }
+
     function renderConnectors(servers) {
         if (!connectorsList) return;
         connectorsList.textContent = '';
@@ -16678,7 +18379,13 @@ document.addEventListener('DOMContentLoaded', () => {
             name.textContent = server.name;
             const command = document.createElement('span');
             command.className = 'font-mono text-[10px] text-slate-500 truncate';
-            command.textContent = [server.command].concat(server.args || []).join(' ');
+            /* Quoted back when an argument holds a space, so the line shows how the
+               arguments were actually split rather than a space-joined string that reads
+               the same whether the split was right or wrong. */
+            command.textContent = [server.command]
+                .concat(server.args || [])
+                .map((part) => (/[ \t]/.test(part) ? `"${part}"` : part))
+                .join(' ');
             head.append(name, command);
 
             const check = document.createElement('button');
@@ -16722,12 +18429,23 @@ document.addEventListener('DOMContentLoaded', () => {
             card.appendChild(status);
 
             (server.tools || []).forEach((tool) => {
+                const line = document.createElement('div');
+                line.className = 'flex items-start gap-2 mt-1.5';
+
                 const row = document.createElement('label');
-                row.className = 'flex items-start gap-2 mt-1.5 cursor-pointer';
+                row.className = 'flex items-start gap-2 cursor-pointer flex-1 min-w-0';
                 const box = document.createElement('input');
                 box.type = 'checkbox';
                 box.className = 'mt-0.5 rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0';
                 box.checked = (server.allowed || []).includes(tool.name);
+                /* A tool that has never answered cannot be given the strongest grant in the
+                   pane. Check proves a server can list, not that its tools work, and the
+                   backend refuses this too -- the disabled box is so the reason is read
+                   before the press, not after it. */
+                box.disabled = !tool.answered && !box.checked;
+                box.title = box.disabled
+                    ? 'Press Try first. A tool can run without being asked only once it has answered here.'
+                    : 'Let this one tool of this one connector run without being asked.';
                 box.addEventListener('change', async () => {
                     box.disabled = true;
                     try {
@@ -16744,14 +18462,50 @@ document.addEventListener('DOMContentLoaded', () => {
                 text.append(label, document.createTextNode(
                     ` — ${tool.description || 'the connector gave no description'}`
                 ));
+                if (tool.answered) {
+                    const seen = document.createElement('span');
+                    seen.className = 'connector-answered text-emerald-300';
+                    seen.textContent = ' · answered here';
+                    text.appendChild(seen);
+                }
                 row.append(box, text);
-                card.appendChild(row);
+
+                const bench = document.createElement('div');
+                bench.className = 'hidden mt-1 ml-5 border-l border-cyan-500/30 pl-2';
+
+                const tryIt = document.createElement('button');
+                tryIt.type = 'button';
+                tryIt.className = 'text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+                    + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer shrink-0';
+                tryIt.textContent = 'Try';
+                /* Unlocking the tick is done here rather than by reloading the pane:
+                   a repaint throws away the bench, and with it the result the operator
+                   pressed Try to read. */
+                const unlock = () => {
+                    tool.answered = true;
+                    box.disabled = false;
+                    box.title = 'Let this one tool of this one connector run without being asked.';
+                    if (!text.querySelector('.connector-answered')) {
+                        const seen = document.createElement('span');
+                        seen.className = 'connector-answered text-emerald-300';
+                        seen.textContent = ' · answered here';
+                        text.appendChild(seen);
+                    }
+                };
+                tryIt.addEventListener('click', () => {
+                    const nowHidden = bench.classList.toggle('hidden');
+                    if (!nowHidden && !bench.childElementCount) buildBench(bench, server, tool, unlock);
+                });
+
+                line.append(row, tryIt);
+                card.append(line, bench);
             });
 
             if ((server.tools || []).length) {
                 const note = document.createElement('p');
                 note.className = 'font-mono text-[10px] text-slate-500 leading-snug mt-1';
-                note.textContent = 'Ticked tools run without asking. The rest are put to you each time.';
+                note.textContent = 'Try runs the tool here, in the same sandbox the AI would get. '
+                    + 'Ticked tools then run without asking; the rest are put to you each time.';
                 card.appendChild(note);
             }
             connectorsList.appendChild(card);
@@ -16769,6 +18523,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!connectorsList) return;
         try {
             renderConnectors(await fetchConnectors());
+            renderConnectorRecipes();
         } catch (err) {
             connectorsList.textContent = '';
             const failed = document.createElement('p');
@@ -16788,7 +18543,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const next = {
             name: nameEl.value.trim(),
             command: commandEl.value.trim(),
-            args: (argsEl?.value || '').split(' ').map((a) => a.trim()).filter(Boolean),
+            args: splitArguments(argsEl?.value || ''),
         };
         try {
             const current = (await fetchConnectors()).map(asSaved);
@@ -16810,6 +18565,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const noteEditor = document.getElementById('note-editor');
     const noteSaveStatus = document.getElementById('note-save-status');
     const noteLinked = document.getElementById('note-linked');
+    const noteSeal = document.getElementById('note-seal');
+    const noteSealText = document.getElementById('note-seal-text');
+    const noteSealCopy = document.getElementById('note-seal-copy');
+    const noteSealCopyText = document.getElementById('note-seal-copy-text');
+    const btnSealAccept = document.getElementById('btn-seal-accept');
+    const btnSealRestore = document.getElementById('btn-seal-restore');
     const btnNoteEdit = document.getElementById('btn-note-edit');
     const btnNoteSave = document.getElementById('btn-note-save');
     const btnNoteCancel = document.getElementById('btn-note-cancel');
@@ -16847,6 +18608,42 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
+    }
+
+    async function sealAction(kind, name) {
+        if (IS_TAURI) return tauriInvoke(`vault_seal_${kind}_rust`, { name });
+        const res = await apiFetch(`/api/vault/seal/${kind}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+    }
+
+    /* What the vault says about this note's text against what the app last wrote. Nothing
+       is drawn for a note that is as it was left. */
+    function renderSeal(seal) {
+        const state = seal && seal.state;
+        const who = seal && seal.author ? seal.author : 'the app';
+        const messages = {
+            changed: `This note was changed outside the app after ${who} last wrote it. Aurora is reading the sealed copy, not this text, until you choose.`,
+            removed: `This note was deleted outside the app after ${who} last wrote it. Aurora is reading the sealed copy.`,
+            new: 'This note was put here outside the app and has never been sealed, so Aurora treats it as something she did not write.',
+            unverifiable: 'The seal on this vault cannot be checked, so none of its notes can be confirmed to be what was written.',
+        };
+        const message = messages[state];
+        noteSeal.classList.toggle('hidden', !message);
+        noteSealText.textContent = message || '';
+        btnSealAccept.dataset.whole = state === 'unverifiable' ? '1' : '';
+        const actionable = state === 'changed' || state === 'removed' || state === 'new' || state === 'unverifiable';
+        btnSealAccept.classList.toggle('hidden', !actionable || state === 'removed');
+        btnSealAccept.textContent = state === 'unverifiable'
+            ? "Start a new seal from what's on disk"
+            : "Keep what's on disk";
+        btnSealRestore.classList.toggle('hidden', !(state === 'changed' || state === 'removed'));
+        const copy = seal && seal.sealed;
+        noteSealCopy.classList.toggle('hidden', !copy);
+        noteSealCopyText.textContent = copy || '';
     }
 
     async function undoNoteSave(name) {
@@ -17085,6 +18882,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 noteLinked.textContent = '';
                 noteLinked.classList.add('hidden');
             }
+            renderSeal(view.seal);
             btnNoteEdit.disabled = !!view.truncated;
             btnNoteEdit.title = view.truncated
                 ? 'This note is too big to show in full, so editing it here would cut it short. Open the folder.'
@@ -17192,6 +18990,28 @@ document.addEventListener('DOMContentLoaded', () => {
             btnNoteSave.disabled = false;
         }
     });
+
+    for (const [button, kind, said] of [
+        [btnSealAccept, 'accept', 'Kept. It is sealed as yours from now on.'],
+        [btnSealRestore, 'restore', 'Put back the sealed copy.'],
+    ]) {
+        button.addEventListener('click', async () => {
+            if (!openNoteName) return;
+            voiceEngine.playSFX('click');
+            button.disabled = true;
+            try {
+                /* "*" is the whole vault: a seal that cannot be trusted is started over, not
+                   mended one note at a time. */
+                await sealAction(kind, button.dataset.whole === '1' ? '*' : openNoteName);
+                await openNote(openNoteName);
+                showNoteStatus(said);
+            } catch (err) {
+                showNoteStatus(`Could not do that: ${err.message || err}`, 'bad');
+            } finally {
+                button.disabled = false;
+            }
+        });
+    }
 
     btnNoteUndo.addEventListener('click', async () => {
         if (!openNoteName) return;
@@ -18284,6 +20104,107 @@ document.addEventListener('DOMContentLoaded', () => {
         if (box) box.checked = on;
     }
 
+    /* The soundtrack switch and its volume, kept in step the same way the SFX switch is:
+       the controls, the saved setting and the thing making the sound are one state, not
+       three. js/soundtrack.js does the work; this is only the wiring. */
+    function applySoundtrack(on, volume) {
+        const box = document.getElementById('setting-soundtrack');
+        if (box) box.checked = on;
+        const slider = document.getElementById('setting-soundtrack-volume');
+        if (slider && typeof volume === 'number') slider.value = String(Math.round(volume * 100));
+        window.Aether1Soundtrack?.configure({
+            enabled: on,
+            volume: typeof volume === 'number'
+                ? volume
+                : Number(slider?.value ?? 50) / 100
+        });
+    }
+
+    /* What the soundtrack is actually doing, under its volume slider, refreshed only while
+       that part of Settings is on screen.
+       It says the sound and not the switch on purpose. "Playing" is a claim about what was
+       started; every way this can go quiet -- the content security policy refusing the
+       engine inside the audio worklet, a browser that has had no click yet, a volume at
+       zero -- leaves the switch on and the pane would otherwise say everything is fine.
+       The level comes off the engine's own analyser, so the line is reporting sound. */
+    const SOUNDTRACK_NOTE = 'Each mode has its own score, a few hundred bytes of text in '
+        + 'frontend/soundtrack/, played here rather than recorded. It rises and falls with '
+        + 'what the machine is doing.';
+    function describeSoundtrack() {
+        const note = document.getElementById('setting-soundtrack-note');
+        if (!note || note.offsetParent === null) return;
+        const state = window.Aether1Soundtrack?.state();
+        if (!state || !state.enabled) { note.textContent = SOUNDTRACK_NOTE; return; }
+        if (state.failure) {
+            note.textContent = `The soundtrack could not start: ${state.failure}`;
+            return;
+        }
+        if (state.waitingForGesture) {
+            note.textContent = 'Loaded and waiting for a click: a browser will not start '
+                + 'audio until the page has been touched.';
+            return;
+        }
+        if (!state.playing) { note.textContent = 'Starting\u2026'; return; }
+        const heard = state.level > 0.002 ? '' : ' \u2014 but nothing is coming out of it';
+        note.textContent = `Playing ${state.mode}, intensity `
+            + `${Math.round(state.intensity * 100)}% at ${Math.round(state.load * 100)}% `
+            + `processor load${heard}.`;
+    }
+    setInterval(describeSoundtrack, 1000);
+
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 
@@ -18841,6 +20762,15 @@ document.addEventListener('DOMContentLoaded', () => {
         applySfx(e.target.checked);
     });
 
+    /* Both take effect as they are moved rather than on Save: music you cannot hear while
+       choosing its volume is a control you have to guess at. Save still writes them. */
+    document.getElementById('setting-soundtrack')?.addEventListener('change', (e) => {
+        applySoundtrack(e.target.checked);
+    });
+    document.getElementById('setting-soundtrack-volume')?.addEventListener('input', (e) => {
+        window.Aether1Soundtrack?.configure({ volume: Number(e.target.value) / 100 });
+    });
+
     document.querySelectorAll('.quick-chip').forEach(chip => {
         chip.addEventListener('click', () => {
             const cmd = chip.getAttribute('data-cmd');
@@ -18948,6 +20878,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // listeners -- the module switches hide those same entries.
     initStudio();
     initChatModules();
+    /* The strip under the mode strip: which piece of work Chat can be opened on. After
+       initStudio, like the rest of the chat column's furniture; it draws nothing until
+       whoami and the task list have both answered. */
+    initWorkInChat();
     // The window opens in Chat, so the strip has to say what Chat brings before anybody
     // presses anything. Not awaited: a line over the conversation is not worth holding
     // the rest of the start-up for.

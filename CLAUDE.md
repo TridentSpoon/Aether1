@@ -44,6 +44,14 @@ sudo apt-get install -y --no-install-recommends build-essential pkg-config libss
   libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 ```
 
+The container's Rust is also usually too old. The failure names crates of the code graph
+rather than anything of this project's — `relate@1.4.0 requires rustc 1.99` — so it reads like
+a dependency problem and is not:
+
+```bash
+rustup update stable
+```
+
 Everything below runs from `src-tauri/`, except the guard scripts, which run from the root:
 
 ```bash
@@ -60,13 +68,34 @@ failure and it reproduces on a clean checkout.
 
 ## Seeing a change actually work
 
-`aether1 --serve` binds loopback on 8378 with no token, so the real app can be driven over
-HTTP and with Playwright (Chromium is preinstalled). Point `HOME` at a scratch directory so the
-vault starts clean:
+`aether1 --serve` binds loopback on 8378, so the real app can be driven over HTTP and with
+Playwright (Chromium is preinstalled). Point `HOME` at a scratch directory so the vault starts
+clean:
 
 ```bash
 HOME=/tmp/scratch ./src-tauri/target/debug/aether1 --serve
 ```
+
+**It is not open — this said "with no token" for a while after it stopped being true, and
+every session that believed it lost a cycle to `{"error":"pairing required"}`.** Two things
+are needed now:
+
+```bash
+T=$(cat backend/serve_local_token)                       # 0600, written at startup
+curl -H "Authorization: Bearer $T" http://127.0.0.1:8378/api/settings          # a read
+curl -H "Authorization: Bearer $T" -H 'Origin: http://127.0.0.1:8378' \
+     -H 'Content-Type: application/json' -X POST \
+     http://127.0.0.1:8378/api/settings -d '{...}'                            # a write
+```
+
+A write also needs an `Origin` whose authority equals the `Host` header (`server.rs`,
+`foreign_page`), so spell localhost the same way in the URL and in the header or the write is
+refused as coming from another site.
+
+**A stand-in cloud provider is possible, and is how a paid turn gets measured.** Set
+`llm_provider` to `gateway` and `llm_gateway_url` to a logging server of your own on
+loopback: `net::require_forwarding` takes no URL and refuses only in local-only mode. The
+stub has to answer SSE, because the OpenAI path asks with `"stream": true` first.
 
 **`HOME` does not move the database, and the settings are in the database.** A binary run out
 of the checkout finds `frontend/` beside it and uses the repo as its root, so the database is

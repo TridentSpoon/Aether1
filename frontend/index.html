@@ -581,6 +581,27 @@
                 <span id="mode-strip-where" class="mode-strip-where hidden"></span>
             </div>
 
+            <!-- The piece of work in focus, and whether Chat is open on it.
+                 Step one of the shared workspace: a Code task is the thing Chat, Code and
+                 Terminal all open, and this is where Chat says which one and lets you put
+                 this conversation into it. With the switch on, what you type here goes into
+                 that task's transcript -- the companion still answering, marked as said in
+                 Chat -- so a Code follow-up can see it. Off at every start, never
+                 remembered: a question landing in a piece of work because a window
+                 yesterday was left switched on is the one thing this must not do.
+                 Drawn in Chat only, and only in the owner's window; a task has no space of
+                 its own, so nobody else's turn may reach one (see commands::chat_task).
+                 js/app.js: initWorkInChat. -->
+            <div id="work-strip" class="work-strip hidden">
+                <span class="work-strip-label">WORK</span>
+                <span id="work-strip-name" class="work-strip-name">&mdash;</span>
+                <label class="work-strip-switch">
+                    <input type="checkbox" id="work-strip-open" class="work-strip-box">
+                    <span>Open in Chat</span>
+                </label>
+                <span id="work-strip-note" class="work-strip-note"></span>
+            </div>
+
             <!-- The bar on a screen that belongs to nobody.
                  A phone is one person's and carries their authority; a screen on a kitchen
                  wall is nobody's in particular, so it is marked shared when it pairs and it
@@ -760,6 +781,17 @@
                     <button type="button" id="btn-code-new-project" class="hidden text-slate-500 hover:text-cyan-300 shrink-0" title="Make a new project folder under ~/Projects and work there">New project...</button>
                     <button type="button" id="btn-code-journal" class="text-slate-500 hover:text-cyan-300 shrink-0" title="See actions the coding engine actually ran in this task">actions</button>
                     <button type="button" id="btn-code-checkpoints" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Review saved project checkpoints">checkpoints</button>
+                    <!-- The scratch space: what one piece of work has left for the next.
+                         Published results only -- a task's own slot is its working space and
+                         nothing else's business. See src-tauri/src/code_scratch.rs. -->
+                    <button type="button" id="btn-code-scratch" class="text-slate-500 hover:text-cyan-300 shrink-0" title="See results one piece of work has handed to the others">hand-offs</button>
+                    <!-- The foreman: a goal becomes a list of jobs, and nothing reaches the
+                         board until the operator says so. See src-tauri/src/code_foreman.rs. -->
+                    <button type="button" id="btn-code-plan" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Break a goal into pieces of work">plan</button>
+                    <!-- Unattended work: what is waiting to run on its own and what already
+                         ran. There is no "running" row, on purpose -- see
+                         src-tauri/src/code_unattended.rs. -->
+                    <button type="button" id="btn-code-unattended" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Set pieces of work going on their own, and see what has run">on its own</button>
                     <button type="button" id="btn-code-chat-clear" class="text-slate-500 hover:text-cyan-300 shrink-0" title="Forget what was said in this task; the task itself stays in the list">clear this task</button>
                 </div>
                 <!-- A new project in ~/Projects, the operator's chosen place for them, made the
@@ -768,6 +800,18 @@
                 <div id="code-new-project" class="hidden px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs font-mono"></div>
                 <div id="code-checkpoint-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <div id="code-journal-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodeScratch. Everything in here was written by a model
+                     inside a box, so it is shown as what it claims to be and never run. -->
+                <div id="code-scratch-list" class="hidden max-h-48 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodePlan. The jobs a model wrote: read, edited and kept or
+                     dropped by the operator before any of them becomes a task. -->
+                <div id="code-plan-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- Drawn by loadCodeUnattended. -->
+                <div id="code-unattended-panel" class="hidden max-h-72 overflow-y-auto px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
+                <!-- What this task is for, when the foreman wrote it down rather than the
+                     operator. Shown rather than typed into the box: words nobody said should
+                     not sit in the composer as though they had been. Drawn by paintCodeTaskBrief. -->
+                <div id="code-task-brief" class="hidden px-4 py-2 bg-slate-950/80 border-b border-cyan-500/20 text-xs"></div>
                 <!-- The two choices that decide whether this panel can change anything: the
                      Edit switch and the project folder. Both start off, and the operator asked
                      to be given them at the start rather than finding out by being told no
@@ -918,6 +962,17 @@
                          points, and this line is the only visible sign the folder has a link
                          in it at all -- everything else about such a note looks ordinary. -->
                     <div id="note-linked" class="hidden text-[10px] font-mono text-slate-400"></div>
+                    <!-- Shown when the note's text on disk is no longer what the app last
+                         wrote: it was changed from outside. The companion is reading the
+                         sealed copy until the operator says which one is right. -->
+                    <div id="note-seal" class="hidden border border-amber-500/40 rounded p-2 text-[11px] font-mono text-amber-300 space-y-2">
+                        <div id="note-seal-text"></div>
+                        <div class="flex items-center gap-3">
+                            <button type="button" id="btn-seal-accept" class="text-emerald-300 hover:text-emerald-100 cursor-pointer">Keep what's on disk</button>
+                            <button type="button" id="btn-seal-restore" class="text-amber-300 hover:text-amber-100 cursor-pointer">Restore the sealed copy</button>
+                        </div>
+                        <details id="note-seal-copy" class="hidden"><summary class="cursor-pointer text-slate-400">The sealed copy</summary><pre id="note-seal-copy-text" class="whitespace-pre-wrap text-slate-300 mt-1"></pre></details>
+                    </div>
                     <div id="notes-body" class="flex-1 min-h-0 overflow-y-auto bg-slate-900/60 border border-cyan-500/20 rounded p-4 text-sm text-slate-200 leading-relaxed note-render">
                         <p class="text-xs font-mono text-slate-500">Pick a note above.</p>
                     </div>
@@ -1598,7 +1653,10 @@
                         <h4 class="profile-card-title">Who lives here</h4>
                         <p class="profile-card-hint">
                             One AETHER1 on this machine, which each of you talks to as
-                            yourself. Conversations and memories are each person&rsquo;s own.
+                            yourself. Conversations and memories are each person&rsquo;s own. What the
+                            companion has settled about <em>herself</em> is each person&rsquo;s own
+                            too, unless you share her: everybody sharing one companion settles
+                            those things together.
                             The sandbox, what may leave this machine and the four autonomy
                             levels are the machine&rsquo;s and are not per person &mdash; a
                             boundary you can have four of is not a boundary.
@@ -2455,6 +2513,17 @@
                                     every turn -- and on a cloud provider, a second reply's worth of
                                     money.
                                 </p>
+                                <label class="flex items-start gap-2 pt-1 cursor-pointer">
+                                    <input id="setting-auto-direct" type="checkbox" class="mt-0.5 accent-cyan-400">
+                                    <span class="text-[10px] font-mono text-slate-400 leading-snug">
+                                        Let Auto skip the thinking on a straightforward question.
+                                        The router already sorts every message before it is answered;
+                                        where it is sure the question is a simple one, the model is
+                                        asked for the answer rather than for a think-it-over, and the
+                                        line above the reply says so. It only ever takes thinking
+                                        away, never adds it, and it does nothing unless Auto is on.
+                                    </span>
+                                </label>
                             </div>
 
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2926,6 +2995,31 @@
                         <input id="setting-sfx" type="checkbox" checked class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
                         <label for="setting-sfx" class="text-xs font-mono text-slate-300">Interface sound effects (clicks, alerts)</label>
                     </div>
+
+                    <!-- The soundtrack. Off until asked for: a desktop program that starts
+                         playing music the first time it is opened is one somebody closes.
+                         See js/soundtrack.js for why a mode's music is text and not a file. -->
+                    <div class="flex items-center gap-2">
+                        <input id="setting-soundtrack" type="checkbox" class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
+                        <label for="setting-soundtrack" class="text-xs font-mono text-slate-300">Soundtrack: let the mode play its own music</label>
+                    </div>
+                    <div class="space-y-1 pl-6">
+                        <label for="setting-soundtrack-volume" class="text-[10px] font-mono text-cyan-300 block">SOUNDTRACK VOLUME</label>
+                        <input id="setting-soundtrack-volume" type="range" min="0" max="100" step="1" value="50" class="w-full">
+                        <p id="setting-soundtrack-note" class="text-[10px] font-mono text-slate-400 leading-snug">
+                            Each mode has its own score, a few hundred bytes of text in
+                            <span class="text-cyan-300">frontend/soundtrack/</span>, played here rather than
+                            recorded. It rises and falls with what the machine is doing.
+                        </p>
+                    </div>
+
+                    <!-- What the companion has written, when she has written anything.
+                         Hidden until there is something in it rather than shown empty:
+                         compose_song is a tool she may never be asked to use. -->
+                    <div id="setting-songs-wrap" class="space-y-1 pl-6 hidden">
+                        <label class="text-[10px] font-mono text-cyan-300 block">WHAT AURORA HAS WRITTEN</label>
+                        <div id="setting-songs" class="space-y-1"></div>
+                    </div>
                         </div>
                     </details>
 
@@ -3033,6 +3127,15 @@
                         <div class="text-[10px] font-mono text-slate-400">Reading the list&hellip;</div>
                     </div>
 
+                    <label class="text-xs font-mono text-cyan-300 block mb-1">RECIPES</label>
+                    <p class="text-[10px] font-mono text-slate-400 leading-snug mb-2">
+                        Ready-made settings for the reference servers. Pressing Add is your say-so: the
+                        recipe is saved, the connector is started once to see what it offers, and it stays
+                        in the sandbox like any other. AETHER1 does not install the program for you.
+                    </p>
+                    <div id="connector-recipes" class="space-y-2 mb-3"></div>
+                    <span id="connector-recipe-error" class="text-[10px] font-mono text-red-400 block mb-3"></span>
+
                     <details id="connector-add" class="border border-cyan-500/40 rounded p-2 bg-slate-900">
                         <summary class="text-xs font-mono text-cyan-300 cursor-pointer">+ Add a connector</summary>
                         <div class="mt-2 space-y-2">
@@ -3051,8 +3154,9 @@
                                 <input id="connector-args" type="text" placeholder="-y @modelcontextprotocol/server-everything" autocomplete="off"
                                        class="w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 text-xs font-mono text-slate-200">
                                 <p class="text-[10px] font-mono text-slate-500 leading-snug mt-1">
-                                    One per space. The program is run directly, never through a shell, so
-                                    quotes and pipes are not read as syntax.
+                                    One per space, and put quotes round one that contains a space, such as
+                                    a path. The program is run directly, never through a shell, so the
+                                    quotes are read here and nothing else is: a pipe is just a character.
                                 </p>
                             </div>
                             <div class="flex items-center gap-2">
@@ -4060,6 +4164,9 @@
     <script src="js/hologram/avatar-loader.js?v=1"></script>
     <script src="js/hologram/animate.js?v=41"></script>
     <script src="js/voice.js?v=20"></script>
+    <!-- The soundtrack. A plain script that imports the engine only once the
+         setting is on, so an install with it off fetches none of it. -->
+    <script src="js/soundtrack.js?v=1"></script>
     <script src="js/notes-graph.js?v=1"></script>
     <script src="vendor/xterm/xterm.js?v=1"></script>
     <script src="vendor/xterm/addon-fit.js?v=1"></script>

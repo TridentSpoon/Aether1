@@ -59,6 +59,10 @@ pub const MAIN: &str = "main";
 pub const MAX_TASKS: usize = 50;
 pub const MAX_TITLE: usize = 120;
 
+/// How long a brief may be. Four or five paragraphs: enough to say what to do and how to
+/// tell it worked, and short enough that the panel can show the whole of it.
+pub const MAX_BRIEF: usize = 2000;
+
 /// How far down a transcript the fallback title looks for something to call the task.
 const TITLE_FROM_CHARS: usize = 56;
 
@@ -103,6 +107,14 @@ pub struct Task {
     /// task its kind, not the whole list its parse -- see `all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// What this task is for, when something other than the operator wrote it down.
+    ///
+    /// Step E: the foreman turns a goal into briefs, and a brief is what makes a minted task
+    /// worth having -- a title alone is a reminder, a brief is work. Shown beside the
+    /// composer rather than put into the transcript, because a brief nobody said out loud
+    /// should not appear as though the operator had typed it. See `code_foreman`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
 }
 
 impl Task {
@@ -116,6 +128,7 @@ impl Task {
             engine_session: None,
             checkpoint: None,
             kind: None,
+            brief: None,
         }
     }
 
@@ -260,12 +273,36 @@ pub fn create(db: &MemoryDb, title: &str) -> Result<Task, String> {
         engine_session: None,
         checkpoint: None,
         kind: None,
+        brief: None,
     };
     tasks.insert(0, task.clone());
     store(db, &tasks)?;
     db.set_setting(CURRENT, &Value::String(task.id.clone()))
         .map_err(|why| format!("could not remember which task is open: {why}"))?;
     Ok(task)
+}
+
+/// Whether a title would be accepted, without creating anything.
+///
+/// Split out so a caller making several tasks at once can ask before it writes any of them:
+/// `code_foreman::mint` creates one task per job, and a refusal half way would leave a list
+/// the operator cannot press again without duplicating what is already there.
+pub fn check_title(title: &str) -> Result<(), String> {
+    checked_title(title).map(|_| ())
+}
+
+/// Whether there is room on the board for `more` tasks, without creating anything. Same
+/// reason as `check_title`.
+pub fn room_for(db: &MemoryDb, more: usize) -> Result<(), String> {
+    let have = all(db).len();
+    if have + more > MAX_TASKS {
+        return Err(format!(
+            "there is room for {} more tasks and this would add {more} -- finish or delete \
+             some first",
+            MAX_TASKS.saturating_sub(have)
+        ));
+    }
+    Ok(())
 }
 
 /// A title that is safe to store and to draw. Newlines go because a task name is one line in
@@ -353,6 +390,18 @@ pub fn set_checkpoint(db: &MemoryDb, id: &str, reference: Option<&str>) -> Resul
 /// HTTP request and a Tauri call all mean the same thing by "review".
 pub fn work_kind(key: &str) -> Option<crate::llm::seats::Kind> {
     crate::llm::seats::Kind::from_key(key).filter(|kind| kind.is_work())
+}
+
+/// Writes down what a task is for, or clears it.
+///
+/// Clipped rather than refused: a brief comes from a model, and one that ran long is still
+/// useful work to hand an operator -- losing the whole plan over a paragraph would not be.
+pub fn set_brief(db: &MemoryDb, id: &str, brief: Option<&str>) -> Result<Task, String> {
+    let brief = brief
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(MAX_BRIEF).collect::<String>());
+    edit(db, id, |task| task.brief = brief.clone())
 }
 
 /// Says what kind of work a task is, or clears it when `kind` is None or empty.
@@ -537,6 +586,9 @@ pub struct Listed {
     /// table of labels in the frontend that could drift from `seats::Kind::label`.
     pub kind: Option<String>,
     pub kind_label: Option<String>,
+    /// What the task is for, when the foreman wrote it down. The panel shows it beside the
+    /// composer; see `Task::brief`.
+    pub brief: Option<String>,
 }
 
 /// The whole list, ready to draw: pinned first, then open, then finished, each group newest
@@ -554,11 +606,7 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
             let session = task.session();
             let messages = db.get_messages(&session, 200).unwrap_or_default();
             let named = !task.title.trim().is_empty();
-            let title = if named {
-                task.title.trim().to_string()
-            } else {
-                fallback_title(&messages)
-            };
+            let title = name_of(&task, &messages);
             Listed {
                 id: task.id.clone(),
                 title,
@@ -572,6 +620,7 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
                     .as_deref()
                     .and_then(work_kind)
                     .map(|kind| kind.label().to_string()),
+                brief: task.brief.clone(),
                 messages: messages.len() as u32,
                 last: messages
                     .last()
@@ -593,6 +642,24 @@ pub fn listed(db: &MemoryDb) -> Vec<Listed> {
             .then_with(|| b.id.cmp(&a.id))
     });
     rows
+}
+
+/// What to call one task, for a caller that has the task and not the whole list.
+///
+/// The same rule the list uses and not a second one: the operator's own name for it, or the
+/// first thing asked in it. Two answers to "what is this task called" is how a chip and a
+/// menu row come to disagree about the same piece of work.
+pub fn titled(task: &Task, db: &MemoryDb) -> String {
+    let messages = db.get_messages(&task.session(), 200).unwrap_or_default();
+    name_of(task, &messages)
+}
+
+fn name_of(task: &Task, messages: &[crate::llm::Message]) -> String {
+    if task.title.trim().is_empty() {
+        fallback_title(messages)
+    } else {
+        task.title.trim().to_string()
+    }
 }
 
 /// What to call a task nobody has named: the first thing asked in it.

@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Every read-only way into the operator's own memory must be in every persona's field.
+# Every read-only way into what the operator has installed or written down must be in every
+# persona's field.
 #
-# This guard exists because the same fault has now happened three times to three different
-# tools, and each time it was found by driving rather than by reading the code:
+# This guard exists because the same fault has now happened five times to five different
+# tools, and every time it was found by driving rather than by reading the code -- including
+# once *after* this guard was written, because the guard names its tools one by one and
+# nobody added the fifth:
 #
 #   * `search_memory` was outside the two machine-facing personas' fields, which made
 #     "have I told you about this box before?" an approval card.
@@ -10,6 +13,25 @@
 #   * `find_memory` was in no field at all, found the day it was built by driving the real
 #     app: the model asked for memory class 2 and got back "PROPOSED (id 1) ... waiting for
 #     the operator to approve it".
+#   * `find_skill` was in no field at all, and had not been since skills shipped in #290 --
+#     found by driving the app with the nineteen published skills from
+#     github.com/anthropics/skills planted in the skills directory. The model called
+#     `find_skill` and got "PROPOSED (id 1) ... find_skill is outside System Diagnosis's
+#     field". It is the *only* way to learn a skill exists, because nothing about skills is
+#     in the system prompt by design, so a field without it hides every installed skill.
+#
+#   * `review_memory` had been a proposal since the curator shipped, so the one tool that
+#     answers "is my memory in good order" could not answer it. Found while extending that
+#     same curator: the reply was "PROPOSED (id 3) ... review_memory is outside System
+#     Diagnosis's field". Note what nearly hid it -- the operator's trace showed
+#     `⚙ review_memory`, and a trace line is written *before* a call executes, so it is not
+#     evidence that anything ran.
+#
+# That fourth one is why this guard covers the discovery-by-call tools too, not only the
+# memory reads. They are the same tool shape and so they are the same fault: a read-only
+# lookup that returns names to read, whose entry in the registry says `always_allowable`,
+# and which the persona field silently gates anyway. Reading the registry is not enough to
+# see it; only driving a turn is.
 #
 # A model told it can look something up, which
 # then finds that looking returns "proposed, waiting", invents the answer instead. That is
@@ -23,7 +45,13 @@
 set -uo pipefail
 
 PERSONA="src-tauri/src/llm/persona.rs"
-MEMORY_READS=(search_memory find_memory related_notes)
+# The operator's own notes, and the three tools that are the only way to find out what they
+# have installed. `find_connector` and `find_skill` are here for the reason the memory reads
+# are: nothing lists connectors or skills anywhere else, so a field that omits one makes the
+# thing it finds invisible rather than merely slower to reach.
+# `review_memory` is here because it is a read of the same notes, one level up: it reports
+# what is wrong with them rather than what they say.
+MEMORY_READS=(search_memory find_memory related_notes review_memory find_connector find_skill)
 
 status=0
 compared=0
@@ -55,7 +83,8 @@ for const in MINIMUM_TOOLS READS_FILES INSPECTS_THE_MACHINE; do
   for tool in "${MEMORY_READS[@]}"; do
     if [[ "$block" != *"\"$tool\""* ]]; then
       echo "check_memory_reads_in_field: $const does not include \"$tool\"" >&2
-      echo "  A read of the operator's own notes must never be an approval card." >&2
+      echo "  A read-only lookup of what the operator has written down or installed" >&2
+      echo "  must never be an approval card: nothing lists these anywhere else." >&2
       status=1
     else
       compared=$((compared + 1))
@@ -71,7 +100,7 @@ fi
 
 # And each one has to be a tool that actually exists, or this guard passes on a typo.
 for tool in "${MEMORY_READS[@]}"; do
-  if ! grep -rq "\"$tool\"" src-tauri/src/tools src-tauri/src/vault; then
+  if ! grep -rq "\"$tool\"" src-tauri/src/tools src-tauri/src/vault src-tauri/src/connectors; then
     echo "check_memory_reads_in_field: no tool is named \"$tool\"" >&2
     status=1
   fi

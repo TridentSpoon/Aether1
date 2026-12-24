@@ -138,6 +138,43 @@ impl TermScore {
     }
 }
 
+/// Whether `text` (already lowercased) contains `term` as a word of its own.
+///
+/// **Not `contains`.** A plain substring test answered "what car do I drive" with INDEX.md,
+/// because `car` is inside "carries" -- found by driving the CrewAI review on 2026-12-12. A
+/// hit like that is worse than none: the zero-hit path tells the model the vault may simply
+/// not have the answer, and a false hit stands in front of that line with a note that is
+/// about something else. Words are split the same way `terms` splits the query, so a
+/// hyphenated filename still matches a spaced query.
+///
+/// A plural is the same word -- "car" finds "cars", and "cars" finds "car" -- because
+/// writing about one thing in the plural is ordinary. Nothing else is stemmed: a word that
+/// only *starts* with the term is a different word.
+fn has_word(text: &str, term: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == term || is_plural_of(word, term) || is_plural_of(term, word))
+}
+
+/// Whether `plural` is the regular English plural of `singular`.
+///
+/// `-es` only after the endings that take it (box, bus, buzz, church, dish), so "cares" is
+/// not counted as more than one "car". A singular shorter than three letters is never
+/// pluralised, so "as" and "us" do not stand for "a" and "u".
+fn is_plural_of(plural: &str, singular: &str) -> bool {
+    const MIN_SINGULAR: usize = 3;
+    if singular.chars().count() < MIN_SINGULAR {
+        return false;
+    }
+    let takes_es = ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|ending| singular.ends_with(ending));
+    if takes_es {
+        plural.strip_suffix("es") == Some(singular)
+    } else {
+        plural.strip_suffix('s') == Some(singular)
+    }
+}
+
 fn is_heading(line: &str) -> bool {
     line.trim_start().starts_with('#')
 }
@@ -162,7 +199,7 @@ pub(super) fn score(
     let mut scores: Vec<TermScore> = terms
         .iter()
         .map(|term| TermScore {
-            in_path: lower_path.contains(term),
+            in_path: has_word(&lower_path, term),
             ..TermScore::default()
         })
         .collect();
@@ -180,7 +217,7 @@ pub(super) fn score(
 
         let mut matched_here = false;
         for (term, score) in terms.iter().zip(scores.iter_mut()) {
-            if !lower.contains(term) {
+            if !has_word(&lower, term) {
                 continue;
             }
             matched_here = true;
@@ -235,6 +272,24 @@ pub struct Results {
     pub scanned: usize,
     /// True when the scan stopped at the cap rather than at the end of the vault.
     pub partial: bool,
+    /// Archived conversation notes that matched, by name, with no text taken from them.
+    ///
+    /// **An archive is not a secret, and this must not be written up as though it were.**
+    /// The same words are in `chats/` and in `daily/`, which are ordinary notes by the
+    /// operator's own no-culling rule, and a search returns their snippets like any other --
+    /// driven, searching for a word from a pruned exchange returns the `chats/` note for
+    /// that conversation. What withholding the archive's text guarantees is that *the
+    /// archive never loads itself*: the note the prune created does not come back into the
+    /// window because a keyword matched it. It does not make the conversation unfindable,
+    /// and nothing here should claim it does.
+    ///
+    /// **Named and not read, which is the operator's rule for them**: an archive is "saved
+    /// but not accessed unless requested". A keyword search that returned a snippet from
+    /// one would quietly put part of a set-aside conversation back into the window, which
+    /// is the opposite of what setting it aside was for -- and it would do it without
+    /// anybody asking. So the search says the note exists and matched; reading it is a
+    /// separate thing somebody has to do on purpose.
+    pub archived: Vec<String>,
 }
 
 /// Searches every note in the vault.
@@ -249,6 +304,7 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
     names.truncate(MAX_NOTES_SCANNED);
 
     let mut hits = Vec::new();
+    let mut archived = Vec::new();
     for name in &names {
         let path = root.join(name);
         if !readable_size(&path) {
@@ -260,6 +316,11 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
         let Some((score, heading, snippet)) = score(name, &contents, &terms) else {
             continue;
         };
+        if super::archive::is_archive(name) {
+            // Matched, and that is all that is said about it. See `Results::archived`.
+            archived.push(name.clone());
+            continue;
+        }
         hits.push(Hit {
             note: name.clone(),
             score,
@@ -285,10 +346,14 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
         super::consulted::record(&hit.note, super::consulted::How::Found);
     }
 
+    archived.sort();
+    archived.truncate(MAX_HITS);
+
     Results {
         hits,
         scanned: names.len(),
         partial,
+        archived,
     }
 }
 
@@ -305,10 +370,11 @@ fn modified_at(path: &Path) -> SystemTime {
 /// The search written out for the model: what matched, where, and how to read it.
 pub fn render(db: &MemoryDb, query: &str, results: &Results) -> String {
     let root = super::vault_path(db);
+    let set_aside = archived_line(db, results);
     if results.hits.is_empty() {
         return format!(
             "No note matches {query:?} ({} notes searched in {}). The vault may simply not \
-             have this yet -- say so rather than guessing.",
+             have this yet -- say so rather than guessing.{set_aside}",
             results.scanned,
             root.display()
         );
@@ -338,6 +404,31 @@ pub fn render(db: &MemoryDb, query: &str, results: &Results) -> String {
             ""
         },
         body.join("\n"),
+        root.display()
+    ) + &set_aside
+}
+
+/// What is said about archived conversations that matched: that they did, and nothing else.
+fn archived_line(db: &MemoryDb, results: &Results) -> String {
+    if results.archived.is_empty() {
+        return String::new();
+    }
+    let root = super::vault_path(db);
+    format!(
+        "\n\nAlso matching, in conversations that were set aside: {}. Nothing has been read \
+         from {} -- an archive is kept rather than loaded. Read it in full with read_file, \
+         prefixing the path with `{}/`, if the older conversation is what is wanted.",
+        results
+            .archived
+            .iter()
+            .map(|note| format!("`{note}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if results.archived.len() == 1 {
+            "it"
+        } else {
+            "them"
+        },
         root.display()
     )
 }
@@ -427,6 +518,38 @@ mod tests {
 
     /// Filenames and questions are written by different conventions, and neither should have
     /// to match the other's punctuation.
+    /// The fault behind this matcher: "car" inside "carries" is not a match, and a note
+    /// that only says "carries" must not come back for a question about a car.
+    #[test]
+    fn a_word_inside_a_longer_word_is_not_a_match() {
+        let index = "# Index\n\nThe journal carries every exchange.\n";
+        assert!(score("INDEX.md", index, &terms("what car do I drive")).is_none());
+        assert!(score("cartography.md", "# x\n", &terms("car")).is_none());
+        assert!(score("notes/the-car.md", "# x\n", &terms("car")).is_some());
+    }
+
+    #[test]
+    fn a_plural_is_the_same_word() {
+        assert!(score("a.md", "# x\n\nBoth cars need a service.\n", &terms("car")).is_some());
+        assert!(score("a.md", "# x\n\nThe car is blue.\n", &terms("cars")).is_some());
+        assert!(score("a.md", "# x\n\nTwo boxes.\n", &terms("box")).is_some());
+        assert!(score("a.md", "# x\n\nOne box.\n", &terms("boxes")).is_some());
+    }
+
+    /// "-es" is a plural only where English adds it: "cares" is not two cars.
+    #[test]
+    fn a_word_that_only_looks_plural_is_not_a_match() {
+        assert!(score("a.md", "# x\n\nShe cares a lot.\n", &terms("car")).is_none());
+        assert!(score("a.md", "# x\n\nThe car.\n", &terms("cares")).is_none());
+        assert!(score("a.md", "# x\n\nBoxs.\n", &terms("box")).is_none());
+    }
+
+    #[test]
+    fn punctuation_around_a_word_does_not_hide_it() {
+        assert!(score("a.md", "# x\n\nMy car, a Getz.\n", &terms("getz")).is_some());
+        assert!(score("a.md", "# x\n\n(car)\n", &terms("car")).is_some());
+    }
+
     #[test]
     fn a_hyphenated_filename_matches_a_spaced_query() {
         assert!(score("projects/theme-engine.md", "# x\n", &terms("theme engine")).is_some());

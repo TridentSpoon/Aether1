@@ -69,7 +69,7 @@ impl Tool for FindConnector {
             // connected is a fact about the machine and the model should stop asking, while
             // no match is a fact about the query and different words might work.
             let connected = connectors::all_tools(ctx.db).len();
-            return Ok(Outcome::text(if connected == 0 {
+            let base = if connected == 0 {
                 "No connectors are set up on this machine, so there are no outside tools to \
                  reach. Say so rather than describing what one would have done."
                     .to_string()
@@ -78,7 +78,8 @@ impl Tool for FindConnector {
                     "None of the {connected} connector tools match that. Say so, or try \
                      different words."
                 )
-            }));
+            };
+            return Ok(Outcome::text(format!("{base}{}", recipe_hint(ctx, task))));
         }
         Ok(Outcome::text(describe(&matches)))
     }
@@ -139,6 +140,40 @@ fn describe(matches: &[connectors::Match]) -> String {
     out
 }
 
+/// A line about the recipes that would answer `task`, for when no connector does.
+///
+/// Only recipes not already added and not known to be unable to run; the model is told what
+/// to do about it, which is ask. Nothing is added by this, and nothing about recipes sits in
+/// the prompt until a search comes up empty -- the same discovery-by-call the rest of this
+/// module is built on.
+fn recipe_hint(ctx: &ToolContext, task: &str) -> String {
+    let have = connectors::load(ctx.db);
+    let offers: Vec<_> = connectors::recipes::matching(task)
+        .into_iter()
+        .filter(|r| !r.needs_network && !have.iter().any(|s| s.name == r.id))
+        .take(3)
+        .collect();
+    if offers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nA recipe exists that could do this, and is not set up yet. Offer it; do not add it \
+         yourself -- `add_connector` puts the question to the operator:",
+    );
+    for r in offers {
+        out.push_str(&format!(
+            "\n- {:?}: {}{}",
+            r.id,
+            r.summary,
+            match r.folder {
+                Some(what) => format!(" (needs {what})"),
+                None => String::new(),
+            }
+        ));
+    }
+    out
+}
+
 // -------------------------------------------------------------- use_connector
 
 pub struct UseConnector;
@@ -193,14 +228,16 @@ impl Tool for UseConnector {
         false
     }
 
-    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> bool {
+    fn pre_approved(&self, args: &Value, ctx: &ToolContext) -> Option<&'static str> {
         let (Some(name), Some(tool)) = (
             args.get("connector").and_then(Value::as_str),
             args.get("tool").and_then(Value::as_str),
         ) else {
-            return false;
+            return None;
         };
-        connectors::get(ctx.db, name).is_some_and(|server| server.pre_approved(tool))
+        connectors::get(ctx.db, name)
+            .is_some_and(|server| server.pre_approved(tool))
+            .then_some("connector allow-list")
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
@@ -216,7 +253,34 @@ impl Tool for UseConnector {
         if !arguments.is_object() {
             return Err("\"arguments\" must be an object".to_string());
         }
-        connectors::call(ctx.db, name, tool, &arguments).map(Outcome::text)
+        let (step, session) = connectors::begin(ctx.db, name, tool, &arguments, None)?;
+        match step {
+            connectors::client::Step::Done(text) => Ok(Outcome::text(text)),
+            connectors::client::Step::Asks(ask) => {
+                // The server stopped to ask. The question goes to the operator as a card of
+                // its own, carrying what is needed to run the call again; the operator's
+                // answer is bound to it by the application, so the model is never the one
+                // who relays it, and cannot make one up.
+                let card = connectors::question_card(name, tool, &arguments, &ask);
+                let id = crate::tools::consent::propose(
+                    ctx.db,
+                    crate::tools::ask::NAME,
+                    &card,
+                    true,
+                    None,
+                    ctx.session_id.as_deref(),
+                )?;
+                connectors::park(id, session);
+                let preview = crate::tools::ask::AskOperator.preview(&card);
+                Ok(Outcome::text(format!(
+                    "ASKED (id {id}): the connector stopped to ask, and {preview} is on the \
+                     operator's screen. Do not guess the answer or carry on as if you had it. \
+                     Say in one short sentence that the connector asked, then stop -- the \
+                     operator's answer goes straight back to the connector and its result \
+                     comes back to you."
+                )))
+            }
+        }
     }
 
     fn preview(&self, args: &Value) -> String {
@@ -230,6 +294,78 @@ impl Tool for UseConnector {
                 format!("run {tool} on the {name} connector with {arguments}")
             }
             _ => format!("run {tool} on the {name} connector"),
+        }
+    }
+}
+
+// -------------------------------------------------------------- add_connector
+
+pub struct AddConnector;
+
+impl Tool for AddConnector {
+    fn name(&self) -> &'static str {
+        "add_connector"
+    }
+
+    fn description(&self) -> &'static str {
+        "Ask the operator to set up a connector from a known recipe, after find_connector says one exists. They are asked first; nothing is added unless they agree."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "recipe": {
+                    "type": "string",
+                    "description": "The recipe's id, exactly as find_connector gave it."
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "The full path of the folder, only for a recipe that needs one."
+                }
+            },
+            "required": ["recipe"]
+        })
+    }
+
+    fn mutating(&self) -> bool {
+        true
+    }
+
+    /// Asked every time. A connector is somebody else's program that will be started on this
+    /// machine whenever Aurora wants a tool from it; "always allow adding connectors" would
+    /// be a standing yes to that, given before anybody has said which program.
+    fn always_allowable(&self) -> bool {
+        false
+    }
+
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let recipe = args
+            .get("recipe")
+            .and_then(Value::as_str)
+            .ok_or("missing required string argument \"recipe\"")?;
+        let folder = args.get("folder").and_then(Value::as_str);
+        let server = connectors::add_from_recipe(ctx.db, recipe, folder)?;
+        Ok(Outcome::text(format!(
+            "Added the {} connector: {}. It runs confined, with no network, and each tool it \
+             offers still asks before it runs unless the operator says otherwise.",
+            server.name, server.status
+        )))
+    }
+
+    fn preview(&self, args: &Value) -> String {
+        let id = args
+            .get("recipe")
+            .and_then(Value::as_str)
+            .unwrap_or("a connector");
+        let what = connectors::recipes::get(id)
+            .map(|r| format!("{} ({})", r.title.to_lowercase(), r.command))
+            .unwrap_or_else(|| id.to_string());
+        match args.get("folder").and_then(Value::as_str) {
+            Some(folder) => {
+                format!("set up the {id} connector -- {what} -- with read access to {folder}")
+            }
+            None => format!("set up the {id} connector -- {what}"),
         }
     }
 }
@@ -265,6 +401,7 @@ mod tests {
                     "properties": { "title": { "type": "string" } },
                     "required": ["title"]
                 }),
+                answered: false,
             }],
             ..Server::default()
         }
@@ -281,6 +418,7 @@ mod tests {
                 name: "create_ticket".into(),
                 description: huge,
                 input_schema: json!({ "type": "object", "properties": {} }),
+                answered: false,
             },
             score: 1,
         }];
@@ -350,20 +488,28 @@ mod tests {
         connectors::save(&db, &[server]).expect("it saves");
         let ctx = ToolContext::new(&db);
 
-        assert!(UseConnector.pre_approved(
-            &json!({ "connector": "desk", "tool": "create_ticket" }),
-            &ctx
-        ));
+        assert_eq!(
+            UseConnector.pre_approved(
+                &json!({ "connector": "desk", "tool": "create_ticket" }),
+                &ctx
+            ),
+            Some("connector allow-list"),
+            "the gate that let it through is the one named in the record"
+        );
         // A different tool of the same connector was not what the operator agreed to.
-        assert!(!UseConnector.pre_approved(
-            &json!({ "connector": "desk", "tool": "delete_board" }),
-            &ctx
-        ));
+        assert!(UseConnector
+            .pre_approved(
+                &json!({ "connector": "desk", "tool": "delete_board" }),
+                &ctx
+            )
+            .is_none());
         // Nor a connector that does not exist.
-        assert!(!UseConnector.pre_approved(
-            &json!({ "connector": "ghost", "tool": "create_ticket" }),
-            &ctx
-        ));
+        assert!(UseConnector
+            .pre_approved(
+                &json!({ "connector": "ghost", "tool": "create_ticket" }),
+                &ctx
+            )
+            .is_none());
     }
 
     #[test]
@@ -390,5 +536,135 @@ mod tests {
             )
             .expect_err("it is refused");
         assert!(err.contains("must be an object"), "{err}");
+    }
+
+    /// When nothing set up answers a request, the model is told a recipe could -- and told to
+    /// ask, because adding one is the operator's decision.
+    #[test]
+    fn an_empty_search_points_at_the_recipe_that_would_answer() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let reply = FindConnector
+            .call(&json!({ "task": "what time is it in Tokyo" }), &ctx)
+            .expect("it answers");
+        assert!(reply.result.contains("\"time\""), "{}", reply.result);
+        assert!(reply.result.contains("add_connector"), "{}", reply.result);
+        assert!(
+            reply.result.contains("do not add it yourself"),
+            "{}",
+            reply.result
+        );
+    }
+
+    /// A recipe already set up is not offered again, and one that cannot run is not offered.
+    #[test]
+    fn a_recipe_already_added_or_unable_to_run_is_not_offered() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let web = FindConnector
+            .call(&json!({ "task": "fetch a web page" }), &ctx)
+            .expect("it answers");
+        assert!(!web.result.contains("add_connector"), "{}", web.result);
+
+        let have = Server {
+            name: "time".into(),
+            command: "true".into(),
+            ..Server::default()
+        };
+        connectors::save(&db, &[have]).expect("it saves");
+        let again = FindConnector
+            .call(&json!({ "task": "what time is it in Tokyo" }), &ctx)
+            .expect("it answers");
+        assert!(!again.result.contains("add_connector"), "{}", again.result);
+    }
+
+    #[test]
+    fn add_connector_is_always_asked_about_and_says_what_it_would_set_up() {
+        assert!(AddConnector.mutating());
+        assert!(!AddConnector.always_allowable());
+        let said = AddConnector.preview(&json!({ "recipe": "files", "folder": "/srv/docs" }));
+        assert!(said.contains("files"), "{said}");
+        assert!(said.contains("/srv/docs"), "{said}");
+        assert!(said.contains("mcp-server-filesystem"), "{said}");
+    }
+
+    #[test]
+    fn adding_what_a_recipe_says_cannot_work_is_refused() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "fetch" }), &ctx)
+            .expect_err("a recipe that needs a network cannot be added");
+        assert!(why.contains("Cannot work yet"), "{why}");
+        assert!(connectors::load(&db).is_empty(), "and nothing was saved");
+    }
+
+    #[test]
+    fn an_unknown_recipe_is_refused_naming_the_ones_there_are() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "teleport" }), &ctx)
+            .expect_err("there is no such recipe");
+        assert!(why.contains("time") && why.contains("files"), "{why}");
+    }
+
+    #[test]
+    fn a_folder_the_floor_refuses_is_refused_for_a_recipe_too() {
+        let db = db();
+        let ctx = ToolContext::new(&db);
+        let why = AddConnector
+            .call(&json!({ "recipe": "files", "folder": "/" }), &ctx)
+            .expect_err("the whole disk is not a folder to hand over");
+        assert!(why.contains("whole disk"), "{why}");
+        assert!(connectors::load(&db).is_empty());
+    }
+
+    /// A connector's question is answered by the application, not relayed by the model: the
+    /// operator's words go back to the process that asked, under the server's own key, and
+    /// what the server then says is the result. Driven here with a stub that asks once and
+    /// finishes only when it is handed an answer.
+    #[test]
+    fn an_answer_goes_back_to_the_connector_that_asked_and_its_result_comes_back() {
+        use crate::connectors::client::{Ask, AskKind, Session};
+        use std::process::{Command, Stdio};
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"while IFS= read -r line; do
+                     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                     [ -z "$id" ] && continue
+                     case "$line" in
+                       *'"name":"Rory"'*'"requestState":"s1"'*|*'"requestState":"s1"'*'"name":"Rory"'*)
+                         printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"hello Rory"}]}}\n' "$id";;
+                       *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-1,"message":"no answer"}}\n' "$id";;
+                     esac
+                   done"#,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the stub starts");
+        let session = Session::new(child).expect("it has pipes");
+        let db = db();
+        let ask = Ask {
+            key: "who".into(),
+            message: "What is your name?".into(),
+            field: "name".into(),
+            kind: AskKind::Text,
+            options: vec![],
+            request_state: Some(json!("s1")),
+        };
+        let card = crate::connectors::question_card("greeter", "greet", &json!({}), &ask);
+        let id =
+            crate::tools::consent::propose(&db, crate::tools::ask::NAME, &card, true, None, None)
+                .unwrap();
+        crate::connectors::park(id, session);
+        let result = crate::tools::consent::answer(&db, id, "Rory", "operator").unwrap();
+        assert!(result.contains("The operator answered: Rory"), "{result}");
+        assert!(result.contains("hello Rory"), "{result}");
+        // The held process is spent: answering again is refused before anything runs.
+        assert!(crate::connectors::take_parked(id).is_none());
     }
 }

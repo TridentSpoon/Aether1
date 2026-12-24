@@ -63,12 +63,17 @@ use serde_json::{json, Value};
 use crate::llm::MemoryDb;
 use crate::tools::{Outcome, Tool, ToolContext};
 
-/// The ten classes. Fixed, assigned once, and never grown.
+/// The classes. Fixed, assigned once, and grown only when a subject has no home at all.
 ///
-/// Ten because Dewey's ten is the right number for a reason that has nothing to do with
-/// libraries: it is the largest set a reader takes in at a glance, and the always-loaded
-/// cost is paid per class. A class whose scope note has to be read twice is a class that
-/// should have been two divisions of another.
+/// Ten numbered ones, because Dewey's ten is the right number for a reason that has nothing
+/// to do with libraries: it is the largest set a reader takes in at a glance, and the
+/// always-loaded cost is paid per class. A class whose scope note has to be read twice is a
+/// class that should have been two divisions of another.
+///
+/// Then one lettered one. The ten describe the operator's world; the companion herself was
+/// in none of them, so what she settled about her own taste was either misfiled under 100
+/// ("The operator ... their preferences") or left unfiled. See its own entry below for why
+/// it could not simply be an eleventh number.
 ///
 /// The scope notes matter more than the names. The model is choosing a class from this table
 /// alone, with no examples and no list of what is filed where, so each line has to say what
@@ -126,6 +131,24 @@ const CLASSES: &[(&str, &str, &str)] = &[
         "what turned out to be wrong, and what stopped being true but is kept rather than \
          deleted",
     ),
+    /* The one class that is not about the operator's world, and the one whose code is not a
+    digit.
+
+    A class is the *first character* of a code, so the ten digits are the ten classes and
+    there is no eleventh number to give out: `950` is division 95 of class 900, not a class
+    of its own. Lettering this one is therefore not decoration -- it is the only way a
+    top-level class can exist beside the ten, and it says the right thing besides. Everything
+    numbered is what she knows about the operator and their machine; the lettered class is
+    what she has settled about herself, and the two can never be filed in the same drawer.
+
+    Scope is written to push back against the nearest mistake, which is 100: a favourite
+    colour belongs here when it is *hers* and there when it is *theirs*. */
+    (
+        "A00",
+        "Yourself",
+        "what you have settled about yourself -- your own preferences, taste and habits; the \
+         operator's belong in 100",
+    ),
 ];
 
 /// The class a note gets when it declares none.
@@ -133,14 +156,14 @@ pub const UNFILED: &str = "unfiled";
 
 /// Stop before reading an entire disk, as `search::MAX_NOTES_SCANNED` does and for the same
 /// reason: past this it is not a vault, and saying the answer is partial beats sitting there.
-const MAX_NOTES_SCANNED: usize = 2000;
+pub(super) const MAX_NOTES_SCANNED: usize = 2000;
 
 /// How many notes one `find_memory` reply names.
 ///
 /// A reply longer than this is one the model cannot act on -- it would be choosing between
 /// notes it has not read, which is what the next level down of the notation is *for*. When a
 /// division holds more than this, the answer is to split it, and the reply says so.
-const MAX_LISTED: usize = 30;
+pub(super) const MAX_LISTED: usize = 30;
 
 /// How much of a note's description to carry. One line, and a line that has to be scrolled
 /// is not a description.
@@ -153,7 +176,7 @@ const MAX_DESCRIPTION_CHARS: usize = 120;
 /// vault, writing a note invalidates the attention cache for every turn that follows.
 pub fn class_table() -> String {
     let mut out = String::from(
-        "\n[MEMORY CLASSES]\nEvery note is filed under one of ten classes. This table is the \
+        "\n[MEMORY CLASSES]\nEvery note is filed under one of these classes. This table is the \
          whole catalogue you get for free -- it does not list notes, and it does not change. \
          To find a note, call find_memory with a class and narrow: find_memory(class: \"2\") \
          gives the divisions in use under 200, find_memory(class: \"21\") gives the notes \
@@ -166,7 +189,9 @@ pub fn class_table() -> String {
     out.push_str(
         "  When you write a note, give it a `class:` line in its frontmatter so it can be \
          found again. A note with no class is reachable only through \
-         find_memory(class: \"unfiled\") and search_memory.\n",
+         find_memory(class: \"unfiled\") and search_memory. When a note stops being true, \
+         never delete it: add `status: closed` and `closed-by: <the note that replaces it>`, \
+         and write the new fact in its own note.\n",
     );
     out
 }
@@ -180,6 +205,10 @@ pub struct Filed {
     pub class: String,
     /// One line saying what the note is about.
     pub description: String,
+    /// `Some` when the note says it is no longer true: `status: closed` in its frontmatter.
+    /// The text is what replaced it (`closed-by:`), or empty when nothing did. A closed note
+    /// is kept, never deleted -- it is hidden from a walk unless it is asked for.
+    pub closed: Option<String>,
 }
 
 /// Reads a note's class and description.
@@ -205,7 +234,10 @@ pub fn classify(text: &str, note: &str) -> Filed {
     let class = crate::tools::skills::frontmatter_value(frontmatter, "class")
         .map(|c| c.trim().to_string())
         .filter(|c| is_code(c))
-        .map(|c| format!("{c:0<3}"))
+        // Upper-cased here for the same reason it is padded here: one width and one spelling,
+        // decided at the single place a class enters the program. `class: a00` is the
+        // lettered class written in lower case, not an unfiled note.
+        .map(|c| format!("{:0<3}", c.to_ascii_uppercase()))
         .unwrap_or_else(|| UNFILED.to_string());
 
     let description = crate::tools::skills::frontmatter_value(frontmatter, "description")
@@ -225,10 +257,24 @@ pub fn classify(text: &str, note: &str) -> Filed {
         })
         .unwrap_or_default();
 
+    // Closed, not deleted: a fact that stopped being true stays inspectable, because the
+    // reader who has to explain last month's decision needs last month's facts. Only the
+    // word `closed` closes a note; anything else (`active`, a typo) leaves it open, so a
+    // slip in a header can never hide a note that is still true.
+    let closed = crate::tools::skills::frontmatter_value(frontmatter, "status")
+        .filter(|status| status.trim().eq_ignore_ascii_case("closed"))
+        .map(|_| {
+            crate::tools::skills::frontmatter_value(frontmatter, "closed-by")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
+
     Filed {
         note: note.to_string(),
         class,
         description: super::truncate_chars(&description, MAX_DESCRIPTION_CHARS),
+        closed,
     }
 }
 
@@ -238,9 +284,12 @@ pub fn classify(text: &str, note: &str) -> Filed {
 /// being rejected. Being strict about this would mean a typo in a header silently unfiles a
 /// note, and an unfiled note is the one failure mode this module exists to avoid.
 fn is_code(code: &str) -> bool {
-    let code = code.trim();
+    let code = code.trim().to_ascii_uppercase();
+    // The first character picks the class and may be a letter -- `A00` is the companion's
+    // own. Everything after it is a digit whichever class it is, because divisions and
+    // sections are numbered in all of them.
     (1..=3).contains(&code.len())
-        && code.chars().all(|c| c.is_ascii_digit())
+        && code[1..].chars().all(|c| c.is_ascii_digit())
         && CLASSES
             .iter()
             .any(|(class, _, _)| class.starts_with(&code[..1]))
@@ -292,12 +341,19 @@ fn filed_in(root: &Path) -> (Vec<Filed>, bool) {
 /// | `210`, `21` | division 21 |
 /// | `213` | section 213 |
 fn as_prefix(asked: &str) -> String {
-    let asked: String = asked
-        .trim()
-        .chars()
-        .filter(char::is_ascii_digit)
-        .take(3)
-        .collect();
+    let upper = asked.trim().to_ascii_uppercase();
+    /* The lettered class first, and only when the whole request *is* one: the digit filter
+    below cannot see an `A`, and a filter that kept letters too would read "class 200" as
+    `CLA`. So `A`, `A0`, `A00` and `A1` are matched exactly, and everything else falls
+    through to the numbered classes unchanged. */
+    let lettered = (1..=3).contains(&upper.len())
+        && upper.starts_with('A')
+        && upper[1..].chars().all(|c| c.is_ascii_digit());
+    let asked: String = if lettered {
+        upper
+    } else {
+        upper.chars().filter(char::is_ascii_digit).take(3).collect()
+    };
 
     match asked.len() {
         // A class or a division, written at its own length: it already says what it means.
@@ -312,8 +368,42 @@ fn as_prefix(asked: &str) -> String {
 }
 
 /// The reply to one `find_memory` call.
-pub fn walk(db: &MemoryDb, asked: &str) -> String {
-    let (notes, partial) = filed(db);
+pub fn walk(db: &MemoryDb, asked: &str, include_closed: bool) -> String {
+    let (all, partial) = filed(db);
+    // Only the closed notes this request would have shown: a count taken across the whole
+    // vault invites a retry with `include_closed` that finds nothing in the class asked about.
+    let closed_hidden = if include_closed {
+        0
+    } else {
+        let unfiled = asked.trim().eq_ignore_ascii_case(UNFILED);
+        let prefix = as_prefix(asked);
+        all.iter()
+            .filter(|n| n.closed.is_some())
+            .filter(|n| {
+                if unfiled {
+                    n.class == UNFILED
+                } else {
+                    n.class.starts_with(&prefix)
+                }
+            })
+            .count()
+    };
+    let notes: Vec<Filed> = all
+        .into_iter()
+        .filter(|n| include_closed || n.closed.is_none())
+        .collect();
+    let mut reply = walk_notes(db, asked, &notes, partial);
+    if closed_hidden > 0 {
+        reply.push_str(&format!(
+            "\n{closed_hidden} closed note(s) are hidden -- notes that stopped being true and \
+             are kept for the record. Call find_memory again with include_closed: true to see \
+             them."
+        ));
+    }
+    reply
+}
+
+fn walk_notes(db: &MemoryDb, asked: &str, notes: &[Filed], partial: bool) -> String {
     let root = super::vault_path(db);
     if !root.exists() {
         return "There is no vault on this machine yet, so there is nothing filed. It is \
@@ -325,24 +415,24 @@ pub fn walk(db: &MemoryDb, asked: &str) -> String {
     let prefix = as_prefix(asked);
 
     if asked_unfiled {
-        return render_notes(&notes, UNFILED, |note| note.class == UNFILED, partial);
+        return render_notes(notes, UNFILED, |note| note.class == UNFILED, partial);
     }
 
-    // No class asked for: the ten classes with what is actually in them. This is a tool
+    // No class asked for: every class with what is actually in them. This is a tool
     // reply rather than the prompt's table, so counts are fine here -- see the note at the
     // top of this file about why they are not fine there.
     if prefix.is_empty() {
-        return render_classes(&notes, partial);
+        return render_classes(notes, partial);
     }
 
     // One digit: the divisions in use under that class.
     if prefix.len() == 1 {
-        return render_divisions(&notes, &prefix, partial);
+        return render_divisions(notes, &prefix, partial);
     }
 
     // Two or three: the notes themselves.
     render_notes(
-        &notes,
+        notes,
         &prefix,
         |note| note.class.starts_with(&prefix),
         partial,
@@ -350,7 +440,7 @@ pub fn walk(db: &MemoryDb, asked: &str) -> String {
 }
 
 fn render_classes(notes: &[Filed], partial: bool) -> String {
-    let mut out = String::from("The ten classes, and how many notes are filed under each.\n\n");
+    let mut out = String::from("The classes, and how many notes are filed under each.\n\n");
     for (code, name, _) in CLASSES {
         let count = notes
             .iter()
@@ -371,7 +461,9 @@ fn render_classes(notes: &[Filed], partial: bool) -> String {
              them. They are still found by search_memory.\n"
         ));
     }
-    out.push_str("\nNarrow with a digit -- find_memory(class: \"2\") for the divisions under 200.");
+    out.push_str(
+        "\nNarrow with a class code -- find_memory(class: \"2\") for the divisions under 200.",
+    );
     if partial {
         out.push_str(&format!(
             "\nOnly the first {MAX_NOTES_SCANNED} notes were counted; the vault is larger."
@@ -384,8 +476,9 @@ fn render_divisions(notes: &[Filed], class: &str, partial: bool) -> String {
     let Some((code, name, scope)) = CLASSES.iter().find(|(code, _, _)| code.starts_with(class))
     else {
         return format!(
-            "There is no class {class}. The classes are 000 to 900 in hundreds; call \
-             find_memory with no class to see them."
+            "There is no class {class}. The classes are 000 to 900 in hundreds, plus A00 \
+             for what you have settled about yourself; call find_memory with no class to see \
+             them."
         );
     };
 
@@ -469,17 +562,25 @@ fn render_notes(
         } else {
             format!("[{}] ", note.class)
         };
+        let closed = match &note.closed {
+            None => String::new(),
+            Some(by) if by.is_empty() => " [CLOSED -- no longer true]".to_string(),
+            Some(by) => format!(" [CLOSED -- no longer true, replaced by {by}]"),
+        };
         if note.description.is_empty() {
-            out.push_str(&format!("  {class}{}\n", note.note));
+            out.push_str(&format!("  {class}{}{closed}\n", note.note));
         } else {
-            out.push_str(&format!("  {class}{} — {}\n", note.note, note.description));
+            out.push_str(&format!(
+                "  {class}{} — {}{closed}\n",
+                note.note, note.description
+            ));
         }
     }
 
     if matched.len() > shown {
         out.push_str(&format!(
-            "\n{} more not shown. {asked} has grown big enough to want splitting across its \
-             divisions.\n",
+            "\n{} more not shown. {asked} has grown big enough to want splitting: give its \
+             notes distinct third digits and a three-digit class reaches each group.\n",
             matched.len() - shown
         ));
     }
@@ -511,7 +612,11 @@ impl Tool for FindMemory {
             "properties": {
                 "class": {
                     "type": "string",
-                    "description": "A class code, one to three digits. \"2\" or \"200\" for everything about machines, \"21\" for one division of it, \"213\" for one section. Omit it for the ten classes and what each holds. \"unfiled\" for notes with no class yet."
+                    "description": "A class code, one to three characters. \"2\" or \"200\" for everything about machines, \"21\" for one division of it, \"213\" for one section, \"A\" or \"A00\" for what you have settled about yourself. Omit it for every class and what each holds. \"unfiled\" for notes with no class yet."
+                },
+                "include_closed": {
+                    "type": "boolean",
+                    "description": "Also list notes marked status: closed -- facts that stopped being true and were kept rather than deleted. Off by default, so a walk shows what is true now."
                 }
             }
         })
@@ -525,7 +630,11 @@ impl Tool for FindMemory {
         // No class is a valid call -- it asks for the top of the tree -- so a missing
         // argument is not an error here, unlike every tool that takes a required query.
         let asked = args.get("class").and_then(Value::as_str).unwrap_or("");
-        Ok(Outcome::text(walk(ctx.db, asked)))
+        let include_closed = args
+            .get("include_closed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(Outcome::text(walk(ctx.db, asked, include_closed)))
     }
 
     fn preview(&self, args: &Value) -> String {
@@ -547,6 +656,7 @@ mod tests {
             note: name.to_string(),
             class: class.to_string(),
             description: String::new(),
+            closed: None,
         }
     }
 
@@ -654,6 +764,11 @@ mod tests {
         assert_eq!(as_prefix(""), "");
         // 000 is a real class, not an empty request.
         assert_eq!(as_prefix("000"), "0");
+        // And the lettered class, which the digit filter below it cannot see.
+        assert_eq!(as_prefix("A00"), "A");
+        assert_eq!(as_prefix("a00"), "A");
+        assert_eq!(as_prefix("A"), "A");
+        assert_eq!(as_prefix("A0"), "A0");
     }
 
     /// The circle driving the real app found: a division written at its own length must
@@ -783,5 +898,151 @@ mod tests {
         assert_eq!(project.description, "Aether1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note that says `status: closed` is closed; nothing else is. A typo must not hide a
+    /// note that is still true.
+    #[test]
+    fn only_the_word_closed_closes_a_note() {
+        let closed = classify(
+            "---\nclass: 500\nstatus: closed\nclosed-by: [[new-rule]]\n---\n# Old rule\n",
+            "old.md",
+        );
+        assert_eq!(closed.closed.as_deref(), Some("[[new-rule]]"));
+
+        let bare = classify("---\nstatus: Closed\n---\n# Old\n", "bare.md");
+        assert_eq!(bare.closed.as_deref(), Some(""));
+
+        for open in [
+            "status: active",
+            "status: clsoed",
+            "status:",
+            "closed-by: x",
+        ] {
+            let text = format!("---\n{open}\n---\n# Note\n");
+            assert_eq!(classify(&text, "n.md").closed, None, "{open}");
+        }
+        assert_eq!(classify("# No frontmatter\n", "n.md").closed, None);
+    }
+
+    /// The listing names what replaced a closed note, so the reader is pointed at the fact
+    /// that is true now rather than left with a bare tombstone.
+    #[test]
+    fn a_closed_note_says_what_replaced_it() {
+        let mut old = note("500", "old.md");
+        old.closed = Some("new.md".to_string());
+        let mut orphan = note("500", "orphan.md");
+        orphan.closed = Some(String::new());
+        let notes = vec![old, orphan, note("500", "live.md")];
+        let page = render_notes(&notes, "50", |n| n.class.starts_with("50"), false);
+        assert!(
+            page.contains("old.md [CLOSED -- no longer true, replaced by new.md]"),
+            "{page}"
+        );
+        assert!(
+            page.contains("orphan.md [CLOSED -- no longer true]"),
+            "{page}"
+        );
+        assert!(!page.contains("live.md ["), "{page}");
+    }
+
+    /// The prompt must tell the model how to close a note, and still be a constant.
+    #[test]
+    fn the_table_says_how_to_close_a_note() {
+        assert!(class_table().contains("status: closed"));
+        assert!(class_table().len() < 4 * 1024);
+    }
+
+    /// Found by review on this PR: the hidden-note count was taken over the whole vault, so a
+    /// walk of one class could offer a retry that found nothing there.
+    #[test]
+    fn the_hidden_count_is_only_for_the_class_asked_about() {
+        let dir = std::env::temp_dir().join(format!("dewey-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.md"),
+            "---\nclass: 500\nstatus: closed\n---\n# A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.md"),
+            "---\nclass: 100\nstatus: closed\n---\n# B\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("c.md"), "---\nclass: 100\n---\n# C\n").unwrap();
+        let db = MemoryDb::open(dir.join("memory.db")).unwrap();
+        db.set_setting(
+            "vault_path",
+            &serde_json::Value::String(dir.to_string_lossy().to_string()),
+        )
+        .unwrap();
+        let five = walk(&db, "5", false);
+        assert!(five.contains("1 closed note(s) are hidden"), "{five}");
+        let two = walk(&db, "2", false);
+        assert!(!two.contains("closed note(s) are hidden"), "{two}");
+        let top = walk(&db, "", false);
+        assert!(top.contains("2 closed note(s) are hidden"), "{top}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Why the companion's class is a letter, as an executable statement of it.
+    ///
+    /// A class is the first character of a code, so an eleventh *number* cannot exist: `950`
+    /// is division 95 of class 900 and would walk straight into the operator's retired
+    /// notes. This was nearly shipped as `950` before anyone checked.
+    #[test]
+    fn an_eleventh_numbered_class_would_have_been_a_division_of_the_ninth() {
+        assert_eq!(as_prefix("950"), "95");
+        assert_eq!(
+            CLASSES
+                .iter()
+                .find(|(code, _, _)| code.starts_with("9"))
+                .map(|(_, name, _)| *name),
+            Some("Corrections and retired notes"),
+            "a 9-something code belongs to the ninth class, whatever is meant by it"
+        );
+
+        // The lettered one, by contrast, cannot be reached from any digit.
+        assert!(is_code("A00"));
+        assert!(is_code("A"));
+        assert!(!is_code("B00"), "only the classes that exist are codes");
+        for (code, _, _) in CLASSES.iter().filter(|(code, _, _)| *code != "A00") {
+            assert!(
+                !code.starts_with('A'),
+                "{code} would collide with the lettered class"
+            );
+        }
+    }
+
+    /// Case is settled at the one place a class enters the program, next to the padding and
+    /// for the same reason: one spelling downstream, so `class: a00` is the lettered class
+    /// rather than an unfiled note.
+    #[test]
+    fn the_lettered_class_is_normalised_where_it_is_read() {
+        assert_eq!(
+            classify("---\nclass: a00\n---\n# Me\n", "self.md").class,
+            "A00"
+        );
+        assert_eq!(
+            classify("---\nclass: A\n---\n# Me\n", "self.md").class,
+            "A00"
+        );
+    }
+
+    /// The walk reaches her note, and the class listing names the class even when it is
+    /// empty -- an operator reading the table has to be able to see that the drawer exists
+    /// before anything is in it.
+    #[test]
+    fn the_walk_reaches_what_she_settled_about_herself() {
+        let notes = vec![note("A00", "self.md"), note("100", "profile.md")];
+        let classes = render_classes(&notes, false);
+        assert!(classes.contains("A00  Yourself — 1 note"), "{classes}");
+
+        let out = render_divisions(&notes, "A", false);
+        assert!(out.contains("self.md"), "{out}");
+        assert!(
+            !out.contains("profile.md"),
+            "the operator's class must not be dragged in by the walk: {out}"
+        );
     }
 }

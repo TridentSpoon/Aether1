@@ -12,16 +12,23 @@
 // entire basis of the safety model, so it is part of the tool's declaration rather than
 // something the caller decides per call.
 
+pub mod ask;
 pub mod browser;
 pub(crate) mod builtin;
+pub mod compose;
 pub mod connectors;
 pub mod consent;
+pub mod document;
 pub mod domain;
+pub(crate) mod env_spec;
 mod eventlog;
 pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
+pub mod packet;
 pub mod protocol;
+pub mod prune;
+pub mod reader;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
@@ -92,8 +99,38 @@ pub trait Tool: Send + Sync {
     ///
     /// So a tool may keep a narrower answer of its own and report it here. The default is
     /// false, which leaves every existing tool exactly where it was: the list decides.
-    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
-        false
+    /// Returns the gate that allowed it, which goes into the action log as the authorization
+    /// for the run, or `None` when nothing has.
+    ///
+    /// **It carries the gate's name because the log is read.** It used to return a bare
+    /// `bool` and `run` wrote `"connector allow-list"` for every `true` -- true of
+    /// `use_connector`, which is what it was written for, and false of the `browser` tool's
+    /// per-site rule and of `run_command`'s sandbox, both of which would be recorded as
+    /// having been allowed by a connector list that had never heard of them. The log is the
+    /// operator's only account of what ran without them being asked, so a wrong gate in it is
+    /// not a cosmetic slip. Caught by Codex on #370.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        None
+    }
+
+    /// Anything about the arguments the flat schema cannot say -- how long, how many, what
+    /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
+    /// request is a message back to the model and never a card in front of the operator.
+    ///
+    /// Given the context as well as the arguments, because some of what makes a request
+    /// malformed is about this machine rather than the JSON: `run_command` has to know where
+    /// the vault and AETHER1's own state are before it can say that a folder a script asked
+    /// for is one it may not have, and saying that *here* is the difference between the model
+    /// being told and the operator being shown a card for a call that would then be refused.
+    fn check(&self, _args: &Value, _ctx: &ToolContext) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// What the model is told when this tool's call has been written down for the operator
+    /// instead of run, if the generic "waiting for the operator to approve it" would say the
+    /// wrong thing. A question is not waiting to be approved.
+    fn proposed_reply(&self, _id: i64, _args: &Value) -> Option<String> {
+        None
     }
 
     /// Runs the tool. `args` has been checked against `parameters` for required keys and
@@ -369,18 +406,29 @@ pub fn registry() -> &'static Registry {
             Box::new(mutating::SetSetting),
             Box::new(mutating::RunCommand),
             Box::new(notes::AppendNote),
+            Box::new(notes::RememberAboutSelf),
             Box::new(notes::WriteNote),
             Box::new(notes::ArchiveNote),
+            Box::new(prune::PruneConversation),
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
             // Somebody else's tool, run inside the sandbox. Mutating whatever it does, and
             // never pre-approvable as a whole -- see its own `always_allowable`.
             Box::new(connectors::UseConnector),
+            Box::new(connectors::AddConnector),
             // Aurora's own browser window. Mutating, and never pre-approvable as a whole:
             // the operator allows it per site, from the band in the HUD -- see its
             // `pre_approved`.
             Box::new(browser::Browser),
+            // A question for the operator. Mutating so that it is always put to them, and
+            // never pre-approvable: its answer is a person's, and cannot be produced by running it.
+            Box::new(ask::AskOperator),
+            /* Aurora writing a piece of music. Mutating because it leaves a file behind,
+            which also puts the song in front of the operator on a card before it is saved;
+            and because a song is code, it is compiled in the sandbox and never in the
+            window. See tools/compose.rs. */
+            Box::new(compose::ComposeSong),
         ] {
             registry
                 .register(tool)
@@ -389,6 +437,58 @@ pub fn registry() -> &'static Registry {
         registry
     });
     &REGISTRY
+}
+
+/// The first line of a result that holds only part of what was asked for.
+///
+/// **The fault this exists for, driven on 2026-12-23.** A 167,069-byte document was read on
+/// a paid provider: the turn's request carried the first 65,536 bytes and the word
+/// `[truncated]`, and the claim the operator's question was actually about sat on page 31,
+/// past the cut. That much is a size limit doing its job. What is not is the turn *after*:
+/// a tool result is not carried into later turns, so the only record that two thirds of the
+/// document were never read went with it, and one question later a document read 38% of was
+/// indistinguishable, in the model's own context, from one read in full. The operator's
+/// standing rule is "never fabricate", and that is a fabrication path with nothing marking it.
+///
+/// So the fact is written in one machine-stable shape, by this function and nowhere else,
+/// and read back out of `action_log` by `MemoryDb::partial_reads_in` -- which is also why
+/// the marker is a constant rather than a sentence each caller writes. The step record was
+/// already on disk; nothing read it back. (Same lesson as [[aether1-langgraph]].)
+pub const PARTIAL_MARKER: &str = "[PARTIAL READ]";
+
+/// The marker line: what was read, how much of it, and what that means for the answer.
+///
+/// `subject` is the thing read, spelled as the operator would recognise it -- a path, a URL.
+/// Both figures are in the unit the caller cut by, named, because "first 12000 of 48213" is
+/// a different fact in bytes and in characters and the model is entitled to know which.
+pub fn partial_line(subject: &str, shown: usize, total: u64, unit: &str) -> String {
+    format!(
+        "{PARTIAL_MARKER} {subject}{PARTIAL_JOIN}{shown} {unit} of {total}. The rest was not \
+         read. Do not describe, summarise or characterise the part you were not given, and say \
+         which part of it you are answering from."
+    )
+}
+
+/// How `partial_line` joins the subject to the figures. Split on by `partial_subject`, so
+/// the two halves of the round trip are the same string.
+const PARTIAL_JOIN: &str = " -- you have the first ";
+
+/// The marker line out of a stored result, whole, or None when there is none. What goes in
+/// front of the model on later turns -- see `llm::partly_read_block`.
+pub fn partial_line_in(result: &str) -> Option<&str> {
+    result.lines().find(|line| line.starts_with(PARTIAL_MARKER))
+}
+
+/// What a marker line says was read, for telling two of them apart. The same document read
+/// twice in a conversation is one fact, not two.
+///
+/// Paired with `partial_line` in one place so the two cannot drift; the round trip is
+/// tested in `the_partial_marker_survives_the_round_trip`.
+pub fn partial_subject(line: &str) -> Option<&str> {
+    line.strip_prefix(PARTIAL_MARKER)
+        .and_then(|rest| rest.trim_start().split(PARTIAL_JOIN).next())
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())
 }
 
 /// Cuts `text` to at most `limit` bytes, saying so when it does.
@@ -409,11 +509,21 @@ pub(super) fn truncate(text: &str, limit: usize) -> String {
     format!("{}…[truncated]", &text[..end])
 }
 
-/// Checks `args` against a tool's schema: every required key present, and each present
-/// key of the declared primitive type. Deliberately not a full JSON Schema validator --
-/// the schemas here are flat objects of strings and numbers, and a wrong argument is a
-/// message back to the model rather than a safety boundary. The safety boundaries live
-/// inside the tools (see fs_guard).
+/// Checks `args` against a tool's schema: every required key present and not blank, and
+/// each present key of the declared primitive type. Deliberately not a full JSON Schema
+/// validator -- the schemas here are flat objects of strings and numbers, and a wrong
+/// argument is a message back to the model rather than a safety boundary. The safety
+/// boundaries live inside the tools (see fs_guard).
+///
+/// **A required string that is empty or only spaces is a missing argument**, and that is
+/// the half this used to let through. A model can emit a structurally perfect call with
+/// one field left blank -- it is the commonest way a small model gets structured output
+/// wrong, and it does not look like a failure anywhere. Driven, the three outcomes were a
+/// proper refusal from one tool that happened to check, a confident "nothing found" from
+/// a search for the empty string, and an approval card reading "  is outside this
+/// persona's field" with a hole where the path should be. Catching it here means each
+/// tool does not have to remember, and the model is told what to fix rather than being
+/// handed a plausible answer to a question it never asked.
 fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err("arguments must be a JSON object".to_string());
@@ -427,8 +537,14 @@ fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
         let Some(key) = required.as_str() else {
             continue;
         };
-        if args.get(key).is_none() {
-            return Err(format!("missing required argument {key:?}"));
+        match args.get(key) {
+            None => return Err(format!("missing required argument {key:?}")),
+            Some(Value::String(text)) if text.trim().is_empty() => {
+                return Err(format!(
+                    "required argument {key:?} was empty; give it a value or do not call this tool"
+                ))
+            }
+            Some(_) => {}
         }
     }
 
@@ -458,6 +574,48 @@ fn validate_args(schema: &Value, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod blank_argument_tests {
+    use serde_json::json;
+
+    fn schema() -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["path"]
+        })
+    }
+
+    /// The failure a small model makes most often with structured output: a perfectly
+    /// shaped call with one field left blank. It used to pass, and each tool then did
+    /// something different with it -- one refused, one answered a search for the empty
+    /// string as though it were a question, and one rendered an approval card with a hole
+    /// in the sentence.
+    #[test]
+    fn a_required_string_that_is_blank_is_a_missing_argument() {
+        for blank in ["", "   ", "\n\t"] {
+            let err = super::validate_args(&schema(), &json!({"path": blank}))
+                .expect_err("a blank required string is not an argument");
+            assert!(err.contains("was empty"), "{err}");
+            assert!(err.contains("path"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_blank_optional_string_is_left_alone() {
+        // Only `required` keys are checked. A tool that accepts an empty optional field
+        // on purpose keeps doing so.
+        super::validate_args(&schema(), &json!({"path": "a.txt", "note": ""}))
+            .expect("an optional field may be empty");
+    }
+
+    #[test]
+    fn a_required_string_with_content_still_passes() {
+        super::validate_args(&schema(), &json!({"path": " a.txt "}))
+            .expect("whitespace around a real value is not blankness");
+    }
+}
+
 /// Runs one tool call, or proposes it if it would change the machine.
 ///
 /// This is the single gate: a mutating tool cannot be executed from a conversation, only
@@ -482,6 +640,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
+    tool.check(args, ctx)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they
@@ -519,11 +678,22 @@ pub fn run(
         // allowed for all of them. See `Tool::pre_approved`.
         let narrowly_approved = tool.pre_approved(args, ctx);
         let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
-        if every_time.is_some() || !(listed || narrowly_approved) {
+        // "Only a press may let this through" has to mean "there is always something to
+        // press", or it is a mark on a tool that silently never applies. Both standing
+        // exceptions are off the table for a press-only tool: the operator's always-allow
+        // list, and a tool's own narrower record. `set_always_allowed` refuses the
+        // combination outright, so this is the floor under that refusal rather than the
+        // only thing holding it -- a row left in an older database, or a connector that
+        // pre-approved itself, must not be a way past the mark either.
+        let only_by_press = consent::is_press_only(ctx.db, name);
+        if every_time.is_some() || only_by_press || !(listed || narrowly_approved.is_some()) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
             let id = consent::propose(ctx.db, name, args, true, reason, ctx.session_id.as_deref())?;
+            if let Some(notice) = tool.proposed_reply(id, args) {
+                return Ok(notice);
+            }
             return Ok(format!(
                 "PROPOSED (id {id}): {} is waiting for the operator to approve it. Do not \
                  assume it happened, and do not propose it again -- tell them what you want \
@@ -539,10 +709,11 @@ pub fn run(
             if listed {
                 "always-allow"
             } else {
-                // Named differently in the log, because it is a different decision: the
-                // operator allowed this one tool of this one connector, not the tool that
-                // reached it.
-                "connector allow-list"
+                // Named differently in the log, because it is a different decision, and
+                // named by the tool because only the tool knows which of its gates let this
+                // call through: the operator's standing yes to one tool of one connector,
+                // their yes to one site, or a box the kernel is holding.
+                narrowly_approved.unwrap_or("automatic")
             },
         );
     }
@@ -565,13 +736,29 @@ fn run_now(
             name,
             args,
             tool.mutating(),
-            ActionStatus::Proposed,
+            // `Running`, not `Proposed`: this call needs nobody's say-so, it is already
+            // under way. Logged as `Proposed` a crash in the middle of the tool left a row
+            // that `pending_actions` offers as an approval card -- a question nobody asked,
+            // whose "yes" would run the tool again -- and left no way to tell it from a
+            // real one. `Running` is the status whose own doc says "started and never
+            // finished", which is exactly what this is.
+            ActionStatus::Running,
             None,
             // Which conversation asked, so that what one has read is not counted as
             // another's -- see `web_guard`.
             ctx.session_id.as_deref(),
         )
         .ok();
+
+    // Nobody answered this one. Saying so in the route is what keeps the log honest about
+    // the rest: a row with no route at all means "we did not record it", so every path
+    // that runs a tool has to write its own, including the path where the answer was a
+    // rule the operator set earlier rather than a person at the machine now.
+    if let Some(id) = id {
+        let _ = ctx
+            .db
+            .set_action_route(id, consent::Approval::Rule.as_str());
+    }
 
     let outcome = tool.call(args, ctx);
     if let Some(id) = id {
@@ -687,6 +874,12 @@ pub fn catalog(db: &crate::llm::MemoryDb, registry: &Registry) -> Value {
         "tools": registry.schemas(),
         "always_allowed": consent::always_allowed(db),
         "proposal_ttl_minutes": consent::PROPOSAL_TTL_MINUTES,
+        /* Deliberately a key of its own and not a field on each schema. `schemas_json` is
+           what the catalogue is *costed* with against the context window, and the written
+           reasons are long -- folding them into a schema would quietly add kilobytes to a
+           figure several measurements depend on, while none of it would ever reach the
+           model. This half is for the operator. */
+        "classification": packet::PACKET,
     })
 }
 
@@ -784,14 +977,31 @@ mod tests {
         assert_eq!(
             changing,
             vec![
+                /* Starts somebody else's program on this machine from now on, so it is
+                asked about every time and cannot be pre-approved: "always allow adding
+                connectors" would be a standing yes given before anyone said which program.
+                See tools/connectors.rs. */
+                "add_connector",
                 "append_note",
                 "archive_note",
+                /* Changes nothing on the machine. Listed because `mutating` is the flag
+                that makes the gate stop at a person, and a question has to: its answer is
+                the operator's own words, so it is proposed every time, cannot be
+                pre-approved, and running it produces nothing. See tools/ask.rs. */
+                "ask_operator",
                 /* Aurora's own browser window, signed in to whatever the operator signed in
                 to there, so a click can send, buy or delete. Asked about every time except
                 on a site the operator put on their list from the band in the HUD, and only
                 in the owner's own conversations -- `Tool::pre_approved` again, never the
                 always-allow list. See tools/browser.rs. */
                 "browser",
+                /* Writes two files into the application's own data folder and nothing
+                else: a song's source and the score compiled from it. It changes the machine
+                in the narrowest way a tool here does, and it is on this side of the line
+                for one reason -- the compiler runs the source, so the operator should see
+                what she is about to run before it runs. Nothing is overwritten without the
+                undo keeping the old copy. See tools/compose.rs. */
+                "compose_song",
                 /* It replaces the running program with a newer build of itself and
                 restarts it, which is the most far-reaching change in this list and the
                 only one whose side effect is that the conversation asking for it ends.
@@ -799,6 +1009,25 @@ mod tests {
                 because without one it answered "are you up to date?" out of its training
                 -- see tools/update.rs. */
                 "install_update",
+                /* It stops part of its own conversation from being sent, which is a change
+                to what the companion remembers and so belongs on this list. One of the two
+                entries that run without a card, and what buys that is not a judgement about
+                the model: `vault::archive` writes the messages word for word into a sealed
+                note attributed to `aurora` before any of them is set aside, the rows and the
+                `daily/` journal are untouched, and one undo puts them back. `pre_approved`
+                is conditional on that archive being writable and returns nothing when it is
+                not -- see tools/prune.rs. */
+                "prune_conversation",
+                /* The other write that does not wait for the operator. It is in this list
+                because it writes a file and the trace, undo record and Memories pane should
+                all treat it as the write it is; it does not stop at a card because
+                `Tool::pre_approved` answers yes, standing. Approving a companion's own
+                favourite colour is ceremony, not consent -- the same reasoning the
+                `remember that ...` shortcut already applies to the operator's own facts,
+                with the parties swapped. Narrow enough to be safe to stand: one line of
+                text, into one note it names itself, with no path to give it. See
+                tools/notes.rs. */
+                "remember_about_self",
                 "run_command",
                 /* It starts the model server, downloads the configured model or voice, or
                 clears the stale proposals -- every one of them a change to the machine, so
@@ -957,6 +1186,29 @@ mod tests {
         let logged = db.recent_actions(1).unwrap();
         assert_eq!(logged[0].status, ActionStatus::Executed);
         assert_eq!(logged[0].approved_by.as_deref(), Some("always-allow"));
+    }
+
+    /// A press-only tool always has something to press. The mark is enforced in
+    /// `consent::approve`, and a pre-approved tool never reaches it -- so without this,
+    /// a tool carrying both marks ran with no press and no card, and the mark meant
+    /// nothing. `set_always_allowed` refuses the combination, so the row here is written
+    /// straight into the setting: an older database, or a hand edit, must not be a way
+    /// past it either.
+    #[test]
+    fn a_press_only_tool_is_proposed_even_when_the_always_allow_list_says_otherwise() {
+        let db = temp_db("run_press_only");
+        let ctx = ToolContext::new(&db);
+        let mut registry = Registry::new();
+        registry.register(probe("probe_writer", true)).unwrap();
+
+        db.set_setting("tool_always_allow", &json!(["probe_writer"]))
+            .unwrap();
+        db.set_setting("tool_press_only", &json!(["probe_writer"]))
+            .unwrap();
+
+        let reply = run(&registry, &ctx, "probe_writer", &json!({"path": "/tmp"})).unwrap();
+        assert!(reply.starts_with("PROPOSED"), "{reply}");
+        assert_eq!(consent::pending(&db, &registry).len(), 1);
     }
 
     /// The list is advice, not authority. A tool that refuses pre-approval is proposed
@@ -1157,7 +1409,8 @@ mod tests {
         assert!(first.starts_with("PROPOSED"), "{first}");
         let id = consent::pending(&db, &registry)[0].id;
 
-        let result = consent::approve(&registry, &ctx, id, "operator").unwrap();
+        let result =
+            consent::approve(&registry, &ctx, id, "operator", consent::Approval::Pressed).unwrap();
         assert!(result.starts_with("saw"), "{result}");
         assert!(consent::pending(&db, &registry).is_empty());
 
@@ -1219,7 +1472,8 @@ mod tests {
 
         // And through the approval path, which is the road an elevation takes.
         let id = consent::propose(&db, "read_file", &args, false, Some("elevation"), None).unwrap();
-        let err = consent::approve(registry, &ctx, id, "operator").unwrap_err();
+        let err = consent::approve(registry, &ctx, id, "operator", consent::Approval::Pressed)
+            .unwrap_err();
         assert!(err.contains("off limits"), "{err}");
     }
 

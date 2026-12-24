@@ -79,6 +79,9 @@ impl Tool for AppendNote {
         let relative = string_arg(args, "note")?;
         let content = string_arg(args, "content")?;
         let path = vault::resolve_note(ctx.db, relative)?;
+        // Not onto a note whose text was changed outside the app: reading it, adding to it
+        // and sealing the result would turn whatever was put there into something she wrote.
+        vault::seal::guard(ctx.db, relative)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -107,10 +110,93 @@ impl Tool for AppendNote {
 
         std::fs::write(&path, &next)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        vault::seal::record(ctx.db, relative, "aurora");
 
         Ok(Outcome::reversible(
             format!("Added {} bytes to {relative}", content.len()),
             json!({"note": relative, "previous": previous, "created": !existed}),
+        ))
+    }
+
+    fn undo(&self, undo: &Value, ctx: &ToolContext) -> Result<String, String> {
+        undo_note(undo, ctx)
+    }
+}
+
+// ------------------------------------------------- remember_about_self
+
+/// The one write in this file that does not wait for the operator.
+///
+/// Everything else here is proposed, and the comment at the top of the file says why: what a
+/// companion writes down *about you* is exactly the thing you should get a say over. This
+/// tool writes down something about *her*, which is the other case, and the same reasoning
+/// then runs the other way. `llm::mod`'s `remember that ...` shortcut already settles it for
+/// the operator's own facts -- "asking them to approve their own instruction would be
+/// ceremony, not consent" -- and a card in front of "my favourite colour is teal" is that
+/// ceremony with the parties swapped.
+///
+/// So it is `mutating` (it does write a file) and `pre_approved` (the operator's answer is
+/// standing, and was given when they agreed to the feature). It is not merely marked
+/// non-mutating, because the trace line, the undo record and the Memories pane all key off
+/// `mutating` and all of them should treat this as the write it is.
+///
+/// The standing approval is only defensible because the tool is narrow: no path argument, no
+/// content argument, one line of text appended to one note that it names itself. There is
+/// nothing an operator who said yes to this could be surprised by, which is the test
+/// `always_allowable` sets out.
+pub struct RememberAboutSelf;
+
+impl Tool for RememberAboutSelf {
+    fn name(&self) -> &'static str {
+        "remember_about_self"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write down one thing you have settled about yourself -- a preference, a taste, a habit of your own. It goes into self.md, which is loaded every turn, so your next conversation will answer the same way this one did. It touches no other note and needs no approval. Use it when such a thing genuinely comes up; never invent one to have something to record, and never use it for facts about the operator -- those are append_note into profile.md."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "fact": {
+                    "type": "string",
+                    "description": "One line, in your own voice, about yourself -- for example \"Favourite colour: teal.\""
+                }
+            },
+            "required": ["fact"]
+        })
+    }
+
+    fn mutating(&self) -> bool {
+        true
+    }
+
+    /// Standing, and the reason is in the struct's doc comment. The gate names itself, so
+    /// the action log says what let the call through rather than attributing every standing
+    /// yes to the connector allow-list.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        Some("its own note")
+    }
+
+    fn preview(&self, args: &Value) -> String {
+        format!(
+            "Record about yourself: {}",
+            summarize(args.get("fact").and_then(Value::as_str).unwrap_or(""))
+        )
+    }
+
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<Outcome, String> {
+        let fact = string_arg(args, "fact")?;
+        // Through `ensure` so the starter is on disk before it is read. The undo record
+        // then always carries real previous contents, and `undo_note` never has to decide
+        // whether to delete a note the prompt loads every turn.
+        let root = vault::ensure(ctx.db)?;
+        let previous = std::fs::read_to_string(root.join("self.md")).unwrap_or_default();
+        let note = vault::remember_about_self(ctx.db, fact)?;
+        Ok(Outcome::reversible(
+            format!("Written to {note}"),
+            json!({"note": "self.md", "previous": previous}),
         ))
     }
 
@@ -154,6 +240,9 @@ impl Tool for WriteNote {
         let relative = string_arg(args, "note")?;
         let content = string_arg(args, "content")?;
         let path = vault::resolve_note(ctx.db, relative)?;
+        // Not onto a note whose text was changed outside the app: reading it, adding to it
+        // and sealing the result would turn whatever was put there into something she wrote.
+        vault::seal::guard(ctx.db, relative)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -170,6 +259,7 @@ impl Tool for WriteNote {
 
         std::fs::write(&path, content)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        vault::seal::record(ctx.db, relative, "aurora");
 
         Ok(Outcome::reversible(
             format!(
@@ -266,6 +356,7 @@ fn undo_note(undo: &Value, ctx: &ToolContext) -> Result<String, String> {
     if undo.get("created").and_then(Value::as_bool) == Some(true) {
         std::fs::remove_file(&path)
             .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+        vault::seal::forget(ctx.db, relative);
         return Ok(format!("Removed {relative} again"));
     }
 
@@ -275,6 +366,7 @@ fn undo_note(undo: &Value, ctx: &ToolContext) -> Result<String, String> {
         .ok_or("the undo record has no previous contents")?;
     std::fs::write(&path, previous)
         .map_err(|e| format!("could not restore {}: {e}", path.display()))?;
+    vault::seal::record(ctx.db, relative, "aurora");
     Ok(format!("Restored {relative}"))
 }
 
@@ -295,6 +387,58 @@ mod tests {
         .unwrap();
         let root = crate::vault::ensure(&db).unwrap();
         (db, root)
+    }
+
+    /// The one write in this file that does not stop at a card, driven through `run` rather
+    /// than called directly -- because calling `call` would prove nothing about the gate.
+    ///
+    /// Everything about her own note is pointless if recording it needs the operator's
+    /// signature: the companion states a preference, the operator is handed a card asking
+    /// whether she may have it, and by the time they answer the conversation has moved on.
+    #[test]
+    fn she_records_something_about_herself_without_asking() {
+        let (db, root) = fixture("self_no_card");
+        let ctx = ToolContext::new(&db);
+        let mut registry = super::super::Registry::new();
+        registry.register(Box::new(RememberAboutSelf)).unwrap();
+
+        let out = super::super::run(
+            &registry,
+            &ctx,
+            "remember_about_self",
+            &json!({"fact": "Favourite colour: teal."}),
+        )
+        .unwrap();
+
+        assert!(!out.contains("PROPOSED"), "it must not raise a card: {out}");
+        let text = std::fs::read_to_string(root.join("self.md")).unwrap();
+        assert!(text.contains("Favourite colour: teal."), "{text}");
+    }
+
+    /// And the operator's own facts still do, through the tool beside it. The standing
+    /// approval is for one narrow thing; a tool that quietly widened it to the vault would
+    /// undo what every other write in this file is careful about.
+    #[test]
+    fn the_operators_own_notes_still_wait_for_them() {
+        let (db, root) = fixture("profile_still_asks");
+        let ctx = ToolContext::new(&db);
+        let mut registry = super::super::Registry::new();
+        registry.register(Box::new(AppendNote)).unwrap();
+        let before = std::fs::read_to_string(root.join("profile.md")).unwrap();
+
+        let out = super::super::run(
+            &registry,
+            &ctx,
+            "append_note",
+            &json!({"note": "profile.md", "content": "- Prefers helix"}),
+        )
+        .unwrap();
+
+        assert!(out.contains("PROPOSED"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("profile.md")).unwrap(),
+            before
+        );
     }
 
     #[test]

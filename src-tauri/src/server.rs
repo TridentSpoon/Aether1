@@ -144,6 +144,21 @@ pub const SERVE_PORT: u16 = 8378;
 /// * `script-src 'self'` and `style-src 'self'` with no inline exception at all -- which is
 ///   the whole point, and why the five inline `<script>` blocks and the one `<style>` block
 ///   became files. A hash would have worked in the desktop shell and nowhere else.
+/// * `'wasm-unsafe-eval'` in `script-src`, for the soundtrack engine
+///   (`frontend/vendor/walzer/`), which is WebAssembly. It is not `'unsafe-eval'` and is not
+///   a step towards it: it permits compiling and instantiating a WebAssembly module and
+///   nothing else -- no `eval`, no `new Function`, no inline script, no remote script. What
+///   it grants someone who has already achieved script execution in this window is speed;
+///   the reach they would already have is every `#[tauri::command]` there is.
+///
+///   Both webviews refuse WebAssembly without it, and -- driven, not assumed -- they refuse
+///   it at different steps, which is the part worth knowing. Chromium (so WebView2) refuses
+///   `WebAssembly.compile` on the page, loudly, and fires `securitypolicyviolation`.
+///   WebKitGTK compiles the module on the page quite happily and refuses only inside the
+///   AudioWorklet, where the engine actually runs -- and the page's own violation listener
+///   sees nothing at all. So on Linux the half that is easy to test passes and the half that
+///   matters fails in silence. `the_policy_allows_webassembly` is here so that taking the
+///   token back out fails the build rather than the music.
 /// * `asset:` and `asset.localhost` for images and audio, because `convertFileSrc` hands the
 ///   webview a path under Tauri's own asset protocol, whose shape differs by platform:
 ///   `asset://localhost/...` on Linux and macOS, `http(s)://asset.localhost/...` on Windows.
@@ -163,7 +178,7 @@ pub const SERVE_PORT: u16 = 8378;
 /// WebSocket connections are covered by `'self'`: in the browser the page and its sockets
 /// share an origin, and in the shell they go to the `localhost:8378` entry.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-     script-src 'self'; \
+     script-src 'self' 'wasm-unsafe-eval'; \
      style-src 'self'; \
      img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; \
      media-src 'self' blob: asset: http://asset.localhost https://asset.localhost \
@@ -439,9 +454,22 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/rename", post(code_task_rename))
         .route("/api/code/tasks/kind", post(code_task_kind))
         .route("/api/code/tasks/model", get(code_task_model))
+        .route("/api/code/tasks/brief", post(code_task_brief))
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route("/api/code/review", post(code_review_now))
+        .route("/api/code/unattended", get(code_unattended))
+        .route("/api/code/unattended/start", post(code_unattended_start))
+        .route("/api/code/unattended/stop", post(code_unattended_stop))
+        .route("/api/code/plan", post(code_plan))
+        .route("/api/code/plan/mint", post(code_plan_mint))
+        .route(
+            "/api/code/scratch",
+            get(code_scratch_list).post(code_scratch_publish),
+        )
+        .route("/api/code/scratch/read", get(code_scratch_read))
+        .route("/api/code/scratch/clear", post(code_scratch_clear))
         .route("/api/agents", get(get_agents))
         .route("/api/agents/selection", post(set_agent_selection))
         .route("/api/agents/run", post(run_agents))
@@ -470,6 +498,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/voice/downloads", get(voice_download_status))
         .route("/api/voice/download/forget", post(forget_voice_download))
         .route("/api/audio/devices", get(audio_devices))
+        // The songs the companion has written, and the score of one. Read-only, and the
+        // only way the window ever sees them: `compose_song` writes them outside the
+        // frontend folder on purpose, so nothing is served by walking a directory.
+        .route("/api/songs", get(songs))
+        .route("/api/songs/{name}/score", get(song_score))
         .route("/api/desktop/theme", get(desktop_theme))
         .route("/api/setup/start-server", post(start_local_server))
         .route("/api/tools", get(get_tools))
@@ -477,9 +510,11 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/pending", get(get_pending_actions))
         .route("/api/actions/{id}/approve", post(approve_action))
         .route("/api/actions/{id}/resume", post(resume_after_action))
+        .route("/api/actions/{id}/answer", post(answer_question))
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
+        .route("/api/tools/press-only", post(set_press_only))
         .route("/api/browser/status", get(browser_status))
         .route("/api/browser/take-over", post(browser_take_over))
         .route("/api/browser/stop", post(browser_stop))
@@ -489,12 +524,15 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(persona_access).post(set_persona_access),
         )
         .route("/api/messages", get(get_messages).delete(clear_messages))
+        .route("/api/turn/interrupted", get(get_interrupted_turn))
+        .route("/api/turn/resume", post(resume_interrupted_turn))
         .route("/api/whoami", get(whoami))
         .route("/api/members", get(list_members).post(add_member))
         .route("/api/members/rename", post(rename_member))
         .route("/api/members/authority", post(set_member_authority))
         .route("/api/members/remove", post(remove_member))
         .route("/api/members/age", post(set_member_age))
+        .route("/api/members/shares-aurora", post(set_member_shares))
         .route(
             "/api/household/rules",
             get(house_rules).post(save_house_rules),
@@ -517,10 +555,15 @@ pub async fn run(engine: LlmEngine, lan: bool) {
             get(connectors_list).post(connectors_save),
         )
         .route("/api/connectors/check", post(connectors_check))
+        .route("/api/connectors/recipes", get(connectors_recipes))
+        .route("/api/connectors/recipes/add", post(connectors_recipe_add))
         .route("/api/connectors/allow", post(connectors_allow))
+        .route("/api/connectors/try", post(connectors_try))
         .route("/api/vault/notes", get(vault_notes))
         .route("/api/vault/note", get(vault_note).post(vault_save_note))
         .route("/api/vault/note/undo", post(vault_restore_note))
+        .route("/api/vault/seal/accept", post(vault_seal_accept))
+        .route("/api/vault/seal/restore", post(vault_seal_restore))
         .route("/api/vault/graph", get(vault_graph))
         .route("/api/vault/related", get(vault_related))
         .route("/api/vault/review", get(vault_review))
@@ -1189,6 +1232,10 @@ struct ChatRequest {
     generate_voice: Option<bool>,
     #[serde(default)]
     media: Vec<crate::llm::providers::MediaAttachment>,
+    /// The piece of work in AETHER CODE this turn belongs to, when Chat is open on one.
+    /// A task id, never a session id -- see `commands::generate_response_streamed_with_media`.
+    #[serde(default)]
+    code_task: Option<String>,
 }
 
 /// Unlike generate_response_rust (the Tauri command, which leaves TTS to a separate
@@ -1210,6 +1257,7 @@ async fn chat(
     let session_id =
         commands::valid_session_id(req.session_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let session_id_for_result = session_id.clone();
+    let code_task = req.code_task;
 
     let mut result = {
         let engine = engine.clone();
@@ -1225,6 +1273,7 @@ async fn chat(
                 &engine,
                 message,
                 Some(session_id),
+                code_task,
                 &media,
                 &mut |_| {},
                 &mut |_| {},
@@ -1544,7 +1593,38 @@ async fn approve_action(
         // The approver's own space, so `approve_action` can tell whether the conversation it
         // resumes is theirs; the tool itself runs in the space of whoever asked for it.
         let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
-        commands::approve_action(&engine, id, &approver)
+        // Everything that arrives here arrived over HTTP, and this server cannot tell the
+        // HUD in a browser from a paired phone from a `curl` that read the key out of
+        // `backend/serve_local_token`: all three are the same bytes on the same socket.
+        // So the route says exactly that much and no more. A tool the operator has marked
+        // press-only is refused on this path, which is the point of the mark.
+        commands::approve_action(&engine, id, &approver, crate::tools::consent::Approval::Api)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+}
+
+/// The operator's answer to a question the companion asked. Open to the caller whose
+/// conversation it was and to nobody else -- see `commands::answer_question` -- so unlike
+/// approving there is no authority to hold: it is the speaker's own say.
+async fn answer_question(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Path(id): Path<i64>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let answerer = caller.describe();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::answer_question(&engine, id, &body.answer, &answerer)
     })
     .await
     .map_err(internal_error)?
@@ -1672,6 +1752,41 @@ async fn set_always_allowed(
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct PressOnlyRequest {
+    tool: String,
+    required: bool,
+}
+
+/// Marks a tool as answerable only by a press at this machine, or clears the mark.
+///
+/// Reachable over HTTP, which looks odd for a setting about presses until you read which
+/// direction it can move it. Switching it **on** is refused here, by `set_press_only`
+/// itself, because nothing that arrives over HTTP is a press and a program with the key
+/// must not be able to decide what the household may no longer approve from a phone.
+/// Switching it **off** is allowed, so the browser HUD is still a way back from a mark
+/// somebody set and regrets -- it loosens, and loosening is not what the mark guards.
+async fn set_press_only(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<PressOnlyRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Changing where a tool may be approved"),
+        ));
+    }
+    commands::set_press_only(
+        &state.engine,
+        req.tool,
+        req.required,
+        crate::tools::consent::Approval::Api,
+    )
+    .map(|()| StatusCode::NO_CONTENT)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// Aurora's browser holds the owner's logins, so what it is showing, and the controls on
@@ -2262,6 +2377,27 @@ async fn code_task_model(
     Ok(Json(chosen))
 }
 
+async fn code_task_brief(
+    State(state): State<AppState>,
+    Json(req): Json<TaskBriefRequest>,
+) -> Result<Json<crate::code_tasks::Task>, (StatusCode, String)> {
+    let task = tokio::task::spawn_blocking(move || {
+        commands::code_task_set_brief(&state.engine, &req.id, req.brief.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(task))
+}
+
+/// A task's brief. `brief` left out or null clears it.
+#[derive(Deserialize)]
+struct TaskBriefRequest {
+    id: String,
+    #[serde(default)]
+    brief: Option<String>,
+}
+
 async fn code_task_done(
     State(state): State<AppState>,
     Json(req): Json<TaskFlagRequest>,
@@ -2297,6 +2433,172 @@ async fn code_task_delete(
         .map_err(internal_error)?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// What is waiting to run on its own, and what has already run.
+#[derive(Deserialize)]
+struct CodeReviewRequest {
+    #[serde(default)]
+    task: Option<String>,
+}
+
+async fn code_review_now(
+    State(state): State<AppState>,
+    Json(req): Json<CodeReviewRequest>,
+) -> Result<Json<crate::code_review::Review>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::code_review_now(&engine, req.task.as_deref()))
+        .await
+        .expect("code_review_now panicked")
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+async fn code_unattended(State(state): State<AppState>) -> Json<crate::code_unattended::Board> {
+    Json(
+        tokio::task::spawn_blocking(move || commands::code_unattended_board(&state.engine))
+            .await
+            .expect("code_unattended panicked"),
+    )
+}
+
+/// Sets pieces of work going on their own.
+async fn code_unattended_start(
+    State(state): State<AppState>,
+    Json(req): Json<UnattendedRequest>,
+) -> Result<Json<crate::code_unattended::Board>, (StatusCode, String)> {
+    let board = tokio::task::spawn_blocking(move || {
+        commands::code_unattended_start(&state.engine, &req.tasks)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(board))
+}
+
+async fn code_unattended_stop(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let dropped =
+        tokio::task::spawn_blocking(move || commands::code_unattended_stop(&state.engine))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "dropped": dropped })))
+}
+
+/// The pieces of work to set going, by id.
+#[derive(Deserialize)]
+struct UnattendedRequest {
+    tasks: Vec<String>,
+}
+
+/// Breaks a goal into jobs. Creates nothing -- `code_plan_mint` does that, once the
+/// operator has read the plan.
+async fn code_plan(
+    State(state): State<AppState>,
+    Json(req): Json<PlanRequest>,
+) -> Result<Json<crate::code_foreman::Plan>, (StatusCode, String)> {
+    let plan = tokio::task::spawn_blocking(move || commands::code_plan(&state.engine, &req.goal))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(plan))
+}
+
+async fn code_plan_mint(
+    State(state): State<AppState>,
+    Json(req): Json<MintRequest>,
+) -> Result<Json<Vec<crate::code_tasks::Task>>, (StatusCode, String)> {
+    let made =
+        tokio::task::spawn_blocking(move || commands::code_plan_mint(&state.engine, &req.briefs))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(made))
+}
+
+/// A goal, in the operator's words.
+#[derive(Deserialize)]
+struct PlanRequest {
+    goal: String,
+}
+
+/// The jobs the operator kept. The briefs come back from `/api/code/plan` and may have been
+/// edited on the way -- they are checked again by `mint`, which is where the limits live.
+#[derive(Deserialize)]
+struct MintRequest {
+    briefs: Vec<crate::code_foreman::Brief>,
+}
+
+/// What one piece of work is handing to the next: the drop box, newest last.
+async fn code_scratch_list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::code_scratch::Result_>>, (StatusCode, String)> {
+    let all = tokio::task::spawn_blocking(move || commands::code_scratch_list(&state.engine))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(all))
+}
+
+/// One result's content. Untrusted: whatever a model wrote inside a box.
+async fn code_scratch_read(
+    State(state): State<AppState>,
+    Query(query): Query<ScratchReadQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let text =
+        tokio::task::spawn_blocking(move || commands::code_scratch_read(&state.engine, &query.id))
+            .await
+            .map_err(internal_error)?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "text": text })))
+}
+
+async fn code_scratch_publish(
+    State(state): State<AppState>,
+    Json(req): Json<ScratchPublishRequest>,
+) -> Result<Json<crate::code_scratch::Result_>, (StatusCode, String)> {
+    let published = tokio::task::spawn_blocking(move || {
+        commands::code_scratch_publish(
+            &state.engine,
+            req.task.as_deref(),
+            &req.name,
+            &req.shape,
+            &req.title,
+        )
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(published))
+}
+
+async fn code_scratch_clear(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cleared = tokio::task::spawn_blocking(move || commands::code_scratch_clear(&state.engine))
+        .await
+        .map_err(internal_error)?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "cleared": cleared })))
+}
+
+/// One result, named in a query string.
+#[derive(Deserialize)]
+struct ScratchReadQuery {
+    id: String,
+}
+
+/// A file in a task's own slot, and what it is. `task` left out means the one in focus.
+#[derive(Deserialize)]
+struct ScratchPublishRequest {
+    #[serde(default)]
+    task: Option<String>,
+    name: String,
+    shape: String,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -2689,6 +2991,83 @@ async fn forget_voice_download(Query(q): Query<VoiceQuery>) -> Json<serde_json::
     Json(commands::forget_voice_download(q.voice.unwrap_or_default()))
 }
 
+/// The songs `compose_song` has saved, newest first.
+///
+/// Each one is read for its title and shape rather than listed by filename: a song is
+/// something the operator picks from a list, and "night-shift" says less than "Night shift,
+/// 4 bars at 92 bpm". A score that cannot be read is left out rather than listed as broken
+/// -- the file it was compiled from is still there, and the companion can compile it again.
+async fn songs() -> Json<serde_json::Value> {
+    let Some(dir) = crate::tools::compose::root() else {
+        return Json(serde_json::json!({ "songs": [] }));
+    };
+    let mut found: Vec<serde_json::Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".score.json"))
+            else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(score) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let written = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            found.push(serde_json::json!({
+                "name": name,
+                "title": score.get("title").and_then(serde_json::Value::as_str).unwrap_or(name),
+                "bars": score.get("bars"),
+                "bpm": score.get("bpm"),
+                "seconds": score.get("seconds"),
+                "written": written,
+            }));
+        }
+    }
+    found.sort_by_key(|song| {
+        std::cmp::Reverse(
+            song.get("written")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+    });
+    Json(serde_json::json!({ "songs": found }))
+}
+
+/// One song's score, for the player.
+///
+/// The name is checked against the same rule `compose_song` writes under rather than
+/// trusted and joined: this is a path built out of something that arrived over HTTP, and
+/// `get_audio` two functions down is here because that exact shape needed fixing once.
+async fn song_score(Path(name): Path<String>) -> Result<Json<serde_json::Value>, StatusCode> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let dir = crate::tools::compose::root().ok_or(StatusCode::NOT_FOUND)?;
+    let text = tokio::fs::read_to_string(dir.join(format!("{name}.score.json")))
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let score: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(score))
+}
+
 async fn audio_devices() -> Json<serde_json::Value> {
     Json(
         tokio::task::spawn_blocking(commands::audio_devices)
@@ -2745,6 +3124,42 @@ async fn get_messages(
     // A refused conversation id is the caller's mistake, not the server's.
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(rows))
+}
+
+/// Whether this conversation was left mid-turn, and what its tools had already done.
+async fn get_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::interrupted_turn(&engine, q.session_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// The browser twin of `resume_interrupted_turn_rust`: waits for the whole answer, as
+/// `resume_after_action` does, for the same reason. Only the conversation's own space can
+/// carry it on -- the key is derived from the caller, so there is no way to name another's.
+async fn resume_interrupted_turn(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(q): Query<LimitQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::resume_interrupted_turn(&engine, q.session_id, &mut |_| {}, &mut |_| {})
+    })
+    .await
+    .map_err(internal_error)?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 async fn clear_messages(
@@ -3018,6 +3433,28 @@ async fn set_member_age(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+#[derive(Deserialize)]
+struct MemberSharing {
+    id: String,
+    shares: bool,
+}
+
+/// Says whether somebody shares the household's companion. The owner's call, for the reason
+/// `commands::set_shares_aurora` gives: it decides whose companion is whose.
+async fn set_member_shares(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberSharing>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying who shares a companion")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_shares_aurora(&engine, &req.id, req.shares))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 /// The house rules, and which local model would check against them now. Readable by the
 /// whole household: a teen whose messages are checked can see what they are checked for.
 async fn house_rules(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
@@ -3283,6 +3720,39 @@ async fn connectors_check(
     Ok(Json(server))
 }
 
+async fn connectors_recipes(
+    State(state): State<AppState>,
+) -> Json<Vec<crate::connectors::recipes::RecipeView>> {
+    let engine = state.engine.clone();
+    Json(
+        tokio::task::spawn_blocking(move || commands::connector_recipes(&engine))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+struct ConnectorRecipeAdd {
+    id: String,
+    folder: Option<String>,
+}
+
+/// Adds a connector from a recipe and asks it what it offers. A request of its own for the
+/// same reason `connectors_check` is: it starts somebody else's program.
+async fn connectors_recipe_add(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorRecipeAdd>,
+) -> Result<Json<crate::connectors::Server>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        commands::add_connector_recipe(&engine, &body.id, body.folder.as_deref())
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(server))
+}
+
 #[derive(Deserialize)]
 struct ConnectorAllow {
     name: String,
@@ -3302,6 +3772,28 @@ async fn connectors_allow(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(server))
+}
+
+#[derive(Deserialize)]
+struct ConnectorTry {
+    name: String,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+async fn connectors_try(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectorTry>,
+) -> Result<Json<crate::connectors::Attempt>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let attempt = tokio::task::spawn_blocking(move || {
+        commands::try_connector_tool(&engine, &body.name, &body.tool, &body.arguments)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(attempt))
 }
 
 async fn vault_notes(
@@ -3393,6 +3885,42 @@ async fn vault_restore_note(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(saved))
+}
+
+/// The operator keeping a note as it is on disk after it was changed outside the app. Sealed
+/// as theirs from then on. A POST behind the same Origin and pairing rules as every other
+/// write here, and `Speaking::for_caller` points it at the caller's own vault.
+async fn vault_seal_accept(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_accept(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The operator putting back the sealed copy of a note changed outside the app.
+async fn vault_seal_restore(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(body): Json<UndoNote>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::vault_seal_restore(&engine, &body.name)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -3616,6 +4144,7 @@ async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Ca
     let engine = state.engine.clone();
     let message = req.message;
     let media = req.media;
+    let code_task = req.code_task;
 
     // The engine is blocking and knows nothing about async, so it runs on a blocking task
     // and pushes deltas through a channel that this task forwards to the socket. Unbounded
@@ -3643,8 +4172,9 @@ async fn chat_socket(mut socket: WebSocket, state: AppState, caller: members::Ca
                 &engine,
                 message,
                 Some(session_id),
+                code_task,
                 &media,
-                &mut |delta| {
+                &mut |delta: &str| {
                     let _ = tx.send(Chunk::Delta(delta.to_string()));
                 },
                 &mut |delta| {
@@ -3761,6 +4291,45 @@ async fn telemetry_socket(mut socket: WebSocket, mut rx: broadcast::Receiver<Val
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod content_security_policy_tests {
+    use super::CONTENT_SECURITY_POLICY;
+
+    /// The soundtrack engine is WebAssembly, and without this token the policy refuses it.
+    ///
+    /// Here as well as in `scripts/check_csp.sh` because of *how* it is refused, which was
+    /// driven rather than assumed. Chromium (so WebView2) refuses `WebAssembly.compile` on
+    /// the page and raises a `securitypolicyviolation` event. WebKitGTK -- the desktop
+    /// window on Linux, which is the machine this is built on -- compiles the module on the
+    /// page quite happily and refuses only inside the AudioWorklet, where the engine runs
+    /// and where the page's own violation listener sees nothing. Take the token out and on
+    /// his desktop the music stops with nothing in the console to say why, while every
+    /// check that only compiles the engine on the page still passes.
+    #[test]
+    fn the_policy_allows_webassembly() {
+        assert!(
+            CONTENT_SECURITY_POLICY.contains("'wasm-unsafe-eval'"),
+            "script-src has no 'wasm-unsafe-eval': the soundtrack engine cannot run, and on \
+             WebKitGTK it fails silently inside the audio worklet"
+        );
+    }
+
+    /// And it is that token and not the real thing. `'wasm-unsafe-eval'` permits compiling a
+    /// WebAssembly module and nothing else -- no `eval`, no `new Function`, no inline
+    /// script, no remote script -- so it is not a weaker `'unsafe-eval'`, and the one must
+    /// never be let in under cover of the other. A substring check for `unsafe-eval` would
+    /// match both, so this looks for the bare token with its quote in front of it.
+    #[test]
+    fn the_policy_still_refuses_plain_eval() {
+        assert!(
+            !CONTENT_SECURITY_POLICY.contains("'unsafe-eval'"),
+            "the policy contains the bare 'unsafe-eval', which gives back what it exists to \
+             take away"
+        );
+        assert!(!CONTENT_SECURITY_POLICY.contains("'unsafe-inline'"));
     }
 }
 
