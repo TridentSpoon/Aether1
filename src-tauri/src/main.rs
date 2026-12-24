@@ -698,6 +698,18 @@ fn member_age_rust(
     commands::set_age_group(&engine, &id, members::AgeGroup::from_key(&group))
 }
 
+/// Says whether a member shares the household's companion rather than having one of their
+/// own. The owner's call -- the desktop window is the owner's, which is what makes this the
+/// twin of an owner-only route.
+#[tauri::command(async)]
+fn member_shares_aurora_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    shares: bool,
+) -> Result<(), String> {
+    commands::set_shares_aurora(&engine, &id, shares)
+}
+
 #[tauri::command(async)]
 fn house_rules_rust(engine: tauri::State<LlmEngine>) -> serde_json::Value {
     commands::house_rules(&engine)
@@ -4589,6 +4601,7 @@ fn main() {
             member_rename_rust,
             member_authority_rust,
             member_age_rust,
+            member_shares_aurora_rust,
             house_rules_rust,
             house_rules_save_rust,
             household_flags_rust,

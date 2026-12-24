@@ -8777,6 +8777,10 @@ document.addEventListener('DOMContentLoaded', () => {
                not a secret from the person being checked. */
             if (member.age_group === 'child') meta.textContent += ' \u00b7 child: checked, and the owner can read their conversations';
             if (member.age_group === 'teen') meta.textContent += ' \u00b7 teen: checked against the house rules, conversations private';
+            /* Said in the list for the same reason the age is: everybody who shares a
+               companion should be able to see that they do, because what she settles about
+               herself with one of them is settled for all of them. */
+            if (member.shares_aurora) meta.textContent += ' \u00b7 shares the household\u2019s companion';
             text.append(name, meta);
             row.appendChild(text);
 
@@ -8784,8 +8788,46 @@ document.addEventListener('DOMContentLoaded', () => {
             // pane's "What should it call you?", which is the same name by another route,
             // and removing the owner is refused by the database -- offering a button for
             // either would be offering something that cannot happen.
-            if (!isOwner && mayEdit) {
+            /* The owner's row gets a container too, which it did not before, because
+               sharing a companion is the one decision on this pane that applies to the owner
+               as much as to anybody: a house with one companion for everybody includes the
+               person who runs it. Renaming and removing still do not appear there. */
+            if (mayEdit) {
                 const buttons = document.createElement('div');
+                buttons.className = 'household-member-actions';
+
+                const shares = !!member.shares_aurora;
+                const share = document.createElement('button');
+                share.type = 'button';
+                share.className = 'cyber-btn text-[10px] py-1 px-2';
+                share.dataset.memberShares = member.id;
+                share.textContent = shares ? 'Own companion' : 'Share companion';
+                share.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    /* Asked, because it changes who can read what she has settled about
+                       herself, and said as what it does rather than as a switch's name. */
+                    const ask = shares
+                        ? `Give ${member.name} a companion of their own again? What she has already settled stays in each note as it is; from now on she settles things with ${member.name} alone.`
+                        : `Let ${member.name} share the household's companion? From now on anything she settles about herself with ${member.name} is settled for everybody who shares her, and the other way round. Notes already written are left as they are.`;
+                    if (!confirm(ask)) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/shares-aurora', 'member_shares_aurora_rust',
+                            { id: member.id, shares: !shares });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(share);
+                // Appended here so the block below finds it rather than making a second
+                // row of buttons beside it.
+                row.appendChild(buttons);
+            }
+
+            if (!isOwner && mayEdit) {
+                const buttons = row.querySelector('.household-member-actions')
+                    || document.createElement('div');
                 buttons.className = 'household-member-actions';
 
                 const rename = document.createElement('button');

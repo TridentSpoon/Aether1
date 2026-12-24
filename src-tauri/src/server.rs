@@ -531,6 +531,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/members/authority", post(set_member_authority))
         .route("/api/members/remove", post(remove_member))
         .route("/api/members/age", post(set_member_age))
+        .route("/api/members/shares-aurora", post(set_member_shares))
         .route(
             "/api/household/rules",
             get(house_rules).post(save_house_rules),
@@ -3406,6 +3407,28 @@ async fn set_member_age(
     the_owner_alone(&caller, "Saying how old somebody is")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::set_age_group(&engine, &req.id, req.group))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct MemberSharing {
+    id: String,
+    shares: bool,
+}
+
+/// Says whether somebody shares the household's companion. The owner's call, for the reason
+/// `commands::set_shares_aurora` gives: it decides whose companion is whose.
+async fn set_member_shares(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberSharing>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying who shares a companion")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_shares_aurora(&engine, &req.id, req.shares))
         .await
         .map_err(internal_error)?
         .map(|()| StatusCode::NO_CONTENT)

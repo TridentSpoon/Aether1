@@ -6359,6 +6359,7 @@ pub fn household(engine: &LlmEngine) -> Result<Value, String> {
     let db = engine.db();
     let members = db.members().map_err(|e| e.to_string())?;
     let groups = db.age_groups().map_err(|e| e.to_string())?;
+    let sharing = db.members_sharing_aurora().map_err(|e| e.to_string())?;
     Ok(Value::Array(
         members
             .into_iter()
@@ -6366,10 +6367,38 @@ pub fn household(engine: &LlmEngine) -> Result<Value, String> {
                 let group = groups.get(&member.id).copied().unwrap_or_default();
                 let mut row = serde_json::json!(member);
                 row["age_group"] = serde_json::json!(group);
+                row["shares_aurora"] =
+                    serde_json::json!(sharing.get(&member.id).copied().unwrap_or(false));
                 row
             })
             .collect(),
     ))
+}
+
+/// Says whether somebody shares the household's companion rather than having one of their
+/// own.
+///
+/// The owner's call, like the rest of who-lives-here: switching somebody to the shared
+/// companion means what she has settled about herself is read and written by everybody who
+/// shares her, and that is a decision about the house rather than about one person's
+/// settings.
+///
+/// The owner's own row is *not* refused, unlike `set_age_group`'s. A household that wants
+/// one companion for everybody wants the person who runs it in it too, and there is nothing
+/// about a shared note of settled preferences that the owner needs protecting from.
+///
+/// Turning sharing on does not merge what is already there: each person's note keeps the
+/// lines it has, and what she settles from now on goes to all of them. Merging two notes is
+/// a judgement about which line is right, and that is the operator's to make in their own
+/// editor.
+pub fn set_shares_aurora(engine: &LlmEngine, id: &str, shares: bool) -> Result<(), String> {
+    let db = engine.db();
+    db.member(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "There is nobody in the household with that id.".to_string())?;
+    db.set_member_shares_aurora(id, shares)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Sets how old a member is.

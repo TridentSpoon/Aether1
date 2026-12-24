@@ -587,9 +587,10 @@ mod tests {
 
         let g = graph(&db);
         let profile = g.nodes.iter().find(|n| n.name == "profile.md").unwrap();
-        // Three notes point at it: the two written here and the index the vault scaffolds.
+        // Four notes point at it: the two written here, the index the vault scaffolds, and
+        // the self note, which names [[profile]] to say which of the two is the operator's.
         // b.md names it twice and still counts once, which is the part being tested.
-        assert_eq!(profile.links_in, 3, "one edge per note, not per mention");
+        assert_eq!(profile.links_in, 4, "one edge per note, not per mention");
         assert!(
             g.edges
                 .iter()
