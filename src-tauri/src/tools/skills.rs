@@ -577,6 +577,65 @@ impl Tool for FindSkill {
 // part worth landing first, and reading a second root is a change to what a *project* is
 // trusted to tell the model, which is `code_policy`'s question rather than this module's.
 
+// -------------------------------------------------------- the skill that ships with A1
+
+/// Set once, on the first run, to record that the bundled skills have been offered.
+const SEEDED_SETTING: &str = "bundled_skills_seeded";
+
+/// The skills AETHER1 ships with, by folder name under `skills/` in the installation.
+///
+/// One, so far, and it earns its place for a reason worth stating: `compose_song` writes
+/// in a language whose author says in his own documentation that its notation and function
+/// names change between versions and that code written for any similar language does not
+/// run. A model composing from memory writes something that looks right and fails on the
+/// first method name. The skill is how it reads the language instead of remembering it,
+/// and there is no point shipping the tool without it.
+const BUNDLED: &[&str] = &["walzer-song"];
+
+/// Copies the bundled skills into the operator's skills folder on a fresh install, once.
+///
+/// The flag is what makes "once" true, and it matters more here than for a settings
+/// default: a skill is a folder of files the operator can open and edit. Re-copying on
+/// every launch would quietly undo their changes, and deleting a skill they did not want
+/// would achieve nothing. So this runs once, never overwrites a folder that is already
+/// there, and after that the copy is theirs.
+pub fn seed_bundled(db: &crate::llm::MemoryDb) {
+    if db.get_setting_bool(SEEDED_SETTING, false) {
+        return;
+    }
+    let Some(installed) = root() else { return };
+    let from = crate::project_root().join(DIR_NAME);
+    for name in BUNDLED {
+        let source = from.join(name);
+        let target = installed.join(name);
+        if !source.is_dir() || target.exists() {
+            continue;
+        }
+        if let Err(e) = copy_tree(&source, &target) {
+            eprintln!("[AETHER1] the {name} skill could not be installed: {e}");
+        }
+    }
+    let _ = db.set_setting(SEEDED_SETTING, &serde_json::json!(true));
+}
+
+/// A plain recursive copy of a folder of text files. Files only: a skill that shipped a
+/// symlink would be a skill pointing somewhere off this folder, and `find_skill` reports
+/// paths for the model to read.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

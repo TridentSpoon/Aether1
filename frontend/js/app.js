@@ -102,6 +102,36 @@ function apiFetch(path, options) {
         });
 }
 
+/* The same request, read as the JSON it answered with -- and a refusal is not that.
+ *
+ * `apiFetch` hands back the response whatever its status, which is right for the callers that
+ * want to read a failure themselves. Everywhere else was written `(await apiFetch(path)).json()`,
+ * and that is the bug: a refused request answers with a JSON body of its own --
+ * `{"error": "pairing required", "hint": ...}` is what an unpaired device gets -- so the object
+ * is truthy, reaches the page as though it were data, and the first reader of a field it has
+ * not got throws. Driven on a browser whose token is not accepted: every request 401s and the
+ * page raises two uncaught TypeErrors (`data.current.provider`, `codeTasks.find`) instead of
+ * showing that it is not paired. A device can be unpaired at any time, so that is a real
+ * screen, not a setup-only one.
+ *
+ * So anything but a 2xx throws, carrying what the server said. Every caller of this was
+ * already inside a `try` with somewhere sensible to land, because a network failure could
+ * always happen here -- a refusal is the same kind of event and now behaves like one. */
+async function apiJson(path, options) {
+    const response = await apiFetch(path, options);
+    if (response.ok) return await response.json();
+    const said = await response.text().catch(() => '');
+    let why = said;
+    try {
+        const parsed = JSON.parse(said);
+        why = parsed.error || parsed.detail || said;
+    } catch (e) {
+        /* Not JSON, so the body as it stands is the best thing to carry. */
+    }
+    why = String(why || '').trim().slice(0, 300);
+    throw new Error(`${path} was refused (${response.status})${why ? `: ${why}` : ''}`);
+}
+
 /* A clip the server synthesized, as something an `<audio>` element can play.
  *
  * The server hands back a path under `/api/audio`, which is behind the token like every other
@@ -1261,7 +1291,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (voicePickerLists) return voicePickerLists;
         const data = IS_TAURI
             ? await tauriInvoke('voice_pickers_rust')
-            : await (await apiFetch('/api/voice/pickers')).json();
+            : await apiJson('/api/voice/pickers');
         voicePickerLists = data;
         return voicePickerLists;
     }
@@ -2343,6 +2373,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (hub.loaded) renderHubChips();
 
         const cpuPct = data.cpu ? data.cpu.total_percent : 0;
+        /* The soundtrack's intensity is this machine's load. Every other app that embeds a
+           music engine has to invent that number out of its own state; this one is already
+           reading it for the meter two lines down. */
+        window.Aether1Soundtrack?.setLoad(cpuPct);
         setChinStat(elCpuCell, elCpuVal, elCpuMeter, `${cpuPct}%`, cpuPct, loadLevel(cpuPct),
             `Processor load: ${cpuPct}%`);
 
@@ -3577,6 +3611,39 @@ document.addEventListener('DOMContentLoaded', () => {
                     : `${action.tool} is asked about every time — approving it once would approve every command.`;
         }
 
+        /* The other half of "stop asking": a tool whose answer must come from someone at
+           this machine, not from anything holding its key. Offered only in the desktop
+           window, because switching it on is itself something only a press may do and a
+           checkbox that the backend would refuse is worse than no checkbox. Shown ticked
+           when the mark is already set, so the same box is how it comes off again. */
+        const pressOnly = Array.isArray(studio.settings?.tool_press_only)
+            && studio.settings.tool_press_only.includes(action.tool);
+        let pressBox = null;
+        const press = document.createElement('label');
+        if (IS_TAURI && action.mutating) {
+            press.className = 'flex items-center gap-2 text-[10px] font-mono text-slate-400 mt-1 cursor-pointer';
+            pressBox = document.createElement('input');
+            pressBox.type = 'checkbox';
+            pressBox.className = 'rounded bg-slate-900 border-sky-500 text-sky-400 focus:ring-0';
+            pressBox.checked = pressOnly;
+            press.appendChild(pressBox);
+            press.appendChild(document.createTextNode(
+                `Only let ${action.tool} be approved here, at this machine`
+            ));
+            /* The two say opposite things — one asks for a person every time, the other
+               for nobody ever — and Rust refuses the pair. Shown as mutually exclusive
+               rather than letting the save fail, because a box that ticks and then errors
+               is a worse answer than a box that will not tick. */
+            pressBox.addEventListener('change', () => {
+                if (pressBox.checked && alwaysBox.checked) alwaysBox.checked = false;
+                alwaysBox.disabled = pressBox.checked;
+            });
+            alwaysBox.addEventListener('change', () => {
+                if (alwaysBox.checked && pressBox.checked) pressBox.checked = false;
+                pressBox.disabled = alwaysBox.checked;
+            });
+        }
+
         const buttons = document.createElement('div');
         buttons.className = 'flex gap-2 mt-2';
         const approveBtn = document.createElement('button');
@@ -3591,18 +3658,33 @@ document.addEventListener('DOMContentLoaded', () => {
         const settle = (text, tone) => {
             buttons.remove();
             always.remove();
+            press.remove();
             status.className = `text-xs font-mono mt-2 ${tone}`;
             status.textContent = text;
         };
 
-        approveBtn.onclick = async () => {
+        /* `event.isTrusted` is false for a click a script synthesised, and that is the one
+           thing this page knows that Rust cannot: over HTTP every caller looks the same,
+           and on loopback they are all recorded as the owner. Sent only on the Tauri path
+           because the HTTP path is `api` whatever this page believes — see
+           `tools::consent::Approval`. It is not a lock against a script already in the
+           page; it separates a finger from a program, which is what the log was getting
+           wrong. */
+        approveBtn.onclick = async (event) => {
+            const trusted = event?.isTrusted === true;
             approveBtn.disabled = true;
             rejectBtn.disabled = true;
             status.textContent = 'Running…';
             try {
+                // Press-only first: Rust clears any always-allow row when the mark goes
+                // on, so doing it the other way round would write a setting and then
+                // take it away again in the same click.
+                if (pressBox && pressBox.checked !== pressOnly) {
+                    await setPressOnly(action.tool, pressBox.checked, trusted);
+                }
                 if (alwaysAllowable && alwaysBox.checked) await setAlwaysAllowed(action.tool, true);
                 const data = IS_TAURI
-                    ? await tauriInvoke('approve_action_rust', { id: action.id })
+                    ? await tauriInvoke('approve_action_rust', { id: action.id, trusted })
                     : await toolsApi(`/api/actions/${action.id}/approve`, { method: 'POST' });
                 /* Asked for in another household member's conversation. The tool ran in
                    their space and the answer went back into their conversation, which is
@@ -3676,6 +3758,7 @@ document.addEventListener('DOMContentLoaded', () => {
         card.appendChild(buttons);
         card.appendChild(notAllowed);
         card.appendChild(always);
+        if (pressBox) card.appendChild(press);
         card.appendChild(status);
         chatContainer.appendChild(card);
         chatContainer.scrollTop = chatContainer.scrollHeight;
@@ -3687,6 +3770,18 @@ document.addEventListener('DOMContentLoaded', () => {
     // The record of what the companion has done, and the only place an action can be
     // taken back. Undo is offered exactly where it exists: a tool that recorded no way
     // back says so rather than showing a button that fails.
+
+    /* How an action's go-ahead reached the machine — `tools::consent::Approval`. A press
+       is the only one that says a person was at the keyboard, so it is the only one drawn
+       in a colour that reads as reassuring; the rest are stated plainly rather than
+       flagged, because none of them is wrong on its own. An unknown value draws nothing,
+       which is also what a row written before the column does. */
+    const ACTION_ROUTES = {
+        pressed: { text: '· pressed here', tone: 'text-emerald-400/70' },
+        window: { text: '· from the window, not a press', tone: 'text-amber-400/70' },
+        api: { text: '· over the API', tone: 'text-sky-400/70' },
+        rule: { text: '· by a standing rule', tone: 'text-slate-500' }
+    };
 
     const ACTION_TONES = {
         executed: 'text-emerald-300 border-emerald-500/30',
@@ -3706,8 +3801,16 @@ document.addEventListener('DOMContentLoaded', () => {
         // refuses an unknown name before anything is written down. Escaped anyway: that
         // is a property of a different file, and this row is the one place a name the
         // model chose would become markup if it ever stopped holding.
+        /* Who, and then how. `approved_by` alone said "Operator" for an answer that came
+           from a program holding this machine's key, because on loopback the caller *is*
+           the owner -- so the log read as if a person had been there. The second half is
+           the door the answer came through, and a row from before the column simply has
+           none rather than being guessed at. */
+        const via = ACTION_ROUTES[action.approved_via];
         head.innerHTML = `<span><strong>${escapeHtml(action.tool)}</strong> — ${escapeHtml(action.status)}${
             action.approved_by ? ` <span class="text-slate-500">(${escapeHtml(action.approved_by)})</span>` : ''
+        }${
+            via ? ` <span class="${via.tone}">${escapeHtml(via.text)}</span>` : ''
         }</span><span class="text-slate-500">${escapeHtml(action.timestamp)}</span>`;
         row.appendChild(head);
 
@@ -3838,7 +3941,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('persona_access_rust')
-                : await (await apiFetch('/api/persona/access')).json();
+                : await apiJson('/api/persona/access');
             box.value = (data.extra_roots || []).join(', ');
             if (who) who.textContent = (data.speciality || 'it').toUpperCase();
             const note = document.getElementById('persona-roots-note');
@@ -3862,11 +3965,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('set_persona_access_rust', { paths })
-                : await (await apiFetch('/api/persona/access', {
+                : await apiJson('/api/persona/access', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ paths })
-                })).json();
+                });
             box.value = (data.accepted || []).join(', ');
             return data;
         } catch (e) {
@@ -3882,6 +3985,27 @@ document.addEventListener('DOMContentLoaded', () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ tool, allowed })
         });
+    }
+
+    /// Marks a tool as answerable only at this machine, or clears the mark. Rust refuses
+    /// to switch it *on* from anywhere but a press, so `trusted` is carried through rather
+    /// than assumed; the HTTP path can only ever clear it.
+    async function setPressOnly(tool, required, trusted) {
+        const stored = studio.settings || {};
+        const list = (Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [])
+            .filter((t) => t !== tool);
+        if (required) list.push(tool);
+        if (IS_TAURI) await tauriInvoke('set_press_only_rust', { tool, required, trusted });
+        else {
+            await toolsApi('/api/tools/press-only', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool, required })
+            });
+        }
+        // Kept in step here rather than by refetching: the next card drawn reads this, and
+        // a box that came back unticked after a successful save reads as a failed save.
+        if (studio.settings) studio.settings.tool_press_only = list.sort();
     }
 
     /// Draws a card for anything still waiting that isn't already on screen. Called after
@@ -4240,6 +4364,10 @@ document.addEventListener('DOMContentLoaded', () => {
         supersedeSpeech();
 
         isWaitingForResponse = true;
+        /* The soundtrack lifts while she is working, even on a cloud model that costs this
+           machine no load at all -- the question "is it doing something?" is the one the
+           music is answering. */
+        window.Aether1Soundtrack?.setAnswering(true);
         setAvatarState('THINKING');
         if (voiceEngine.onStateChange) voiceEngine.onStateChange('THINKING');
 
@@ -4432,6 +4560,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // transport -- leaves the counter running. This is the backstop.
             stopWaiting();
             isWaitingForResponse = false;
+            window.Aether1Soundtrack?.setAnswering(false);
         }
     }
 
@@ -5021,7 +5150,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('start_local_server_rust')
-                : await (await apiFetch('/api/setup/start-server', { method: 'POST' })).json();
+                : await apiJson('/api/setup/start-server', { method: 'POST' });
             setSetupStatus(data.ok ? data.message : `⚠ ${data.message}`, data.ok ? 'good' : 'bad');
             if (!data.ok) { btnSetupStartServer.disabled = false; return; }
             // It takes a moment to bind its port; re-probe a couple of times rather than
@@ -5683,7 +5812,7 @@ document.addEventListener('DOMContentLoaded', () => {
                were the map is how the first draft of this never showed the line at all. */
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             const s = data?.settings || {};
             /* The folder the panel actually works in: the one named for it, or else the
                project picked in Graft, which is what code_workspace::root falls back to. */
@@ -6357,7 +6486,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function codeTasksFetch() {
         if (IS_TAURI) return await tauriInvoke('code_tasks_rust');
-        return await (await apiFetch('/api/code/tasks')).json();
+        return await apiJson('/api/code/tasks');
     }
 
     async function loadCodeJournal() {
@@ -6452,7 +6581,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     body.textContent = IS_TAURI
                         ? await tauriInvoke('code_scratch_read_rust', { id: row.id })
-                        : (await (await apiFetch(`/api/code/scratch/read?id=${encodeURIComponent(row.id)}`)).json()).text;
+                        : (await apiJson(`/api/code/scratch/read?id=${encodeURIComponent(row.id)}`)).text;
                 } catch (err) {
                     body.textContent = String((err && (err.message || err)) || 'could not read that result');
                 }
@@ -7045,7 +7174,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const seats = IS_TAURI
                 ? await tauriInvoke('task_seats_rust')
-                : await (await apiFetch('/api/task/models')).json();
+                : await apiJson('/api/task/models');
             codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
         } catch (e) {
             codeTaskKinds = [];
@@ -7425,7 +7554,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const history = IS_TAURI
                 ? await tauriInvoke('code_chat_history_rust', { task })
-                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`)).json();
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`);
             /* A late answer for a task the operator has already switched away from is
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
@@ -8817,6 +8946,10 @@ document.addEventListener('DOMContentLoaded', () => {
                not a secret from the person being checked. */
             if (member.age_group === 'child') meta.textContent += ' \u00b7 child: checked, and the owner can read their conversations';
             if (member.age_group === 'teen') meta.textContent += ' \u00b7 teen: checked against the house rules, conversations private';
+            /* Said in the list for the same reason the age is: everybody who shares a
+               companion should be able to see that they do, because what she settles about
+               herself with one of them is settled for all of them. */
+            if (member.shares_aurora) meta.textContent += ' \u00b7 shares the household\u2019s companion';
             text.append(name, meta);
             row.appendChild(text);
 
@@ -8824,8 +8957,46 @@ document.addEventListener('DOMContentLoaded', () => {
             // pane's "What should it call you?", which is the same name by another route,
             // and removing the owner is refused by the database -- offering a button for
             // either would be offering something that cannot happen.
-            if (!isOwner && mayEdit) {
+            /* The owner's row gets a container too, which it did not before, because
+               sharing a companion is the one decision on this pane that applies to the owner
+               as much as to anybody: a house with one companion for everybody includes the
+               person who runs it. Renaming and removing still do not appear there. */
+            if (mayEdit) {
                 const buttons = document.createElement('div');
+                buttons.className = 'household-member-actions';
+
+                const shares = !!member.shares_aurora;
+                const share = document.createElement('button');
+                share.type = 'button';
+                share.className = 'cyber-btn text-[10px] py-1 px-2';
+                share.dataset.memberShares = member.id;
+                share.textContent = shares ? 'Own companion' : 'Share companion';
+                share.addEventListener('click', async () => {
+                    voiceEngine.playSFX('click');
+                    /* Asked, because it changes who can read what she has settled about
+                       herself, and said as what it does rather than as a switch's name. */
+                    const ask = shares
+                        ? `Give ${member.name} a companion of their own again? What she has already settled stays in each note as it is; from now on she settles things with ${member.name} alone.`
+                        : `Let ${member.name} share the household's companion? From now on anything she settles about herself with ${member.name} is settled for everybody who shares her, and the other way round. Notes already written are left as they are.`;
+                    if (!confirm(ask)) return;
+                    try {
+                        householdSays('');
+                        await householdPost('/api/members/shares-aurora', 'member_shares_aurora_rust',
+                            { id: member.id, shares: !shares });
+                        await refreshHousehold();
+                    } catch (e) {
+                        householdSays(e.message || String(e));
+                    }
+                });
+                buttons.appendChild(share);
+                // Appended here so the block below finds it rather than making a second
+                // row of buttons beside it.
+                row.appendChild(buttons);
+            }
+
+            if (!isOwner && mayEdit) {
+                const buttons = row.querySelector('.household-member-actions')
+                    || document.createElement('div');
                 buttons.className = 'household-member-actions';
 
                 const rename = document.createElement('button');
@@ -10450,7 +10621,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const voices = await (IS_TAURI
                 ? tauriInvoke('system_voices_rust')
-                : (await apiFetch('/api/voice/voices')).json());
+                : await apiJson('/api/voice/voices'));
             if (!(voices.voices || []).some(item => item.id === voice)) {
                 throw new Error('That voice is no longer available. Refresh the list and select an installed voice.');
             }
@@ -12923,7 +13094,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_quants_rust', { repo: repoId })
-                : await (await apiFetch(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`)).json();
+                : await apiJson(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`);
             hub.hfQuants[repoId] = data.quants || [];
             if (data.error) setHubStatus(`⚠ ${data.error}`, 'bad');
         } catch (error) {
@@ -12945,7 +13116,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_search_rust', { query })
-                : await (await apiFetch(`/api/models/huggingface?q=${encodeURIComponent(query)}`)).json();
+                : await apiJson(`/api/models/huggingface?q=${encodeURIComponent(query)}`);
             // A reply for a query nobody is looking at any more is dropped rather than
             // drawn: two searches in flight otherwise finish in whichever order the network
             // decides, and the box stops agreeing with the list under it.
@@ -13035,10 +13206,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const modelName = model.name;
             const data = IS_TAURI
                 ? await tauriInvoke('start_download_rust', { modelName, endpoint })
-                : await (await apiFetch(
+                : await apiJson(
                     `/api/setup/download?model_name=${encodeURIComponent(modelName)}&endpoint=${encodeURIComponent(endpoint)}`,
                     { method: 'POST' }
-                )).json();
+                );
             if (!data.ok) {
                 setHubStatus(`⚠ ${data.message}`, 'bad');
                 button.disabled = false;
@@ -13316,7 +13487,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             data = IS_TAURI
                 ? await tauriInvoke('brains_rust')
-                : await (await apiFetch('/api/models/brains')).json();
+                : await apiJson('/api/models/brains');
         } catch (error) {
             data = null;
         }
@@ -13773,7 +13944,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             studio.settings = data.settings || {};
         } catch (error) {
             studio.settings = null;
@@ -13908,6 +14079,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     : 'Nothing that changes this machine runs as a side effect of a conversation.';
                 state.appendChild(sub);
                 rows.push(state);
+
+                /* The other direction, and only when it is in use: a tool nobody may
+                   approve from a phone or a script is a standing fact about this machine,
+                   and the only place it was visible before was the card that set it. */
+                const here = Array.isArray(stored.tool_press_only) ? stored.tool_press_only : [];
+                if (here.length) {
+                    const onlyHere = document.createElement('div');
+                    onlyHere.className = 'chat-chip-menu-item';
+                    onlyHere.setAttribute('role', 'menuitem');
+                    onlyHere.textContent = `${here.length} can only be approved at this machine`;
+                    const where = document.createElement('span');
+                    where.className = 'chat-chip-menu-sub';
+                    where.textContent = `${here.join(', ')} — a card for these is refused over the API, however it signs in.`;
+                    onlyHere.appendChild(where);
+                    rows.push(onlyHere);
+                }
 
                 const open_ = document.createElement('button');
                 open_.type = 'button';
@@ -14733,11 +14920,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('forget_provider_account_rust', { provider: account.provider })
-                : await (await apiFetch('/api/models/accounts/forget', {
+                : await apiJson('/api/models/accounts/forget', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ provider: account.provider }),
-                })).json();
+                });
             providerAccounts = data;
             providerScratch.delete(account.provider);
             // The form is showing what was just deleted, so it has to stop showing it --
@@ -14756,7 +14943,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             providerAccounts = IS_TAURI
                 ? await tauriInvoke('provider_accounts_rust')
-                : await (await apiFetch('/api/models/accounts')).json();
+                : await apiJson('/api/models/accounts');
         } catch (error) {
             return;
         }
@@ -16996,7 +17183,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const history = IS_TAURI
                 ? await tauriInvoke('code_chat_history_rust', { task })
-                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task)}`)).json();
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task)}`);
             /* The switch may have been turned off, or the task switched, while this was in
                flight -- in which case what came back is not what the window is showing. */
             if (chatWorkTask() !== task) { chatWorkShown = chatWorkTask(); return; }
@@ -17328,6 +17515,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // allowed to change -- since before anything read it: the HUD beeped either
             // way. Now the saved value reaches the engine that does the beeping.
             applySfx(s.enable_sfx !== false);
+            /* The soundtrack. Off unless it has been asked for, so an untouched install is
+               silent; the volume is a part of one here and a percentage in the control. */
+            applySoundtrack(s.soundtrack_enabled === true,
+                typeof s.soundtrack_volume === 'number' ? s.soundtrack_volume : 0.5);
             // Likewise color_theme: set_aether_setting has been able to write it all
             // along, and the HUD only ever read the browser's own copy, so asking the
             // companion to change its colours changed nothing anyone could see.
@@ -17391,7 +17582,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             personas = IS_TAURI
                 ? await tauriInvoke('list_personas_rust')
-                : await (await apiFetch('/api/personas')).json();
+                : await apiJson('/api/personas');
         } catch (e) {
             // The placeholder option in the markup stays, so the field is still usable.
             console.warn('Could not load the persona list', e);
@@ -17528,6 +17719,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     .split(',').map(p => p.trim()).filter(Boolean),
                 auto_speak: document.getElementById('setting-autospeak').checked,
                 enable_sfx: document.getElementById('setting-sfx')?.checked !== false,
+                soundtrack_enabled: document.getElementById('setting-soundtrack')?.checked === true,
+                soundtrack_volume:
+                    Number(document.getElementById('setting-soundtrack-volume')?.value ?? 50) / 100,
                 // The theme lives in the browser's own storage, which is where it has to
                 // live for the page to paint before any request completes. Saved here as
                 // well so the two agree -- otherwise the companion's own writes to it are
@@ -19607,6 +19801,107 @@ document.addEventListener('DOMContentLoaded', () => {
         if (box) box.checked = on;
     }
 
+    /* The soundtrack switch and its volume, kept in step the same way the SFX switch is:
+       the controls, the saved setting and the thing making the sound are one state, not
+       three. js/soundtrack.js does the work; this is only the wiring. */
+    function applySoundtrack(on, volume) {
+        const box = document.getElementById('setting-soundtrack');
+        if (box) box.checked = on;
+        const slider = document.getElementById('setting-soundtrack-volume');
+        if (slider && typeof volume === 'number') slider.value = String(Math.round(volume * 100));
+        window.Aether1Soundtrack?.configure({
+            enabled: on,
+            volume: typeof volume === 'number'
+                ? volume
+                : Number(slider?.value ?? 50) / 100
+        });
+    }
+
+    /* What the soundtrack is actually doing, under its volume slider, refreshed only while
+       that part of Settings is on screen.
+       It says the sound and not the switch on purpose. "Playing" is a claim about what was
+       started; every way this can go quiet -- the content security policy refusing the
+       engine inside the audio worklet, a browser that has had no click yet, a volume at
+       zero -- leaves the switch on and the pane would otherwise say everything is fine.
+       The level comes off the engine's own analyser, so the line is reporting sound. */
+    const SOUNDTRACK_NOTE = 'Each mode has its own score, a few hundred bytes of text in '
+        + 'frontend/soundtrack/, played here rather than recorded. It rises and falls with '
+        + 'what the machine is doing.';
+    function describeSoundtrack() {
+        const note = document.getElementById('setting-soundtrack-note');
+        if (!note || note.offsetParent === null) return;
+        const state = window.Aether1Soundtrack?.state();
+        if (!state || !state.enabled) { note.textContent = SOUNDTRACK_NOTE; return; }
+        if (state.failure) {
+            note.textContent = `The soundtrack could not start: ${state.failure}`;
+            return;
+        }
+        if (state.waitingForGesture) {
+            note.textContent = 'Loaded and waiting for a click: a browser will not start '
+                + 'audio until the page has been touched.';
+            return;
+        }
+        if (!state.playing) { note.textContent = 'Starting\u2026'; return; }
+        const heard = state.level > 0.002 ? '' : ' \u2014 but nothing is coming out of it';
+        note.textContent = `Playing ${state.mode}, intensity `
+            + `${Math.round(state.intensity * 100)}% at ${Math.round(state.load * 100)}% `
+            + `processor load${heard}.`;
+    }
+    setInterval(describeSoundtrack, 1000);
+
+    /* The companion's own songs, with a button each.
+       Playing one swaps it in through the same engine the modes use, so what she wrote is
+       heard the way a mode score is. The list comes from the server rather than from a
+       folder the page can see: compose_song writes outside frontend/ on purpose. */
+    async function renderSongs() {
+        const wrap = document.getElementById('setting-songs-wrap');
+        const list = document.getElementById('setting-songs');
+        if (!wrap || !list) return;
+        let songs = [];
+        try {
+            const response = await apiFetch('/api/songs');
+            songs = (await response.json()).songs || [];
+        } catch (e) {
+            // A list that will not load is not worth a message of its own; the pane simply
+            // does not offer songs.
+            songs = [];
+        }
+        wrap.classList.toggle('hidden', songs.length === 0);
+        list.replaceChildren();
+        const nowPlaying = window.Aether1Soundtrack?.nowPlaying();
+        for (const song of songs) {
+            const row = document.createElement('div');
+            row.className = 'flex items-center gap-2';
+            const button = document.createElement('button');
+            button.className = 'text-[10px] font-mono px-2 py-0.5 border border-cyan-500/40 rounded text-cyan-300';
+            const mine = song.name === nowPlaying;
+            button.textContent = mine ? 'STOP' : 'PLAY';
+            button.addEventListener('click', async () => {
+                try {
+                    if (mine) {
+                        await window.Aether1Soundtrack.stopSong();
+                    } else {
+                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                    }
+                } catch (error) {
+                    console.error('That song would not play:', error);
+                }
+                renderSongs();
+            });
+            const label = document.createElement('span');
+            label.className = 'text-xs font-mono text-slate-300';
+            const bars = song.bars ? `${song.bars} bars` : '';
+            const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
+            label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
+            row.append(button, label);
+            list.appendChild(row);
+        }
+    }
+    window.Aether1RenderSongs = renderSongs;
+    renderSongs();
+
     /* No click SFX on this one. It is the button you press to make it stop making noise. */
     document.getElementById('btn-hush')?.addEventListener('click', () => hush());
 
@@ -20162,6 +20457,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('setting-sfx')?.addEventListener('change', (e) => {
         applySfx(e.target.checked);
+    });
+
+    /* Both take effect as they are moved rather than on Save: music you cannot hear while
+       choosing its volume is a control you have to guess at. Save still writes them. */
+    document.getElementById('setting-soundtrack')?.addEventListener('change', (e) => {
+        applySoundtrack(e.target.checked);
+    });
+    document.getElementById('setting-soundtrack-volume')?.addEventListener('input', (e) => {
+        window.Aether1Soundtrack?.configure({ volume: Number(e.target.value) / 100 });
     });
 
     document.querySelectorAll('.quick-chip').forEach(chip => {

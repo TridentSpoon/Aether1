@@ -1989,13 +1989,10 @@ fn run_code_checkpoints(revert: bool, which: Option<String>) -> Result<String, S
     if revert {
         return crate::code_checkpoint::revert(&root, which.as_deref());
     }
-    if !crate::code_checkpoint::is_repo(&root) {
-        return Ok(format!(
-            "  {} is not a git repository, so there is nothing to put work back to.\n\n\
-             Run `git init` in it and AETHER CODE will take a checkpoint before it first \
-             changes anything.\n",
-            root.display()
-        ));
+    if let Some(why) = crate::code_checkpoint::readiness(&root).why_not() {
+        // Asked of `readiness` rather than spelled out here, so this cannot go on advising
+        // `git init` to an operator who has no git to run it with.
+        return Ok(format!("  {} -- {why}\n", root.display()));
     }
     let checkpoints = crate::code_checkpoint::list(&root)?;
     if checkpoints.is_empty() {

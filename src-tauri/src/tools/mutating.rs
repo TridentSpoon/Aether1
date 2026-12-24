@@ -154,7 +154,7 @@ impl Tool for WriteFile {
 /// unreachable.
 ///
 /// The rule the exclusions share: **the companion may not change the thing that decides
-/// what the companion may do.** `tools_enabled`, `tool_always_allow`, `command_allowlist`,
+/// what the companion may do.** `tools_enabled`, `tool_always_allow`, `tool_press_only`, `command_allowlist`,
 /// `llm_api_key` and `local_only` were always outside it. Three more joined them the moment
 /// a persona started carrying permissions:
 ///
@@ -704,6 +704,9 @@ mod tests {
         for key in [
             "tools_enabled",
             "tool_always_allow",
+            // Clearing this one would let her decide she no longer needs a person at the
+            // machine -- the whole of what the mark is for, undone from inside.
+            "tool_press_only",
             "command_allowlist",
             "llm_api_key",
         ] {

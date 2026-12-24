@@ -1653,7 +1653,10 @@
                         <h4 class="profile-card-title">Who lives here</h4>
                         <p class="profile-card-hint">
                             One AETHER1 on this machine, which each of you talks to as
-                            yourself. Conversations and memories are each person&rsquo;s own.
+                            yourself. Conversations and memories are each person&rsquo;s own. What the
+                            companion has settled about <em>herself</em> is each person&rsquo;s own
+                            too, unless you share her: everybody sharing one companion settles
+                            those things together.
                             The sandbox, what may leave this machine and the four autonomy
                             levels are the machine&rsquo;s and are not per person &mdash; a
                             boundary you can have four of is not a boundary.
@@ -2981,6 +2984,31 @@
                         <input id="setting-sfx" type="checkbox" checked class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
                         <label for="setting-sfx" class="text-xs font-mono text-slate-300">Interface sound effects (clicks, alerts)</label>
                     </div>
+
+                    <!-- The soundtrack. Off until asked for: a desktop program that starts
+                         playing music the first time it is opened is one somebody closes.
+                         See js/soundtrack.js for why a mode's music is text and not a file. -->
+                    <div class="flex items-center gap-2">
+                        <input id="setting-soundtrack" type="checkbox" class="rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0">
+                        <label for="setting-soundtrack" class="text-xs font-mono text-slate-300">Soundtrack: let the mode play its own music</label>
+                    </div>
+                    <div class="space-y-1 pl-6">
+                        <label for="setting-soundtrack-volume" class="text-[10px] font-mono text-cyan-300 block">SOUNDTRACK VOLUME</label>
+                        <input id="setting-soundtrack-volume" type="range" min="0" max="100" step="1" value="50" class="w-full">
+                        <p id="setting-soundtrack-note" class="text-[10px] font-mono text-slate-400 leading-snug">
+                            Each mode has its own score, a few hundred bytes of text in
+                            <span class="text-cyan-300">frontend/soundtrack/</span>, played here rather than
+                            recorded. It rises and falls with what the machine is doing.
+                        </p>
+                    </div>
+
+                    <!-- What the companion has written, when she has written anything.
+                         Hidden until there is something in it rather than shown empty:
+                         compose_song is a tool she may never be asked to use. -->
+                    <div id="setting-songs-wrap" class="space-y-1 pl-6 hidden">
+                        <label class="text-[10px] font-mono text-cyan-300 block">WHAT AURORA HAS WRITTEN</label>
+                        <div id="setting-songs" class="space-y-1"></div>
+                    </div>
                         </div>
                     </details>
 
@@ -4124,6 +4152,9 @@
     <script src="js/hologram/avatar-loader.js?v=1"></script>
     <script src="js/hologram/animate.js?v=41"></script>
     <script src="js/voice.js?v=20"></script>
+    <!-- The soundtrack. A plain script that imports the engine only once the
+         setting is on, so an install with it off fetches none of it. -->
+    <script src="js/soundtrack.js?v=1"></script>
     <script src="js/notes-graph.js?v=1"></script>
     <script src="vendor/xterm/xterm.js?v=1"></script>
     <script src="vendor/xterm/addon-fit.js?v=1"></script>
