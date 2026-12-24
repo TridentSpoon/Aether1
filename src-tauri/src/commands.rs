@@ -202,20 +202,43 @@ pub fn generate_response_streamed_with_media(
     // operator can open, edit and keep. Failure is reported here and nowhere else -- a
     // reply that was generated has been generated, and a full disk is not a reason to
     // replace it with an error.
-    // A turn in a piece of work is not journalled, for the reason the coding panel has
-    // never journalled one: `daily/` is the operator's own day, and a day of it filled with
-    // the back and forth of a build is the note nobody opens. The transcript keeps it, the
-    // task's own panel shows it, and the vault stays what it is.
-    if work.is_none() {
-        if let Err(e) = crate::vault::journal_exchange(
-            engine.db(),
-            &session_id,
-            &agent_name,
-            &stored_prompt,
-            &stored_reply,
-        ) {
-            if crate::vault::journal_enabled(engine.db()) {
-                eprintln!("[AETHER1] Could not write the conversation to the vault: {e}");
+    // A turn in a piece of work does not go in `daily/`: that is the operator's own day, and
+    // a day of it filled with the back and forth of a build is the note nobody opens. It is
+    // journalled all the same, into the work's own project vault -- Trident, 2026-12-24,
+    // having asked whether git already covered it: *"Yes please, go ahead."* Git covers a
+    // file that exists, and until this the conversation was not written to one at all. The
+    // two destinations, never both, and which one is decided here where the piece of work is
+    // already known.
+    match &work {
+        None => {
+            if let Err(e) = crate::vault::journal_exchange(
+                engine.db(),
+                &session_id,
+                &agent_name,
+                &stored_prompt,
+                &stored_reply,
+            ) {
+                if crate::vault::journal_enabled(engine.db()) {
+                    eprintln!("[AETHER1] Could not write the conversation to the vault: {e}");
+                }
+            }
+        }
+        Some(task) => {
+            if let Err(e) = crate::code_vault::journal_exchange(
+                engine.db(),
+                task,
+                &agent_name,
+                &stored_prompt,
+                &stored_reply,
+            ) {
+                // Quiet when there is no project folder on the work, which is the ordinary
+                // case and not a failure: there is nowhere for the record to go, and the
+                // transcript still has the turn.
+                if crate::vault::journal_enabled(engine.db())
+                    && crate::code_workspace::root(engine.db()).is_ok()
+                {
+                    eprintln!("[AETHER1] Could not write the conversation to the project: {e}");
+                }
             }
         }
     }

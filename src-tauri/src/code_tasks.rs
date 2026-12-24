@@ -157,6 +157,23 @@ pub fn valid_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
+/// The piece of work a transcript belongs to, or `None` when the session is not a task's.
+///
+/// The inverse of `Task::session`, and it goes through the stored list rather than trusting
+/// the id it reads out of the session key: a session is a string that reached us from
+/// somewhere, and an id that no task carries names no piece of work. The derivation is
+/// here beside the one it inverts, because the two have to keep agreeing and the note at the
+/// top of this file is the reason the key is derived at all.
+pub fn of_session(db: &MemoryDb, session_id: &str) -> Option<Task> {
+    let prefix = format!("{}-", crate::code_chat::SESSION_ID);
+    let id = if session_id == crate::code_chat::SESSION_ID {
+        MAIN
+    } else {
+        session_id.strip_prefix(&prefix)?
+    };
+    all(db).into_iter().find(|task| task.id == id)
+}
+
 /// Every task, pinned first, then open, then finished, and newest activity first inside each
 /// group. A row that will not parse reads as no stored tasks at all, which leaves `main` and
 /// the operator's existing conversation -- the next save rewrites it.
@@ -837,6 +854,23 @@ mod tests {
             all(&db)[1].session(),
             format!("{}-fine-1", crate::code_chat::SESSION_ID)
         );
+    }
+
+    #[test]
+    fn a_session_resolves_back_to_the_piece_of_work_it_belongs_to() {
+        let db = db();
+        let task = create(&db, "Something").unwrap();
+        // The inverse of `Task::session`, and the two have to keep agreeing.
+        assert_eq!(of_session(&db, &task.session()).unwrap().id, task.id);
+        assert_eq!(
+            of_session(&db, crate::code_chat::SESSION_ID).unwrap().id,
+            MAIN
+        );
+        // A session is a string that reached us from somewhere. An id no task carries names
+        // no piece of work, and neither does the companion's own transcript.
+        assert!(of_session(&db, "default").is_none());
+        assert!(of_session(&db, &format!("{}-nosuch", crate::code_chat::SESSION_ID)).is_none());
+        assert!(of_session(&db, "").is_none());
     }
 
     #[test]
