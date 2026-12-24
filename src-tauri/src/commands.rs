@@ -2461,10 +2461,14 @@ fn answer_from_results(
     let cited = tools::sources::cited_in(&reply);
     tools::sources::taken();
     let agent_name = engine.agent_name();
+    /* Stripped before storing, like the ordinary answer path above. Missed in the first cut
+    and found by `check_traces_not_stored.sh` the day it was written: an answer the companion
+    gave after an approved action carries the audit's verdict and every trace line of that
+    turn, and stored with them it comes back next turn as the model's own words. */
     engine.add_message(
         session_id,
         &agent_name.to_lowercase(),
-        &tools::sources::for_storage(&reply, &cited),
+        &tools::sources::for_storage(&tools::protocol::without_trace_lines(&reply), &cited),
     );
 
     Ok(serde_json::json!({
@@ -3567,11 +3571,21 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
                 .map(|argv| missing_inputs(&folder, &argv))
                 .unwrap_or_default();
             let exists = folder.is_dir();
+            /* Whether the note under a row may tell them to ask Aurora1 to write the missing
+            file. Until #395 it always did, and with Edit off that is the panel telling the
+            operator to ask for the one thing the panel has switched off -- which is what
+            happened on 2026-12-24: the row said "Ask Aurora1 to write it before this step"
+            three answers running while `code_perm_edit` was at its default of off, and the
+            model, correctly, would not write it. Said here rather than in the page because
+            the grant is read fresh per call (`code_perms::granted`) and a switch flipped in
+            Settings must show in the next note, not after a reload. */
+            let can_edit = crate::code_perms::granted(engine.db(), crate::code_perms::Grant::Edit);
             match terminal_line_in(&folder, command) {
                 Some(line) => serde_json::json!({
                     "folder": shown_path(&folder),
                     "exists": exists,
                     "missing": missing,
+                    "can_edit": can_edit,
                     "terminal_line": line,
                 }),
                 // Typed without the change of folder it would run in the home folder while
@@ -3580,6 +3594,7 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
                     "folder": shown_path(&folder),
                     "exists": exists,
                     "missing": missing,
+                    "can_edit": can_edit,
                     "terminal_line": Value::Null,
                     "why": "the folder's name has a quote or backslash in it, which cannot be \
                             typed safely in front of a command",

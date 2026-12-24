@@ -909,6 +909,18 @@ pub fn ask_in_session(
     // Written down only once it arrived. A turn that failed halfway is not history the next
     // question should be answered against. The stored answer keeps its markers with what
     // each one was beneath, because the numbers mean nothing next turn without them.
+    //
+    /* And it is stored *without* its trace lines, which is what this panel did not do until
+    #395 -- shown with them, stored without. `protocol::without_trace_lines` was written for
+    exactly this failure and says so in its own doc comment: a model handed its own previous
+    turn with `⚙ ...` in it writes that line itself from then on, and the operator reads it
+    twice. The companion's Chat path has stripped them since it was written (`commands.rs`);
+    this one stored the shown text verbatim, so from the second question of a session every
+    earlier answer arrived carrying the audit's own verdict chip. Driven on 2026-12-24 against
+    a stub model: by the third question the history held two of them, and the operator's log
+    showed the chip two and three times under one answer. The same feedback is why a long
+    answer came back near-verbatim three questions running -- the previous answer sat in front
+    of the model as the shape an answer takes in this panel, machinery and all. */
     let _ = db.add_message_in(
         session_id,
         "user",
@@ -918,7 +930,7 @@ pub fn ask_in_session(
     let _ = db.add_message_in(
         session_id,
         "agent",
-        &sources::for_storage(&text, &cited),
+        &sources::for_storage(&protocol::without_trace_lines(&text), &cited),
         Some(crate::turn_mode::Mode::Code),
     );
 
@@ -1351,6 +1363,23 @@ pub fn transcript_in(db: &MemoryDb, session: &str) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the panel stores is what the model is handed next turn as its own words, so the
+    /// machine's own `⚙` lines must not be in it. Driven on 2026-12-24: with them stored, the
+    /// third question's history carried two copies of the audit's verdict and the model
+    /// started writing the line itself. The decision under test is the composition -- strip,
+    /// then attach the citation legend -- because each half was already right on its own and
+    /// the panel still stored the wrong thing.
+    #[test]
+    fn a_stored_answer_keeps_its_citations_and_loses_its_traces() {
+        let shown = "The file sets it to 4 [1].\n\n`⚙ read_file src/main.rs`\n\n`⚙ nothing in this answer was looked up or cited -- check it`";
+        let stored = sources::for_storage(&protocol::without_trace_lines(shown), &[]);
+        assert!(
+            !stored.contains('⚙'),
+            "{stored:?} still carries a trace line"
+        );
+        assert!(stored.contains("[1]"), "{stored:?} lost its citation");
+    }
 
     #[test]
     fn a_plain_bash_block_becomes_one_button_per_line() {

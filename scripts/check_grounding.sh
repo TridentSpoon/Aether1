@@ -105,7 +105,7 @@ for wired in \
     'sources::cites_a_source(&held)' \
     'sources::uncited_notice()' \
     'let text = sources::settled(&visible, &operator_text);' \
-    'sources::for_storage(&text, &cited)' \
+    'sources::for_storage(&protocol::without_trace_lines(&text), &cited)' \
     'sources: sources::to_json(&cited)'; do
     grep -qF "$wired" "$CODE" ||
         fail "the coding panel no longer has $wired in code_chat.rs." \
