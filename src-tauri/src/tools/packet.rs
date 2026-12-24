@@ -287,6 +287,17 @@ pub const PACKET: &[Classified] = &[
         "Moves a note out of the vault, and the move is undoable, so it is bounded too.",
     ),
     row(
+        "compose_song",
+        Proposed,
+        0,
+        true,
+        true,
+        "Writes a piece of music into the operator's own folder, so it is a write like any \
+         other and bounded by its arguments. Worth noting how this row got here: it is the \
+         first tool added after this packet, and the inventory check found it on the merge \
+         rather than anybody remembering to.",
+    ),
+    row(
         "set_aether_setting",
         Proposed,
         0,
