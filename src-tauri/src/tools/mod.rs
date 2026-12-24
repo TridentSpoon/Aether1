@@ -429,6 +429,9 @@ pub fn registry() -> &'static Registry {
             and because a song is code, it is compiled in the sandbox and never in the
             window. See tools/compose.rs. */
             Box::new(compose::ComposeSong),
+            /* The same song as a file anyone can play. Mutating for the one reason the
+            others on that list are: it leaves a file behind. See tools/compose.rs. */
+            Box::new(compose::ExportSong),
         ] {
             registry
                 .register(tool)
@@ -1002,6 +1005,18 @@ mod tests {
                 what she is about to run before it runs. Nothing is overwritten without the
                 undo keeping the old copy. See tools/compose.rs. */
                 "compose_song",
+                /* Writes an audio file beside a song that is already on disk, and changes
+                nothing else -- the score it renders was compiled and validated before this
+                tool could name it. On this side of the line because it writes a file and the
+                trace, the undo record and the card should all treat it as the write it is,
+                and because it starts `node` and a minute of music is a minute of synthesis.
+                It carries no standing yes in the code, and it is the one tool that ships
+                already on the operator's always-allow list instead -- which is a different
+                thing, because they can take it off. What makes that defensible is the
+                narrowness: the only thing it can name is a song already on this machine,
+                and the only thing it can produce is that song as audio beside it. The undo
+                removes what it wrote and leaves the song. See tools/compose.rs. */
+                "export_song",
                 /* It replaces the running program with a newer build of itself and
                 restarts it, which is the most far-reaching change in this list and the
                 only one whose side effect is that the conversation asking for it ends.

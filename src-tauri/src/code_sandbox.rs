@@ -103,6 +103,44 @@ const MASKED_IN_SYSTEM_DIRS: &[(&str, bool)] = &[
     ("/etc/sudoers", false),
 ];
 
+/// Whether a system-only box already holds this path, so naming it on a command line needs
+/// no mount of its own.
+///
+/// `SYSTEM_DIRS` are bound whole, so anything inside one of them is in the box before a
+/// caller asks for it. Binding it a second time is not merely redundant: `bwrap` has to
+/// produce the destination inside a read-only mount, and where the path in the box is a
+/// symbolic link -- which `/usr/bin/python3` is on every distribution that manages
+/// interpreters with alternatives -- it fails with
+/// `bwrap: Can't create file at /usr/bin/python3: No such file or directory` and the box
+/// never starts at all.
+///
+/// **Driven, twice.** Naming a connector's command as `/usr/bin/python3`, which the settings
+/// pane invites by taking a command and arguments, could not be started while bare `python3`
+/// worked; and the same `bwrap` line reproduced outside AETHER1 for a symbolic link under
+/// `/usr` and succeeded for an ordinary file and a directory, which is why the answer is to
+/// bind none of them rather than to special-case links.
+///
+/// A path under one of the masks is deliberately *not* reported as already there: the mask
+/// is the point, and what to do about a caller that names one is the caller's to decide --
+/// `connectors::too_broad` refuses it by name.
+pub fn already_in_system_box(path: &Path) -> bool {
+    if MASKED_IN_SYSTEM_DIRS
+        .iter()
+        .any(|(masked, _)| path.starts_with(masked))
+    {
+        return false;
+    }
+    SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
+}
+
+/// The masked path a given path falls inside, if any. See `MASKED_IN_SYSTEM_DIRS`.
+pub fn mask_covering(path: &Path) -> Option<&'static str> {
+    MASKED_IN_SYSTEM_DIRS
+        .iter()
+        .find(|(masked, _)| path.starts_with(masked))
+        .map(|(masked, _)| *masked)
+}
+
 /// Credential files that live *inside* those cache directories, and so survive the `$HOME`
 /// tmpfs. Each is masked with `/dev/null`, which reads as an empty file: a registry token
 /// is not something a test run needs, and publishing is the operator's to do.
@@ -1286,6 +1324,45 @@ mod tests {
             None => std::env::remove_var("AETHER1_CODE_EVAL_DB"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The question a caller asks before binding a path somebody typed.
+    ///
+    /// The answer has to be yes for anything under the system directories, because binding
+    /// one of those a second time fails the box outright where the path inside it is a
+    /// symbolic link -- `/usr/bin/python3` on most distributions. And no for a masked path,
+    /// which is in the box only as an empty file or an empty directory on purpose.
+    #[test]
+    fn the_system_directories_are_already_in_a_system_only_box_and_the_masks_are_not() {
+        for already in [
+            "/usr/bin/python3",
+            "/usr",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/opt/weather/server.py",
+            "/lib64/ld-linux-x86-64.so.2",
+        ] {
+            assert!(
+                already_in_system_box(Path::new(already)),
+                "{already} is bound by SYSTEM_DIRS"
+            );
+        }
+        for not in [
+            "/home/me/servers/weather.py",
+            "/srv/data",
+            "/",
+            "/var/lib/x",
+        ] {
+            assert!(!already_in_system_box(Path::new(not)), "{not}");
+        }
+        // Masked, so not reported as present however the path is spelled.
+        for masked in ["/etc/shadow", "/etc/ssh", "/etc/ssh/ssh_host_rsa_key"] {
+            assert!(!already_in_system_box(Path::new(masked)), "{masked}");
+            assert!(mask_covering(Path::new(masked)).is_some(), "{masked}");
+        }
+        assert_eq!(mask_covering(Path::new("/etc/ssl/certs")), None);
+        // Component-wise, so a directory that merely starts with the same letters is not
+        // mistaken for one that is bound.
+        assert!(!already_in_system_box(Path::new("/usr-local/x")));
     }
 
     /// What a connector's box is, read straight off the argument list.

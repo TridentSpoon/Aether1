@@ -587,7 +587,7 @@ mod tests {
                 text: "the answer is forty-two".into(),
             })
             .collect();
-        let brief = read_parts_with(&db(), &checker(), "doc.txt", "what", &parts, &|_, _| {
+        let brief = read_parts_with(&db(), &checker(), "limit.txt", "what", &parts, &|_, _| {
             Ok("POINT: It gives the answer.\nQUOTE: the answer is forty-two".into())
         });
         assert_eq!(brief.parts_read, MAX_PARTS);
@@ -602,7 +602,7 @@ mod tests {
             label: "page 1".into(),
             text: "something".into(),
         }];
-        let brief = read_parts_with(&db(), &checker(), "doc.txt", "what", &parts, &|_, _| {
+        let brief = read_parts_with(&db(), &checker(), "refused.txt", "what", &parts, &|_, _| {
             Err("connection refused".into())
         });
         assert!(brief.text.is_empty());
@@ -623,6 +623,12 @@ mod tests {
         assert_eq!(note_name("/"), "readings/document.md");
     }
 
+    /// Each test here names a different document, and that is load-bearing rather than
+    /// tidiness: the note a reading leaves is named after the document and the vault is the
+    /// operator's one vault whatever temporary database a test opens, so two tests that
+    /// both read "doc.txt" write the same file. Three of them did, and the full suite failed
+    /// at random on whichever lost the race -- this test read back the part-limit test's
+    /// twelve pages. A test's own name for its document is what keeps them apart.
     #[test]
     fn the_note_says_which_question_it_was_read_for() {
         let db = db();
@@ -633,7 +639,7 @@ mod tests {
         let brief = read_parts_with(
             &db,
             &checker(),
-            "doc.txt",
+            "asked.txt",
             "what is the answer",
             &parts,
             &|_, _| Ok("POINT: It gives the answer.\nQUOTE: the answer is forty-two".into()),

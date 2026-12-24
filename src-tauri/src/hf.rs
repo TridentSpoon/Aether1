@@ -517,13 +517,77 @@ pub fn parameters_billions(id: &str) -> Option<(f64, f64)> {
     }
 
     let total = figure(&total_text)?;
-    // `-A3B`: an explicit active count, which overrides everything.
+    // `-A3B`: an explicit active count, which overrides everything the name does not say.
     let active = name
         .split(['-', '_', '.'])
         .filter_map(|piece| piece.strip_prefix('A')?.strip_suffix('B'))
         .filter_map(|digits| digits.parse::<f64>().ok())
         .find(|active| *active > 0.0 && *active <= total);
-    Some((total, active.unwrap_or(total)))
+    // ...except a published figure for a family this build knows. See `published_active_b`.
+    Some((
+        total,
+        published_active_b(id, total).or(active).unwrap_or(total),
+    ))
+}
+
+/// The active parameter count a *name* cannot be trusted for, for the families whose
+/// published figure this build carries.
+///
+/// Two separate faults send a reader of `parameters_billions` to the wrong number, and
+/// Liquid's LFM2.5 has both of them at once.
+///
+/// **The tag often does not carry the `A` figure at all.** `ollama pull lfm2.5` gives you
+/// `lfm2.5:8b`, and that tag is what `/api/show` is then asked about and what the hub row
+/// is named after. Read as a name it is a dense 8B, so its cache is costed at 8B when a
+/// token routes through 1.5B -- 1.05 GB against 0.20 GB at a 16K window. That is the error
+/// this module's own doc comment calls "the one mistake in this file that would refuse a
+/// model that fits comfortably", pointing the wrong way round for once: not a refusal, but
+/// five sixths of a cache charged to a model that never spends it.
+///
+/// **And where the tag does carry an `A` figure, it is rounded down.** `8b-a1b` is a model
+/// whose card says 1.5B active, and `24b-a2b` one whose card says 2.45B. A rounded-down
+/// active count under-sizes the cache, which is the #249 direction -- declared to fit,
+/// loaded, and then not fitting -- so the published figure wins over the tag's rather than
+/// the other way about.
+///
+/// ## Why a table is not the guessing this file refuses elsewhere
+///
+/// `parameters_billions` returns `None` for a name that claims no size, deliberately, and
+/// nothing here changes that: a family absent from this table is answered exactly as before.
+/// What the table adds is not an inference from a name but a figure read off the model's own
+/// card, carried the way `setup::CATALOGUE`'s `tools` flag is carried -- vetted data shipped
+/// in the binary, with the same safety property. It is matched on the family *and* the total
+/// the name states, so a tag naming a size this build has never heard of falls through to
+/// the name's own answer instead of being handed its sibling's figure.
+///
+/// Entries, with where each number comes from:
+///
+///   * `LFM2.5` at 8B -- 1.5B active, 8.3B total, from
+///     <https://huggingface.co/LiquidAI/LFM2.5-8B-A1B> ("Active parameters: 1.5B").
+///   * `LFM2.5` at 24B -- 2.45B active, from
+///     <https://huggingface.co/LiquidAI/LFM2.5-24B-A2B> ("Active parameters: 2.45B").
+///
+/// A family here needs a published active count that the tags understate or omit. A model
+/// whose tag already states its own figure correctly -- `qwen3:30b-a3b`, `inkling-2-mini:26b-a5b`
+/// -- does not belong in it and would only be a second copy of a number waiting to disagree
+/// with the first.
+/// `total` is matched against both the figure the *tag* states and the figure the *card*
+/// states, because the two callers arrive with different ones: the hub reads `8B` off the
+/// name, and `providers::model_size_of` reads `8.3B` out of an `/api/show` body. One entry
+/// has to answer both or `lfm2.5:latest` -- the tag `ollama pull lfm2.5` actually leaves on
+/// the machine -- goes on being costed as a dense model.
+pub fn published_active_b(name: &str, total: f64) -> Option<f64> {
+    /// Family prefix, the totals its tag and its card state, and the active count off the
+    /// card.
+    const PUBLISHED: &[(&str, &[f64], f64)] =
+        &[("LFM2.5", &[8.0, 8.3], 1.5), ("LFM2.5", &[24.0], 2.45)];
+    let upper = name.rsplit('/').next().unwrap_or(name).to_uppercase();
+    PUBLISHED
+        .iter()
+        .find(|(family, totals, _)| {
+            upper.starts_with(family) && totals.iter().any(|t| (total - t).abs() < 0.05)
+        })
+        .map(|(_, _, active)| *active)
 }
 
 /// Lists the GGUF files in one repository, with the name that pulls each and what each
@@ -590,8 +654,8 @@ pub fn parse_quants(repo_id: &str, body: &Value, machine: Machine, card: Card) -
                     functions answering this would be two answers waiting to disagree, and
                     that disagreement is what #249 was. */
                     let plan = match (bytes, params) {
-                        (Some(bytes), Some((_, active))) => Some(crate::fit::plan(
-                            crate::fit::Model::from_file(bytes, active),
+                        (Some(bytes), Some((total, active))) => Some(crate::fit::plan(
+                            crate::fit::Model::from_file(bytes, total, active),
                             machine,
                         )),
                         _ => None,
@@ -1267,6 +1331,62 @@ mod tests {
             None,
             "a tag that names no size is not thereby any size -- true of every :latest, \
              and the reason a fit needs /api/show as well as the name"
+        );
+    }
+
+    /// The tag `ollama pull lfm2.5` actually leaves on the machine says nothing about
+    /// routing, and the tag that does says the wrong thing.
+    ///
+    /// Both halves of this were measured before they were fixed. `lfm2.5:8b` read as a
+    /// dense 8B, so a 16K cache was costed at 1.05 GB against the 0.20 GB it really wants;
+    /// `lfm2.5:8b-a1b` read as 1.0B active, under-sizing that cache, which is the direction
+    /// that gets a model declared to fit and then not fitting. The card says 1.5B
+    /// (<https://huggingface.co/LiquidAI/LFM2.5-8B-A1B>) and the card is what wins.
+    #[test]
+    fn a_published_active_count_beats_what_the_tag_says_or_omits() {
+        assert_eq!(
+            parameters_billions("lfm2.5:8b"),
+            Some((8.0, 1.5)),
+            "the tag a plain pull leaves behind carries no routing at all"
+        );
+        assert_eq!(
+            parameters_billions("lfm2.5:8b-a1b-q4_K_M"),
+            Some((8.0, 1.5)),
+            "a1b is the card's 1.5B rounded down, and rounding an active count down \
+             under-sizes the cache"
+        );
+        assert_eq!(
+            parameters_billions("LiquidAI/LFM2.5-8B-A1B-GGUF"),
+            Some((8.0, 1.5)),
+            "the same model arriving as a Hugging Face repository"
+        );
+        assert_eq!(
+            parameters_billions("lfm2.5:24b-a2b-bf16"),
+            Some((24.0, 2.45)),
+            "the 24B's card says 2.45B, not the 2B its tag rounds to"
+        );
+        assert_eq!(
+            parameters_billions("lfm2.5:latest"),
+            None,
+            "a tag that names no size is still not thereby any size -- that one is \
+             answered from the /api/show body, in providers::model_size_of"
+        );
+    }
+
+    /// The table is keyed on a size as well as a family, so a size nobody vetted is
+    /// answered by the name rather than handed its sibling's figure.
+    #[test]
+    fn a_family_in_the_table_does_not_speak_for_sizes_it_was_never_asked_about() {
+        assert_eq!(
+            parameters_billions("lfm2.5:3b"),
+            Some((3.0, 3.0)),
+            "no entry for a 3B, so it is read as the name reads"
+        );
+        assert_eq!(published_active_b("qwen3:30b-a3b", 30.0), None);
+        assert_eq!(
+            published_active_b("lfm2.5:8b", 8.3),
+            Some(1.5),
+            "the figure an /api/show body reports as the total"
         );
     }
 

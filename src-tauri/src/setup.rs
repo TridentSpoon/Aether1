@@ -443,6 +443,19 @@ const CATALOGUE: &[Entry] = &[
         true,
     ),
     entry(
+        "lfm2.5:8b",
+        "LFM2.5 8B (mixture of experts)",
+        "Eight billion parameters but only one and a half billion active per token, so it \
+         answers several times faster than its size suggests and leaves most of a 16 GB card \
+         free for something else. Good with tools, though it needs telling twice as often as \
+         Qwen to answer in a particular format. Liquid AI's own licence, not an open-source \
+         one: free to use commercially below ten million a year in revenue.",
+        "about 5.2 GB",
+        10.0,
+        6.0,
+        true,
+    ),
+    entry(
         "qwen3:8b",
         "Qwen 3 (large)",
         "Reliable at using tools and at holding a conversation, which is what makes the difference between a companion that can look something up and one that explains why it cannot. The best pick for an ordinary gaming PC.",

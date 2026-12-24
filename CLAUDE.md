@@ -39,10 +39,18 @@ them the failure is `failed to run custom build command for gdk-sys`, which does
 what is missing:
 
 ```bash
+sudo apt-get update
 sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
   libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 ```
+
+**`apt-get update` first, and it is not optional.** A fresh container has no package lists, so
+every name on that line comes back as `Unable to locate package` — and one unlocatable name
+aborts the whole install, so nothing is installed rather than most of it. The build then dies
+at `gdk-sys`, which is the failure above, so a missing package index reads exactly like the
+missing libraries it is not. Check with `pkg-config --exists webkit2gtk-4.1` rather than the
+apt exit code, which is the `tail`'s when the command is piped.
 
 The container's Rust is also usually too old. The failure names crates of the code graph
 rather than anything of this project's — `relate@1.4.0 requires rustc 1.99` — so it reads like

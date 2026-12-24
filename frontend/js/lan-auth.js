@@ -225,43 +225,28 @@
 
         gate = document.createElement('div');
         gate.id = 'lan-pair-gate';
-        /* Styled inline rather than from A1theme.css because this has to render before
-         * anything else is known to have loaded, including the stylesheet's own variables. */
-        gate.setAttribute(
-            'style',
-            'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;'
-            + 'justify-content:center;padding:24px;background:rgba(6,10,16,0.94);'
-            + 'backdrop-filter:blur(6px);font-family:system-ui,-apple-system,sans-serif;'
-            + 'color:#dbeafe;overflow:auto;'
-        );
+        /* Styled from css/pair-gate.css, which index.html links in <head>. It was styled
+         * inline, with a comment saying the gate has to render before anything else is known
+         * to have loaded -- but `style-src 'self'` refuses an inline style attribute whether
+         * it is written in markup or set from a script, so every one of those declarations
+         * was dropped and this gate rendered unstyled. A <link> in <head> blocks rendering,
+         * so the sheet is applied by the time this runs. */
         gate.innerHTML = `
-            <div style="width:100%;max-width:30rem;border:1px solid rgba(56,189,248,0.35);
-                        border-radius:12px;background:rgba(8,15,26,0.96);padding:22px;
-                        box-shadow:0 18px 50px rgba(0,0,0,0.5)">
-                <h1 style="margin:0 0 6px;font-size:1.05rem;letter-spacing:0.04em;
-                           text-transform:uppercase;color:#7dd3fc">Pair this device</h1>
-                <p style="margin:0 0 16px;font-size:0.85rem;line-height:1.5;color:#94a3b8">
+            <div class="lan-pair-card">
+                <h1 class="lan-pair-title">Pair this device</h1>
+                <p class="lan-pair-body">
                     Type the code the other machine is showing you &mdash; Settings, Network
                     &amp; Remote, Pair a device &mdash; and this one is in. A browser cannot
                     see which certificate it reached, so the standing twelve-word phrase is
                     not accepted here any more: pair from the AURORA1 app for that, or ask
                     that machine for a code.
                 </p>
-                <label for="lan-pair-phrase" style="display:block;margin-bottom:6px;
-                       font-size:0.72rem;letter-spacing:0.08em;text-transform:uppercase;
-                       color:#64748b">Pairing code</label>
+                <label for="lan-pair-phrase" class="lan-pair-label">Pairing code</label>
                 <textarea id="lan-pair-phrase" rows="2" autocomplete="off"
                     spellcheck="false" autocapitalize="characters"
-                    placeholder="the code the other machine is showing"
-                    style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;
-                           border:1px solid rgba(148,163,184,0.35);background:rgba(2,6,12,0.8);
-                           color:#e2e8f0;font-size:0.9rem;resize:vertical"></textarea>
-                <p id="lan-pair-note" style="margin:10px 0 0;font-size:0.8rem;line-height:1.45;
-                   min-height:1.2em;color:#94a3b8"></p>
-                <button id="lan-pair-submit" type="button" disabled
-                    style="margin-top:14px;width:100%;padding:10px;border-radius:8px;border:0;
-                           background:#0284c7;color:#f0f9ff;font-size:0.9rem;font-weight:600;
-                           cursor:pointer">Pair this device</button>
+                    placeholder="the code the other machine is showing"></textarea>
+                <p id="lan-pair-note"></p>
+                <button id="lan-pair-submit" type="button" disabled>Pair this device</button>
             </div>`;
         document.body.appendChild(gate);
 
@@ -295,35 +280,19 @@
         if (gate) return;
         gate = document.createElement('div');
         gate.id = 'lan-pair-gate';
-        gate.setAttribute(
-            'style',
-            'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;'
-            + 'justify-content:center;padding:24px;background:rgba(6,10,16,0.94);'
-            + 'backdrop-filter:blur(6px);font-family:system-ui,-apple-system,sans-serif;'
-            + 'color:#dbeafe;overflow:auto;'
-        );
         const card = document.createElement('div');
-        card.setAttribute(
-            'style',
-            'width:100%;max-width:30rem;border:1px solid rgba(56,189,248,0.35);'
-            + 'border-radius:12px;background:rgba(8,15,26,0.96);padding:22px;'
-            + 'box-shadow:0 18px 50px rgba(0,0,0,0.5)'
-        );
+        card.className = 'lan-pair-card';
         const title = document.createElement('h1');
-        title.setAttribute(
-            'style',
-            'margin:0 0 10px;font-size:1.05rem;letter-spacing:0.04em;'
-            + 'text-transform:uppercase;color:#7dd3fc'
-        );
+        title.className = 'lan-pair-title lan-pair-title-local';
         title.textContent = "Open AETHER1 with this computer's key";
         const body = document.createElement('p');
-        body.setAttribute('style', 'margin:0 0 10px;font-size:0.85rem;line-height:1.5;color:#94a3b8');
+        body.className = 'lan-pair-body lan-pair-body-local';
         body.textContent = 'This tab does not have the key the server asks for. Start AETHER1 '
             + 'with start.sh, which opens it for you, or open the file '
             + 'backend/serve_local_open.html in the AETHER1 folder. The key itself is in '
             + 'backend/serve_local_token, readable only by you.';
         const why = document.createElement('p');
-        why.setAttribute('style', 'margin:0;font-size:0.8rem;line-height:1.45;color:#64748b');
+        why.className = 'lan-pair-why';
         why.textContent = 'Without a key, any program on this computer could change your '
             + 'settings through this server, sandbox switch included.';
         card.appendChild(title);

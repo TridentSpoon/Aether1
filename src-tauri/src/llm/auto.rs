@@ -485,13 +485,39 @@ impl Candidates {
 /// Two values rather than a score out of ten. A number invites a threshold that drifts, and
 /// a small model's "7" is not comparable to its "6" -- whereas "could a small model on this
 /// machine answer this well" is a question it can be asked directly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Difficulty {
     /// A small local model would answer this about as well as a large one.
     Simple,
     /// Long reasoning, specialist knowledge, or a careful piece of writing.
     Hard,
+}
+
+/* Read without regard to capitals or surrounding space, rather than with
+`rename_all = "lowercase"`, which accepts `"hard"` and nothing else.
+
+The reason is that a judged turn's whole verdict is one `from_value`: a model that answered
+`"Hard"` had classified the question correctly and still took the entire judgment down with
+it, and the turn then routes as though there had been no judge at all. Nothing told anybody
+which of the two it was -- the operator's line reads the same either way. A schema-constrained
+server does keep to the enum, but the judge is deliberately the smallest model installed, the
+server may be one that honours the schema loosely or not at all, and an operator's own tuned
+wording is free to ask for the words in any case it likes.
+
+It is also what keeps this honest alongside the scoring in `llm::tuning`, which forgives
+capitals and spacing by design: a wording scored 14/14 there and rejected here would be a
+harness measuring something the app does not do, which is worse than a strict harness. */
+impl<'de> Deserialize<'de> for Difficulty {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let said = String::deserialize(deserializer)?;
+        match said.trim().to_lowercase().as_str() {
+            "simple" => Ok(Difficulty::Simple),
+            "hard" => Ok(Difficulty::Hard),
+            _ => Err(serde::de::Error::custom(format!(
+                "difficulty was {said:?}, and the only answers are \"simple\" and \"hard\""
+            ))),
+        }
+    }
 }
 
 /// The judge's answer: three facts about the question, and nothing about models.
@@ -1926,6 +1952,36 @@ mod tests {
             "is_code": false,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn the_capital_letter_does_not_cost_the_whole_judgment() {
+        // A model that answered "Hard" classified the question correctly. Before this, the
+        // capital took the entire verdict down -- all three fields -- and the turn routed as
+        // though no judge had run, with nothing in the operator's line to say so.
+        for said in ["hard", "Hard", "HARD", " hard "] {
+            let verdict: Verdict = serde_json::from_value(json!({
+                "difficulty": said,
+                "needs_fresh_facts": false,
+                "is_code": false,
+            }))
+            .unwrap_or_else(|e| panic!("{said:?} is one of the two answers: {e}"));
+            assert_eq!(verdict.difficulty, Difficulty::Hard);
+        }
+
+        // Forgiving the typing is not forgiving the answer: a third word is still a parse
+        // failure, and the message says what the two answers are.
+        let why = serde_json::from_value::<Verdict>(json!({
+            "difficulty": "Medium",
+            "needs_fresh_facts": false,
+            "is_code": false,
+        }))
+        .expect_err("a word outside the enum is still refused")
+        .to_string();
+        assert!(
+            why.contains("simple") && why.contains("hard") && why.contains("Medium"),
+            "the message has to say what was said and what was allowed: {why}"
+        );
     }
 
     /// The fail-safe, stated as a test because every other property here depends on it: a

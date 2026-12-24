@@ -91,7 +91,29 @@ if problems:
 PY
 done
 
+# The two scripts that drive the engine must reach nothing either.
+#
+# The modes' scores are checked in, so the lines above can read them. A song Aurora writes is
+# not: it arrives at runtime, and what holds the line there is that both scripts refuse a
+# score with recordings in it and that neither can fetch one. The second half is the easy one
+# to lose -- `loadSamplePacks` is exported by the vendored library and is one line away in
+# every example.
+engine="$root/frontend/vendor/walzer"
+for script in compile.mjs render.mjs; do
+    file="$engine/$script"
+    if [ ! -f "$file" ]; then
+        fail "frontend/vendor/walzer/$script is missing: a song cannot be $([ "$script" = render.mjs ] && echo rendered || echo compiled)."
+        continue
+    fi
+    grep -q "assets" "$file" \
+        || fail "$script does not mention a score's recordings, so it cannot be refusing them."
+    # Comments in these files talk about what they do not do, so the check is for a call.
+    if grep -nE "(^|[^a-zA-Z_])(fetch|loadSamplePacks|loadSampleMaps)\(" "$file" >/dev/null; then
+        fail "$script fetches something. The song path reaches no network: nothing here may."
+    fi
+done
+
 if [ "$status" -eq 0 ]; then
-    echo "Soundtrack: every mode has a score, and no score needs a recording."
+    echo "Soundtrack: every mode has a score, no score needs a recording, and neither the compiler nor the renderer can fetch one."
 fi
 exit "$status"

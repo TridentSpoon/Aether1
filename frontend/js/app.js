@@ -20162,8 +20162,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!wrap || !list) return;
         let songs = [];
         try {
-            const response = await apiFetch('/api/songs');
-            songs = (await response.json()).songs || [];
+            /* The desktop window has no HTTP server behind it, so this pane reached nothing
+               there and showed no songs at all whatever she had written. Every call in here
+               takes the shell's own door when there is one. */
+            const got = IS_TAURI
+                ? await tauriInvoke('songs_rust')
+                : await apiJson('/api/songs');
+            songs = got.songs || [];
         } catch (e) {
             // A list that will not load is not worth a message of its own; the pane simply
             // does not offer songs.
@@ -20184,22 +20189,88 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (mine) {
                         await window.Aether1Soundtrack.stopSong();
                     } else {
-                        const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
-                        if (!got.ok) throw new Error(`the score would not load (${got.status})`);
-                        await window.Aether1Soundtrack.playSong(song.name, await got.json());
+                        let score;
+                        if (IS_TAURI) {
+                            score = await tauriInvoke('song_score_rust', { name: song.name });
+                        } else {
+                            const got = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/score`);
+                            if (!got.ok) throw new Error(`the score would not load (${got.status})`);
+                            score = await got.json();
+                        }
+                        await window.Aether1Soundtrack.playSong(song.name, score);
                     }
                 } catch (error) {
                     console.error('That song would not play:', error);
                 }
                 renderSongs();
             });
+            /* The same render `export_song` does, asked for by the operator instead of by
+               her. No card: it is their own button, on their own song, writing a file beside
+               it. The path is shown rather than a toast, because the point of the file is
+               that it can be picked up and sent to somebody. */
+            const save = document.createElement('button');
+            save.className = 'text-[10px] font-mono px-2 py-0.5 border border-slate-500/40 rounded text-slate-300';
+            save.textContent = 'SAVE AUDIO';
+            const where = document.createElement('div');
+            where.className = 'text-[10px] font-mono text-slate-400 pl-14 break-all';
+            save.addEventListener('click', async () => {
+                save.disabled = true;
+                save.textContent = 'RENDERING';
+                where.textContent = '';
+                try {
+                    let said;
+                    if (IS_TAURI) {
+                        said = await tauriInvoke('export_song_rust', { name: song.name });
+                    } else {
+                        const response = await apiFetch(
+                            `/api/songs/${encodeURIComponent(song.name)}/export`,
+                            { method: 'POST' },
+                        );
+                        said = await response.json();
+                        if (!response.ok) throw new Error(said.error || `the render failed (${response.status})`);
+                    }
+                    if (!said.ok) throw new Error(said.error || 'the render failed');
+                    where.textContent = said.said;
+                    /* A browser can be handed the file itself; the desktop shell cannot save
+                       a download, and on that machine the path above is the file.
+                       Fetched rather than linked: a plain href carries no token, so on a
+                       paired phone -- the device this is for -- the link would be refused,
+                       and that is exactly the case the route exists to serve. */
+                    if (!IS_TAURI) {
+                        const link = document.createElement('button');
+                        link.className = 'text-cyan-300 underline ml-1';
+                        link.textContent = 'download';
+                        link.addEventListener('click', async () => {
+                            try {
+                                const file = await apiFetch(`/api/songs/${encodeURIComponent(song.name)}/audio`);
+                                if (!file.ok) throw new Error(`the file would not load (${file.status})`);
+                                const url = URL.createObjectURL(await file.blob());
+                                const anchor = document.createElement('a');
+                                anchor.href = url;
+                                anchor.download = (said.mp3 || said.wav).split(/[\\/]/).pop();
+                                anchor.click();
+                                setTimeout(() => URL.revokeObjectURL(url), 10000);
+                            } catch (error) {
+                                where.append(` ${error.message || error}`);
+                            }
+                        });
+                        where.append(' ', link);
+                    }
+                } catch (error) {
+                    where.textContent = `That song would not render: ${error.message || error}`;
+                } finally {
+                    save.disabled = false;
+                    save.textContent = 'SAVE AUDIO';
+                }
+            });
             const label = document.createElement('span');
             label.className = 'text-xs font-mono text-slate-300';
             const bars = song.bars ? `${song.bars} bars` : '';
             const bpm = song.bpm ? ` at ${Math.round(song.bpm)} bpm` : '';
             label.textContent = bars ? `${song.title} -- ${bars}${bpm}` : song.title;
-            row.append(button, label);
+            row.append(button, save, label);
             list.appendChild(row);
+            list.appendChild(where);
         }
     }
     window.Aether1RenderSongs = renderSongs;

@@ -257,14 +257,36 @@ pub struct Model {
     /// Parameters routed per token, in billions -- the figure the KV cache is sized by.
     /// Equal to the total for a dense model.
     pub active_params_b: f64,
+    /// What the weights a token actually reads weigh, in gigabytes -- the figure a decode
+    /// rate is divided by. Equal to `weights_gb` for a dense model.
+    ///
+    /// A third field rather than a ratio worked out at each use, because the two things it
+    /// is derived from are not both present at every construction site: a GGUF listing
+    /// reports a file size, an `/api/show` body reports a parameter count and a
+    /// quantisation, and only the constructors see both halves at once. Working it out
+    /// afterwards was the bug in `speed_estimate` -- there was nothing to work it out from,
+    /// so the total stood in for it.
+    pub active_weights_gb: f64,
 }
 
 impl Model {
-    /// A model from a GGUF's size on disk and its active parameter count.
-    pub fn from_file(bytes: u64, active_params_b: f64) -> Model {
+    /// A model from a GGUF's size on disk, its total parameter count and its active one.
+    ///
+    /// The file size is the whole model, so the share of it a token reads is the share of
+    /// the parameters a token routes through. A total of zero -- which no real listing
+    /// reports -- leaves the active weights equal to the whole, the dense reading, rather
+    /// than dividing by it.
+    pub fn from_file(bytes: u64, total_params_b: f64, active_params_b: f64) -> Model {
+        let weights_gb = bytes as f64 / 1_000_000_000.0;
+        let active_weights_gb = if total_params_b > 0.0 {
+            weights_gb * (active_params_b / total_params_b).clamp(0.0, 1.0)
+        } else {
+            weights_gb
+        };
         Model {
-            weights_gb: bytes as f64 / 1_000_000_000.0,
+            weights_gb,
             active_params_b,
+            active_weights_gb,
         }
     }
 
@@ -276,6 +298,7 @@ impl Model {
         Some(Model {
             weights_gb: total_params_b * bpp,
             active_params_b,
+            active_weights_gb: active_params_b.min(total_params_b) * bpp,
         })
     }
 }
@@ -310,6 +333,8 @@ pub struct Plan {
     pub needs_gb: f64,
     /// The weights alone.
     pub weights_gb: f64,
+    /// The share of those weights a token reads -- see `Model::active_weights_gb`.
+    pub active_weights_gb: f64,
     /// The cache at `context`.
     pub kv_gb: f64,
     /// The context this machine has room for, from `CTX_LADDER`.
@@ -400,6 +425,7 @@ pub fn plan_with(model: Model, machine: Machine, policy: ContextPolicy) -> Plan 
     Plan {
         needs_gb: needs,
         weights_gb: model.weights_gb,
+        active_weights_gb: model.active_weights_gb,
         kv_gb: kv,
         context,
         on_gpu,
@@ -541,23 +567,37 @@ pub fn bandwidth_gbs(gpu_name: &str) -> Option<f64> {
 /// Decode reads the active weights once per token, so the ceiling is bandwidth divided by
 /// the bytes that have to be read, derated for the fact that nothing reaches its ceiling.
 ///
+/// **The bytes read are `active_weights_gb`, not `weights_gb`**, and until a token-routing
+/// model was sized here the two were the same number so the difference never showed. They
+/// are not the same for a mixture of experts, and the gap is the whole size of it: a
+/// 8.3B-A1.5B at Q4_K_M weighs about 5.2 GB and reads about 0.9 GB a token, so dividing by
+/// the total under-predicted it almost six-fold. The comment above this function said
+/// "active" for as long as the line below said `weights_gb`, which is the kind of
+/// disagreement only a model with routing ever makes visible.
+///
 /// **`None` the moment the model does not fit on the card**, and that refusal is the honest
 /// half of this function. A partial offload is bound by the processor and the bus rather
 /// than by the card, and no arithmetic over a specification sheet predicts it; a number
 /// printed there would be wrong in the direction that matters, which is optimistic. It is
 /// also `None` for a card not in the table.
+///
+/// What this still is not is a measurement. Against the seven models of ZEROTH's 8 GB
+/// championship on its own 3070 Ti it over-predicts the dense ones by up to 2.8x, because
+/// bandwidth is a ceiling and a real decode loop also waits on attention, on sampling and
+/// on the runtime. Where AETHER1 has timed a model's own replies, that figure is the
+/// better answer and this is only the fallback for one not downloaded yet.
 pub fn speed_estimate(plan: &Plan, gpu_name: &str) -> Option<f64> {
     if plan.on_gpu != Some(true) {
         return None;
     }
     let gbs = bandwidth_gbs(gpu_name)?;
-    if plan.weights_gb <= 0.0 {
+    if plan.active_weights_gb <= 0.0 {
         return None;
     }
     // 0.75: the share of theoretical bandwidth a real decode loop reaches. Deliberately
     // conservative -- an estimate that disappoints is a worse answer than one that is
     // beaten.
-    Some(gbs * 0.75 / plan.weights_gb)
+    Some(gbs * 0.75 / plan.active_weights_gb)
 }
 
 #[cfg(test)]
@@ -598,6 +638,8 @@ mod tests {
         let compact = Model {
             weights_gb: 15.26,
             active_params_b: 3.0,
+            // 3B routed of 35B total, so a token reads about a twelfth of the pack.
+            active_weights_gb: 15.26 * 3.0 / 35.0,
         };
         let plan = plan(compact, his_desktop());
 
@@ -635,6 +677,7 @@ mod tests {
         let model = Model {
             weights_gb: 20.0,
             active_params_b: 3.0,
+            active_weights_gb: 2.0,
         };
         let machine = his_desktop();
         assert!(model.weights_gb > machine.usable_vram().unwrap());
@@ -653,6 +696,7 @@ mod tests {
         let model = Model {
             weights_gb: 9.0,
             active_params_b: 7.0,
+            active_weights_gb: 9.0,
         };
         let plan = plan(model, cpu_only);
         assert_eq!(
@@ -673,6 +717,7 @@ mod tests {
         let past_it = Model {
             weights_gb: 20.0,
             active_params_b: 7.0,
+            active_weights_gb: 20.0,
         };
         let refused = plan_with(past_it, cpu_only, ContextPolicy::Baseline);
         assert!(!refused.fits, "20GB is past 11.2GB and no card makes it up");
@@ -686,6 +731,7 @@ mod tests {
         let small = Model {
             weights_gb: 4.0,
             active_params_b: 3.0,
+            active_weights_gb: 4.0,
         };
         let roomy = Machine {
             ram_total_gb: 64.0,
@@ -719,6 +765,7 @@ mod tests {
         let big = Model {
             weights_gb: 13.0,
             active_params_b: 30.0,
+            active_weights_gb: 13.0,
         };
         let plan = plan_with(big, his_desktop(), ContextPolicy::UpTo(131_072));
         let chosen = plan.context.expect("13GB of weights runs on this machine");
@@ -732,6 +779,84 @@ mod tests {
             big.weights_gb + kv_gb(big.active_params_b, chosen) + RUNTIME_BUFFER_GB
                 <= his_desktop().usable_vram().unwrap() + his_desktop().usable_ram(),
             "the rung it chose fits the memory it has: {chosen}"
+        );
+    }
+
+    /// Decode reads the weights a token routes through, so a mixture of experts generates
+    /// several times faster than a dense model of the same weight.
+    ///
+    /// This is the number `speed_estimate` had wrong: it divided by the total, which is the
+    /// same figure for a dense model and so never disagreed with its own comment until a
+    /// routing model was sized here. LFM2.5-8B-A1B is the worked example -- about 5.2 GB of
+    /// weights, about 0.93 GB of them read per token -- and ZEROTH measured 140 tok/s for
+    /// it on the 3070 Ti this asserts against, which the old arithmetic under-predicted at
+    /// 88 and the new one puts above.
+    #[test]
+    fn a_mixture_of_experts_is_clocked_on_the_weights_a_token_reads() {
+        let card = Machine {
+            ram_total_gb: 32.0,
+            vram_gb: Some(8.0),
+        };
+        let moe = Model::from_quant(8.3, 1.5, "Q4_K_M").expect("a known quantisation");
+        assert!(
+            (moe.weights_gb - 5.146).abs() < 0.01,
+            "8.3B at 0.62 bytes a parameter: {moe:?}"
+        );
+        assert!(
+            (moe.active_weights_gb - 0.93).abs() < 0.01,
+            "1.5B of it is what a token reads: {moe:?}"
+        );
+
+        let dense = Model::from_quant(8.3, 8.3, "Q4_K_M").expect("a known quantisation");
+        assert_eq!(
+            dense.weights_gb, dense.active_weights_gb,
+            "a dense model reads all of itself, which is why this was invisible"
+        );
+
+        let moe_plan = plan(moe, card);
+        let dense_plan = plan(dense, card);
+        assert_eq!(moe_plan.on_gpu, Some(true));
+        assert_eq!(dense_plan.on_gpu, Some(true));
+
+        let moe_tps =
+            speed_estimate(&moe_plan, "NVIDIA GeForce RTX 3070 Ti").expect("in the table");
+        let dense_tps =
+            speed_estimate(&dense_plan, "NVIDIA GeForce RTX 3070 Ti").expect("in the table");
+        assert!(
+            moe_tps > dense_tps * 5.0,
+            "routing through a sixth of the weights reads a sixth of the bytes: \
+             {moe_tps} against {dense_tps}"
+        );
+        assert!(
+            (moe_tps - 608.0 * 0.75 / 0.93).abs() < 5.0,
+            "bandwidth over the active weights, derated: {moe_tps}"
+        );
+    }
+
+    /// The same model costs a smaller cache than its weight suggests, which is the other
+    /// half of why it is worth offering: at a 16K window a 1.5B-active 8B spends 0.20 GB
+    /// where a dense 8B spends 1.05 GB.
+    #[test]
+    fn the_liquid_eight_b_fits_a_sixteen_gigabyte_card_with_most_of_it_left() {
+        let desktop = desktop();
+        let plan = plan(
+            Model::from_quant(8.3, 1.5, "Q4_K_M").expect("a known quantisation"),
+            desktop,
+        );
+        assert_eq!(plan.on_gpu, Some(true));
+        assert_eq!(plan.context, Some(CTX_BASELINE));
+        assert!(
+            (plan.kv_gb - 0.197).abs() < 0.01,
+            "costed on 1.5B active, not 8.3B: {plan:?}"
+        );
+        assert!(
+            (plan.needs_gb - 5.94).abs() < 0.05,
+            "weights, cache and runtime: {plan:?}"
+        );
+        let left = desktop.usable_vram().expect("a card") - plan.needs_gb;
+        assert!(
+            left > 8.0,
+            "room for a second model beside it on a 16 GB card: {left}"
         );
     }
 
@@ -878,6 +1003,7 @@ mod tests {
     fn the_27b_that_took_167_seconds_is_given_a_window_that_fits() {
         let model = Model {
             weights_gb: 8.0,
+            active_weights_gb: 8.0,
             active_params_b: 27.0,
         };
         let plan = plan(model, desktop());
@@ -905,6 +1031,7 @@ mod tests {
         // room to open the window all the way.
         let small = Model {
             weights_gb: 2.5,
+            active_weights_gb: 2.5,
             active_params_b: 7.0,
         };
         let on_desktop = plan(small, desktop());
@@ -953,6 +1080,7 @@ mod tests {
     fn a_model_too_big_for_the_floor_says_so_rather_than_shrinking_further() {
         let big = Model {
             weights_gb: 20.0,
+            active_weights_gb: 20.0,
             active_params_b: 70.0,
         };
         let plan = plan(big, laptop());
@@ -973,6 +1101,7 @@ mod tests {
         };
         let model = Model {
             weights_gb: 4.0,
+            active_weights_gb: 4.0,
             active_params_b: 8.0,
         };
         let plan = plan(model, onboard);
@@ -986,10 +1115,12 @@ mod tests {
         let room = 10.0;
         let light = Model {
             weights_gb: 2.0,
+            active_weights_gb: 2.0,
             active_params_b: 7.0,
         };
         let heavy = Model {
             weights_gb: 9.0,
+            active_weights_gb: 9.0,
             active_params_b: 7.0,
         };
         assert_eq!(
@@ -1025,6 +1156,7 @@ mod tests {
     fn what_is_already_loaded_decides_whether_this_one_evicts_it() {
         let model = Model {
             weights_gb: 5.0,
+            active_weights_gb: 5.0,
             active_params_b: 8.0,
         };
         let plan = plan(model, desktop());
@@ -1045,6 +1177,7 @@ mod tests {
     fn a_model_past_the_card_is_too_big_whatever_is_resident() {
         let huge = Model {
             weights_gb: 30.0,
+            active_weights_gb: 30.0,
             active_params_b: 70.0,
         };
         let plan = plan(huge, desktop());
@@ -1060,6 +1193,7 @@ mod tests {
         };
         let model = Model {
             weights_gb: 3.0,
+            active_weights_gb: 3.0,
             active_params_b: 7.0,
         };
         let plan = plan(model, onboard);
@@ -1082,6 +1216,7 @@ mod tests {
     fn no_speed_is_claimed_for_a_model_that_does_not_fit_the_card() {
         let spilling = Model {
             weights_gb: 12.0,
+            active_weights_gb: 12.0,
             active_params_b: 24.0,
         };
         let plan = plan(spilling, laptop());
@@ -1097,6 +1232,7 @@ mod tests {
     fn a_model_that_does_fit_gets_a_figure_in_the_right_order_of_magnitude() {
         let model = Model {
             weights_gb: 5.0,
+            active_weights_gb: 5.0,
             active_params_b: 8.0,
         };
         let plan = plan(model, desktop());
@@ -1111,8 +1247,22 @@ mod tests {
 
     #[test]
     fn weights_come_from_the_file_where_there_is_one_and_the_quant_where_there_is_not() {
-        let from_file = Model::from_file(4_500_000_000, 7.0);
+        let from_file = Model::from_file(4_500_000_000, 7.0, 7.0);
         assert!((from_file.weights_gb - 4.5).abs() < 1e-9);
+        assert!(
+            (from_file.active_weights_gb - 4.5).abs() < 1e-9,
+            "a dense model reads all of its file"
+        );
+
+        /* A routing model's file is the whole of it, so the share a token reads is the
+        share of the parameters it routes through -- the only thing a file size can say
+        about routing, and enough. */
+        let routed = Model::from_file(5_200_000_000, 8.3, 1.5);
+        assert!((routed.weights_gb - 5.2).abs() < 1e-9);
+        assert!(
+            (routed.active_weights_gb - 5.2 * (1.5 / 8.3)).abs() < 1e-9,
+            "{routed:?}"
+        );
 
         let from_quant = Model::from_quant(7.0, 7.0, "Q4_K_M").expect("a known quantisation");
         assert!((from_quant.weights_gb - 7.0 * 0.62).abs() < 1e-9);
