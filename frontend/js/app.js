@@ -102,6 +102,36 @@ function apiFetch(path, options) {
         });
 }
 
+/* The same request, read as the JSON it answered with -- and a refusal is not that.
+ *
+ * `apiFetch` hands back the response whatever its status, which is right for the callers that
+ * want to read a failure themselves. Everywhere else was written `(await apiFetch(path)).json()`,
+ * and that is the bug: a refused request answers with a JSON body of its own --
+ * `{"error": "pairing required", "hint": ...}` is what an unpaired device gets -- so the object
+ * is truthy, reaches the page as though it were data, and the first reader of a field it has
+ * not got throws. Driven on a browser whose token is not accepted: every request 401s and the
+ * page raises two uncaught TypeErrors (`data.current.provider`, `codeTasks.find`) instead of
+ * showing that it is not paired. A device can be unpaired at any time, so that is a real
+ * screen, not a setup-only one.
+ *
+ * So anything but a 2xx throws, carrying what the server said. Every caller of this was
+ * already inside a `try` with somewhere sensible to land, because a network failure could
+ * always happen here -- a refusal is the same kind of event and now behaves like one. */
+async function apiJson(path, options) {
+    const response = await apiFetch(path, options);
+    if (response.ok) return await response.json();
+    const said = await response.text().catch(() => '');
+    let why = said;
+    try {
+        const parsed = JSON.parse(said);
+        why = parsed.error || parsed.detail || said;
+    } catch (e) {
+        /* Not JSON, so the body as it stands is the best thing to carry. */
+    }
+    why = String(why || '').trim().slice(0, 300);
+    throw new Error(`${path} was refused (${response.status})${why ? `: ${why}` : ''}`);
+}
+
 /* A clip the server synthesized, as something an `<audio>` element can play.
  *
  * The server hands back a path under `/api/audio`, which is behind the token like every other
@@ -1261,7 +1291,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (voicePickerLists) return voicePickerLists;
         const data = IS_TAURI
             ? await tauriInvoke('voice_pickers_rust')
-            : await (await apiFetch('/api/voice/pickers')).json();
+            : await apiJson('/api/voice/pickers');
         voicePickerLists = data;
         return voicePickerLists;
     }
@@ -3911,7 +3941,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('persona_access_rust')
-                : await (await apiFetch('/api/persona/access')).json();
+                : await apiJson('/api/persona/access');
             box.value = (data.extra_roots || []).join(', ');
             if (who) who.textContent = (data.speciality || 'it').toUpperCase();
             const note = document.getElementById('persona-roots-note');
@@ -3935,11 +3965,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('set_persona_access_rust', { paths })
-                : await (await apiFetch('/api/persona/access', {
+                : await apiJson('/api/persona/access', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ paths })
-                })).json();
+                });
             box.value = (data.accepted || []).join(', ');
             return data;
         } catch (e) {
@@ -5120,7 +5150,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('start_local_server_rust')
-                : await (await apiFetch('/api/setup/start-server', { method: 'POST' })).json();
+                : await apiJson('/api/setup/start-server', { method: 'POST' });
             setSetupStatus(data.ok ? data.message : `⚠ ${data.message}`, data.ok ? 'good' : 'bad');
             if (!data.ok) { btnSetupStartServer.disabled = false; return; }
             // It takes a moment to bind its port; re-probe a couple of times rather than
@@ -5782,7 +5812,7 @@ document.addEventListener('DOMContentLoaded', () => {
                were the map is how the first draft of this never showed the line at all. */
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             const s = data?.settings || {};
             /* The folder the panel actually works in: the one named for it, or else the
                project picked in Graft, which is what code_workspace::root falls back to. */
@@ -6456,7 +6486,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function codeTasksFetch() {
         if (IS_TAURI) return await tauriInvoke('code_tasks_rust');
-        return await (await apiFetch('/api/code/tasks')).json();
+        return await apiJson('/api/code/tasks');
     }
 
     async function loadCodeJournal() {
@@ -6551,7 +6581,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     body.textContent = IS_TAURI
                         ? await tauriInvoke('code_scratch_read_rust', { id: row.id })
-                        : (await (await apiFetch(`/api/code/scratch/read?id=${encodeURIComponent(row.id)}`)).json()).text;
+                        : (await apiJson(`/api/code/scratch/read?id=${encodeURIComponent(row.id)}`)).text;
                 } catch (err) {
                     body.textContent = String((err && (err.message || err)) || 'could not read that result');
                 }
@@ -7005,7 +7035,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const seats = IS_TAURI
                 ? await tauriInvoke('task_seats_rust')
-                : await (await apiFetch('/api/task/models')).json();
+                : await apiJson('/api/task/models');
             codeTaskKinds = (Array.isArray(seats) ? seats : []).filter(seat => seat.work);
         } catch (e) {
             codeTaskKinds = [];
@@ -7385,7 +7415,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const history = IS_TAURI
                 ? await tauriInvoke('code_chat_history_rust', { task })
-                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`)).json();
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task || '')}`);
             /* A late answer for a task the operator has already switched away from is
                dropped: two of these can be in flight at once, and the slower one would
                paint the wrong conversation over the right one. */
@@ -10452,7 +10482,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const voices = await (IS_TAURI
                 ? tauriInvoke('system_voices_rust')
-                : (await apiFetch('/api/voice/voices')).json());
+                : await apiJson('/api/voice/voices'));
             if (!(voices.voices || []).some(item => item.id === voice)) {
                 throw new Error('That voice is no longer available. Refresh the list and select an installed voice.');
             }
@@ -12925,7 +12955,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_quants_rust', { repo: repoId })
-                : await (await apiFetch(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`)).json();
+                : await apiJson(`/api/models/huggingface/quants?repo=${encodeURIComponent(repoId)}`);
             hub.hfQuants[repoId] = data.quants || [];
             if (data.error) setHubStatus(`⚠ ${data.error}`, 'bad');
         } catch (error) {
@@ -12947,7 +12977,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('hf_search_rust', { query })
-                : await (await apiFetch(`/api/models/huggingface?q=${encodeURIComponent(query)}`)).json();
+                : await apiJson(`/api/models/huggingface?q=${encodeURIComponent(query)}`);
             // A reply for a query nobody is looking at any more is dropped rather than
             // drawn: two searches in flight otherwise finish in whichever order the network
             // decides, and the box stops agreeing with the list under it.
@@ -13037,10 +13067,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const modelName = model.name;
             const data = IS_TAURI
                 ? await tauriInvoke('start_download_rust', { modelName, endpoint })
-                : await (await apiFetch(
+                : await apiJson(
                     `/api/setup/download?model_name=${encodeURIComponent(modelName)}&endpoint=${encodeURIComponent(endpoint)}`,
                     { method: 'POST' }
-                )).json();
+                );
             if (!data.ok) {
                 setHubStatus(`⚠ ${data.message}`, 'bad');
                 button.disabled = false;
@@ -13318,7 +13348,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             data = IS_TAURI
                 ? await tauriInvoke('brains_rust')
-                : await (await apiFetch('/api/models/brains')).json();
+                : await apiJson('/api/models/brains');
         } catch (error) {
             data = null;
         }
@@ -13775,7 +13805,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('get_settings_rust')
-                : await (await apiFetch('/api/settings')).json();
+                : await apiJson('/api/settings');
             studio.settings = data.settings || {};
         } catch (error) {
             studio.settings = null;
@@ -14751,11 +14781,11 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const data = IS_TAURI
                 ? await tauriInvoke('forget_provider_account_rust', { provider: account.provider })
-                : await (await apiFetch('/api/models/accounts/forget', {
+                : await apiJson('/api/models/accounts/forget', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ provider: account.provider }),
-                })).json();
+                });
             providerAccounts = data;
             providerScratch.delete(account.provider);
             // The form is showing what was just deleted, so it has to stop showing it --
@@ -14774,7 +14804,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             providerAccounts = IS_TAURI
                 ? await tauriInvoke('provider_accounts_rust')
-                : await (await apiFetch('/api/models/accounts')).json();
+                : await apiJson('/api/models/accounts');
         } catch (error) {
             return;
         }
@@ -17014,7 +17044,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const history = IS_TAURI
                 ? await tauriInvoke('code_chat_history_rust', { task })
-                : await (await apiFetch(`/api/code/chat/history?task=${encodeURIComponent(task)}`)).json();
+                : await apiJson(`/api/code/chat/history?task=${encodeURIComponent(task)}`);
             /* The switch may have been turned off, or the task switched, while this was in
                flight -- in which case what came back is not what the window is showing. */
             if (chatWorkTask() !== task) { chatWorkShown = chatWorkTask(); return; }
@@ -17413,7 +17443,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             personas = IS_TAURI
                 ? await tauriInvoke('list_personas_rust')
-                : await (await apiFetch('/api/personas')).json();
+                : await apiJson('/api/personas');
         } catch (e) {
             // The placeholder option in the markup stays, so the field is still usable.
             console.warn('Could not load the persona list', e);
