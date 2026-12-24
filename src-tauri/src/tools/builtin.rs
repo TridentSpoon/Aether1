@@ -22,6 +22,66 @@ fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string argument {key:?}"))
 }
 
+/// A brief, written out as the result of the read that produced it.
+///
+/// Three things have to be true of this text and all three are the point. It says a model on
+/// this machine did the reading and names it, so nothing anywhere claims the answering model
+/// read the document. It says every line carries the words it came from, which is what makes
+/// the brief checkable rather than merely shorter. And where the reading did not reach the
+/// end, it says so in the same marker every other partial read writes, so the next turn
+/// still knows -- see `partial_line`.
+fn brief_result(subject: &str, brief: &super::reader::Brief, notice: &str) -> String {
+    let mut out = String::new();
+    if !brief.whole() {
+        out.push_str(&super::partial_line(
+            subject,
+            brief.parts_read,
+            brief.parts as u64,
+            "parts",
+        ));
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{subject} was too long to send you whole, so {} -- a model on this machine -- read \
+         {} and wrote the brief below. You have not read the document yourself. Every line \
+         carries the exact words it came from and where in the document they are; a line \
+         whose quotation was not found in the text was dropped before you saw this.",
+        brief.model,
+        if brief.whole() {
+            "all of it".to_string()
+        } else {
+            format!("{} of its {} parts", brief.parts_read, brief.parts)
+        },
+    ));
+    if let Some(note) = &brief.note {
+        out.push_str(&format!(
+            " The whole brief is kept in the note {note}, which you can read with read_file \
+             if the operator asks for more of it."
+        ));
+    }
+    if brief.dropped > 0 {
+        // Said to the model as well as counted, because it is a fact about how much the
+        // brief is worth: a reader that failed its own quotation check eight times is one
+        // to lean on less, and only the model composing the answer can act on that.
+        out.push_str(&format!(
+            " {} point{} dropped for quoting words that were not in the document.",
+            brief.dropped,
+            if brief.dropped == 1 { " was" } else { "s were" }
+        ));
+    }
+    if brief.text.trim().is_empty() {
+        out.push_str(
+            "\n\nNothing in the document bore on the question. Say that rather than \
+             describing the document.",
+        );
+    } else {
+        out.push_str("\n\n");
+        out.push_str(&brief.text);
+    }
+    out.push_str(notice);
+    out
+}
+
 // ---------------------------------------------------------------- read_file
 
 pub struct ReadFile;
@@ -32,7 +92,7 @@ impl Tool for ReadFile {
     }
 
     fn description(&self) -> &'static str {
-        "Read a text file from the operator's machine. Only paths under their home directory, /etc, /proc and /var/log are readable, and credentials, private keys and Aether1's own database are never readable. Large files are truncated."
+        "Read a text file or a PDF from the operator's machine. Only paths under their home directory, /etc, /proc and /var/log are readable, and credentials, private keys and Aether1's own database are never readable. A PDF comes back page by page, so cite the page. A file too large to send whole is cut, and the result says so on its first line."
     }
 
     fn parameters(&self) -> Value {
@@ -74,8 +134,41 @@ impl Tool for ReadFile {
             ));
         }
         let total = meta.len();
+
+        /* A PDF is read as a document rather than as bytes. It is recognised by its opening
+        bytes and not by its name, and parsed in a child process -- both reasons are in
+        `tools::document`. Everything after this point is the same for a PDF as for a text
+        file: the vault seal still gates it, the size cap still applies, and a cut still
+        writes the marker that later turns read back. */
+        let pdf = if super::document::is_pdf(&super::document::sniff(&path)) {
+            match super::document::pdf_pages_in_child(&path) {
+                Ok(pages) if super::document::is_wordless(&pages) => {
+                    /* Said in words rather than returned as an empty document. A model
+                    handed an empty string describes the file from its name, which is the
+                    invention the citation apparatus exists to stop. */
+                    return Ok(Outcome::text(format!(
+                        "{} is a PDF of {} page{} with no text in it at all -- a scan, or \
+                         pages of pictures. AETHER1 does not read text out of images, so \
+                         nothing is known about what it says. Tell the operator that rather \
+                         than describing it.",
+                        path.display(),
+                        pages.len(),
+                        if pages.len() == 1 { "" } else { "s" },
+                    )));
+                }
+                Ok(pages) => Some(pages),
+                Err(why) => return Ok(Outcome::text(format!("{}: {why}", path.display()))),
+            }
+        } else {
+            None
+        };
+
         let mut bytes = Vec::new();
-        {
+        if pdf.is_none() {
+            /* Only a regular file, and only as much of it as will be kept. Reading the
+            whole file first meant a twenty-gigabyte model blob was loaded into memory to
+            return its first 64 KB, and a named pipe was read until somebody wrote to it --
+            which is never. */
             use std::io::Read;
             std::fs::File::open(&path)
                 .and_then(|file| file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes))
@@ -87,22 +180,44 @@ impl Tool for ReadFile {
         // two is what was actually there.
         let total = total.max(bytes.len() as u64);
 
+        /* A PDF's pages, cut on a page boundary and counted in pages. "The first 18 of 45
+        pages" is a fact the operator can act on; "the first 65,536 bytes" of a document
+        with pages is not. */
+        let (pdf_text, pdf_cut) = match &pdf {
+            Some(pages) => {
+                let kept = super::document::pages_within(pages, MAX_FILE_BYTES);
+                let cut = (kept < pages.len()).then(|| {
+                    super::partial_line(
+                        &path.display().to_string(),
+                        kept,
+                        pages.len() as u64,
+                        "pages",
+                    )
+                });
+                (Some(super::document::render(&pages[..kept])), cut)
+            }
+            None => (None, None),
+        };
+
         // Binary content in a prompt is noise the model can't use and can't be trusted to
         // ignore, so say what it is instead of pasting it.
-        let text = match std::str::from_utf8(slice) {
-            Ok(text) => text,
-            /* A cut that lands inside a multi-byte character is not binary data: it is
-            text whose last character did not fit. Everything before it is kept. Only an
-            error anywhere else means the file is not text. */
-            Err(e) if truncated && e.error_len().is_none() => {
-                std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or_default()
-            }
-            Err(_) => {
-                return Ok(Outcome::text(format!(
-                    "{} is not a text file ({total} bytes of binary data)",
-                    path.display(),
-                )))
-            }
+        let text = match pdf_text.as_deref() {
+            Some(text) => text,
+            None => match std::str::from_utf8(slice) {
+                Ok(text) => text,
+                /* A cut that lands inside a multi-byte character is not binary data: it is
+                text whose last character did not fit. Everything before it is kept. Only an
+                error anywhere else means the file is not text. */
+                Err(e) if truncated && e.error_len().is_none() => {
+                    std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or_default()
+                }
+                Err(_) => {
+                    return Ok(Outcome::text(format!(
+                        "{} is not a text file ({total} bytes of binary data)",
+                        path.display(),
+                    )))
+                }
+            },
         };
 
         // A note fetched by name is the strongest form of "this is where the answer came
@@ -155,13 +270,39 @@ impl Tool for ReadFile {
         let notice = notice.map(|n| format!("\n{n}")).unwrap_or_default();
         let notice = format!("{notice}{env_notice}");
 
-        Ok(Outcome::text(if truncated {
-            format!(
-                "{} (first {MAX_FILE_BYTES} bytes of {total}):\n{shown}\n[truncated]{notice}",
-                path.display(),
-            )
-        } else {
-            format!("{}:\n{shown}{notice}", path.display())
+        /* A document that will not fit is read by a model on this machine before any of it
+        is thrown away -- see `tools::reader`. Only when it does not fit: a file inside the
+        cap is handed over whole, which is cheaper and better than any brief of it. */
+        let subject = path.display().to_string();
+        if pdf_cut.is_some() || truncated {
+            let parts = match &pdf {
+                Some(pages) => super::reader::parts_from_pages(pages),
+                // The whole file, not the 64 KB already in hand: reading part of it is the
+                // thing being replaced. Bounded by `reader`'s own part limit above.
+                None => std::fs::read_to_string(&path)
+                    .map(|whole| super::reader::parts_from_text(&whole))
+                    .unwrap_or_default(),
+            };
+            let question = super::reader::question_in(ctx.db, ctx.session_id.as_deref());
+            if let Some(brief) = (parts.len() > 1)
+                .then(|| super::reader::read_parts(ctx.db, &subject, &question, &parts))
+                .flatten()
+            {
+                return Ok(Outcome::text(brief_result(&subject, &brief, &notice)));
+            }
+        }
+
+        /* The marker goes first, before the text rather than after it: a model reading a
+        result top to bottom meets the caveat before the thing it is a caveat about, and a
+        64 KB result whose last line is the important one is the result most likely to be
+        read in part. `super::partial_line` is also what puts this fact where later turns
+        can still find it -- see its own comment. */
+        let cut = pdf_cut.or_else(|| {
+            truncated.then(|| super::partial_line(&subject, MAX_FILE_BYTES, total, "bytes"))
+        });
+        Ok(Outcome::text(match cut {
+            Some(cut) => format!("{cut}\n{}:\n{shown}{notice}", path.display()),
+            None => format!("{}:\n{shown}{notice}", path.display()),
         }))
     }
 }
@@ -654,8 +795,37 @@ impl Tool for FetchUrl {
             )));
         }
 
+        /* Same marker as `read_file`, and for the same reason: a page cut at 12,000
+        characters is a document read in part, and the next turn has no way of knowing that
+        unless the fact is written where `partial_reads_in` can find it again. Counted in
+        bytes and said in bytes, because bytes is what `truncate` actually cuts by -- the
+        constant is named for characters, and a page of 11,000 characters with any accents
+        in it is over the limit all the same. A marker whose figures disagree with the cut
+        is worse than none. */
+        let whole = text.len();
+        /* A page too long to send is read by a model on this machine first, the same way a
+        file is -- see `tools::reader`. A page is the case the operator's own reading of the
+        field is full of, and 12,000 characters of a long article is its introduction. */
+        if whole > MAX_PAGE_CHARS {
+            let parts = super::reader::parts_from_text(&text);
+            let question = super::reader::question_in(ctx.db, ctx.session_id.as_deref());
+            if let Some(brief) = (parts.len() > 1)
+                .then(|| super::reader::read_parts(ctx.db, url, &question, &parts))
+                .flatten()
+            {
+                return Ok(Outcome::text(brief_result(url, &brief, "")));
+            }
+        }
+        let marker = if whole > MAX_PAGE_CHARS {
+            format!(
+                "{}\n",
+                super::partial_line(url, MAX_PAGE_CHARS, whole as u64, "bytes")
+            )
+        } else {
+            String::new()
+        };
         Ok(Outcome::text(format!(
-            "[PAGE] {url}\n\n{}",
+            "{marker}[PAGE] {url}\n\n{}",
             super::truncate(&text, MAX_PAGE_CHARS)
         )))
     }

@@ -675,6 +675,39 @@ fn fixed_cost(system_prompt: &str, prompt: &str, schemas: &str) -> u64 {
 /// `providers::declared_window`, and calling that the model's window would be the invented
 /// fact this block exists to avoid: the real window is likely larger. So it is named as what
 /// it is, the budget AETHER1 holds the turn to.
+/// How many partly-read documents the prompt names at most. Past a handful the block stops
+/// being a caveat and becomes the prompt.
+const MAX_PARTLY_READ: usize = 4;
+
+/// What the model is told about documents this conversation read only part of.
+///
+/// The marker lines come from `tools::partial_line`, written by the read that was cut, and
+/// are repeated here word for word rather than paraphrased: the figures are the ones the
+/// cut actually used, and a second wording of the same fact is a second fact to keep in
+/// step. Empty when nothing was cut, so the usual turn pays nothing for this.
+///
+/// It sits with the other trailing blocks for the reason in `system_prompt`: it changes
+/// turn to turn by construction, so on the end of the prompt it costs the attention cache
+/// nothing.
+fn partly_read_block(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let list = lines
+        .iter()
+        .map(|line| format!("- {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n[PARTLY READ IN THIS CONVERSATION]\nEach of these was opened and only partly \
+         read. The text itself is no longer in the conversation, so what you have of it is \
+         whatever you said about it at the time -- which covers only the part you were \
+         given. If the operator asks about one of these again, read it again rather than \
+         answering from what you said before, and never characterise the whole of it.\n\
+         {list}\n"
+    )
+}
+
 fn budget_block(
     window: Option<u64>,
     measured: bool,
@@ -2959,6 +2992,18 @@ impl LlmEngine {
             .as_ref()
             .map(|recap| recap::preamble(recap, &recap_note));
 
+        /* What this conversation has read only part of. Added here, while the prompt is
+        still being counted, rather than with the two notices below: those two are about the
+        conversation's own history and are written after it has been measured, and this one
+        is a fact about a document outside it that the turn should pay for honestly. A
+        database that cannot be read is not a reason to refuse a turn -- the block is then
+        simply absent, which is what shipped before it existed. */
+        let partly_read = self
+            .db
+            .partial_reads_in(session_id, MAX_PARTLY_READ)
+            .unwrap_or_default();
+        system_prompt.push_str(&partly_read_block(&partly_read));
+
         /* Now that the prompt is whole, the conversation can be measured against what is
         actually left of the window rather than against a count. */
         let window_for_budget = self.window_tokens(&config);
@@ -3999,6 +4044,7 @@ mod tests {
     /// the heaviest part of the body to be told so again.
     #[test]
     fn a_server_that_refused_the_tool_field_is_not_asked_again() {
+        let _facts = providers::local_facts_guard();
         // Nothing is listening, so `/api/show` cannot answer and the unknown default
         // applies -- which is the case worth pinning: unknown means yes until a refusal
         // is on record, and then it means no.

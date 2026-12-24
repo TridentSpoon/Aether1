@@ -90,6 +90,16 @@ relate = { version = "=1.4.0", default-features = false }
 # synthetic input by design; handoff::availability says so in those words rather than
 # letting the chord look broken. See src-tauri/src/handoff.rs.
 enigo = { version = "0.6.1", features = ["wayland"] }
+# Reading a PDF. The operator's own reading of the field is 40- and 50-page PDFs, and before
+# this the companion answered "is not a text file (611 bytes of binary data)" to every one of
+# them -- driven, 2026-12-23. Pure Rust, MIT, no system library and no OCR: it reads the text
+# a PDF already contains, page by page, which is what lets a brief cite a page the operator
+# can turn to. Measured cost, release, against the same binary without it: +2.06 MB.
+#
+# It is called in a child process rather than here -- see tools::document::pdf_pages_in_child.
+# `[profile.release] panic = "abort"` below is the whole reason: a parser given a damaged file
+# panics, a panic in this build aborts, and a document is untrusted input.
+pdf-extract = "0.12.1"
 
 [profile.release]
 panic = "abort"
