@@ -2513,6 +2513,17 @@
                                     every turn -- and on a cloud provider, a second reply's worth of
                                     money.
                                 </p>
+                                <label class="flex items-start gap-2 pt-1 cursor-pointer">
+                                    <input id="setting-auto-direct" type="checkbox" class="mt-0.5 accent-cyan-400">
+                                    <span class="text-[10px] font-mono text-slate-400 leading-snug">
+                                        Let Auto skip the thinking on a straightforward question.
+                                        The router already sorts every message before it is answered;
+                                        where it is sure the question is a simple one, the model is
+                                        asked for the answer rather than for a think-it-over, and the
+                                        line above the reply says so. It only ever takes thinking
+                                        away, never adds it, and it does nothing unless Auto is on.
+                                    </span>
+                                </label>
                             </div>
 
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">

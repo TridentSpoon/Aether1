@@ -17459,6 +17459,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // Absent means `auto`, matching llm::REASONING_SETTING's own default -- an
             // install that has never saved this is not an install with reasoning off.
             document.getElementById('setting-reasoning').value = s.llm_reasoning || 'auto';
+            // Defaults on, as the engine's own default does: an unset key and a key set
+            // to true have to look the same here, or the box would say off on an install
+            // where the behaviour is on.
+            document.getElementById('setting-auto-direct').checked = s.auto_router_direct !== false;
             document.getElementById('setting-persona').value = s.persona_type || 'default';
             document.getElementById('setting-custom-directive').value = s.custom_directive || '';
             toggleCustomPersonaField();
@@ -17694,6 +17698,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 llm_gateway_url: document.getElementById('setting-gateway-url').value.trim(),
                 llm_gateway_key: document.getElementById('setting-gateway-key').value,
                 llm_reasoning: document.getElementById('setting-reasoning').value,
+                auto_router_direct: document.getElementById('setting-auto-direct').checked,
                 persona_type: document.getElementById('setting-persona').value,
                 custom_directive: document.getElementById('setting-custom-directive').value.trim(),
                 voice_name: document.getElementById('setting-voice').value,

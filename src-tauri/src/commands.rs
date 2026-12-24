@@ -1283,6 +1283,11 @@ pub fn get_settings(engine: &LlmEngine) -> Value {
             llm::REASONING_SETTING.to_string(),
             Value::String("auto".to_string()),
         );
+        // On, matching `apply_auto_router`'s own `get_setting_bool(.., true)`. The box
+        // beside the thinking control would otherwise draw off on an install that has
+        // never saved it, while the behaviour was on -- the drift
+        // `scripts/check_setting_defaults.sh` exists to catch.
+        defaults_obj.insert(llm::auto::DIRECT_SETTING.to_string(), Value::Bool(true));
         // The narrower of the two tool switches: whether the conversation may go out to
         // the internet at all (search_web, fetch_url). It is the Search chip under the
         // chat box. Defaults on, so an install that has never touched it behaves exactly
@@ -1700,6 +1705,7 @@ const PANE_SETTINGS: &[&str] = &[
     "web_search_enabled",
     llm::auto::ENABLED_SETTING,
     llm::auto::CLOUD_SETTING,
+    llm::auto::DIRECT_SETTING,
     llm::GATEWAY_KEY_SETTING,
 ];
 

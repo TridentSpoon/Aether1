@@ -1080,6 +1080,12 @@ impl LlmEngine {
         tools go on the request -- the local ones still answer a question about this
         machine, which is most of what `needs_fresh_facts` means here. */
         let web = crate::tools::web_tools_enabled(&self.db) && !config.local_only;
+        /* Whether there is any thinking for Auto to take away: the operator's reasoning
+        setting is not Off, and this install has not turned the behaviour off. Asked here
+        and passed in for the same reason as the other two -- the router may narrow what
+        the operator's switches leave, never widen it. */
+        let thinking = config.reasoning != providers::Reasoning::Off
+            && self.db.get_setting_bool(auto::DIRECT_SETTING, true);
         match auto::route(
             &self.db,
             &config.persona,
@@ -1087,11 +1093,44 @@ impl LlmEngine {
             &config.model_name,
             &config.endpoint,
             prompt,
-            auto::Reach { tools, web },
+            auto::Reach {
+                tools,
+                web,
+                thinking,
+            },
         ) {
-            Ok(routed) => {
+            Ok(mut routed) => {
                 let model = (!routed.model.is_empty()).then_some(routed.model.as_str());
-                let config = self.load_config_as(Some(routed.provider), model);
+                let mut config = self.load_config_as(Some(routed.provider), model);
+                /* Narrowing only. `Reasoning::Off` is the least this can be, and
+                `routed.direct` is already false wherever the operator's own setting was
+                Off -- so this turns thinking down for one question and can never turn it
+                up for any. The next turn reads the setting again.
+
+                And said only where it was really done. `decide` judged the question;
+                whether `Off` differs from what the operator set depends on the provider
+                and the model the turn landed on, which only this point in the code knows
+                -- `load_config_as` has just resolved both. On LM Studio, and on a
+                reasoning setting of `Auto` anywhere but Ollama, the request would not
+                change by a byte, and a line claiming a direct answer there would be
+                Aurora1 fabricating about itself. So the claim and the change are made
+                together or not at all. */
+                if routed.direct {
+                    let can_think = config.provider == Provider::Ollama
+                        && providers::ollama_facts(&config.endpoint, &config.model_name)
+                            .thinking
+                            .unwrap_or(false);
+                    if providers::off_is_a_different_request(
+                        config.provider,
+                        config.reasoning,
+                        can_think,
+                    ) {
+                        config.reasoning = providers::Reasoning::Off;
+                        routed.why = auto::said_direct(&routed.why);
+                    } else {
+                        routed.direct = false;
+                    }
+                }
                 (config, Some(routed))
             }
             Err(why) => {
