@@ -177,6 +177,64 @@ pub struct Case {
     /// rather than a typed verdict so that a second adapter with a different answer shape
     /// needs no change here.
     pub expect: serde_json::Map<String, Value>,
+    /// Whether this case's text answers have to match character for character.
+    ///
+    /// Off unless a case says otherwise, because a model that answers `"Hard"` or
+    /// `" hard "` has classified the message exactly as the case asked it to, and a wording
+    /// marked down for the capital letter is being scored on its typography rather than on
+    /// its judgement -- which is the one thing this harness exists to measure. Worse than
+    /// unfair: the damage arrives as a number, so a wording that reads better and answers
+    /// correctly loses to the incumbent and the history records it as having been worse.
+    ///
+    /// A case that really is about the characters -- a wording asked for a literal marker,
+    /// an identifier to be echoed back unchanged -- sets `"exact": true` and gets the
+    /// character-for-character comparison back for that case alone.
+    #[serde(default)]
+    pub exact: bool,
+}
+
+/// One text answer as it compares: no capitals, and runs of whitespace flattened to one
+/// space, ends trimmed.
+///
+/// Runs flattened rather than whitespace deleted, which was the other reading of "ignore
+/// spaces" and is the wrong one: deleting it makes `"not code"` and `"notcode"` the same
+/// answer, and a harness that cannot tell two different answers apart scores a wording for
+/// something other than what it said. Flattening only ever forgives how an answer is spaced,
+/// never what its words are.
+fn loosened(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether an answer counts as the expected one.
+///
+/// Numbers and booleans compare as they always did -- there is no capitalisation in `true`,
+/// and loosening a number would be a different and much worse idea. Only text is forgiven,
+/// and arrays and maps are walked so that an adapter whose answer nests is forgiven in the
+/// same way rather than silently kept strict.
+fn equivalent(actual: &Value, expected: &Value, exact: bool) -> bool {
+    if exact {
+        return actual == expected;
+    }
+    match (actual, expected) {
+        (Value::String(a), Value::String(b)) => loosened(a) == loosened(b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(a, b)| equivalent(a, b, /* exact */ false))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && b.iter().all(|(field, b)| {
+                    a.get(field)
+                        .is_some_and(|a| equivalent(a, b, /* exact */ false))
+                })
+        }
+        _ => actual == expected,
+    }
 }
 
 /// How one case went.
@@ -203,11 +261,14 @@ impl Outcome {
 /// `needs_fresh_facts` and says nothing about `is_code` is not thereby asserting that
 /// `is_code` is false. Scoring an unstated field would make every case an assertion about
 /// everything, and a set of those is unwritable by hand.
+///
+/// Text is compared without regard to capitals or spacing unless the case sets `exact` --
+/// see `Case::exact` for why that is the default and not the exception.
 pub fn judge_case(case: &Case, answer: &Value) -> Outcome {
     let mut wrong = Vec::new();
     for (field, expected) in &case.expect {
         match answer.get(field) {
-            Some(actual) if actual == expected => {}
+            Some(actual) if equivalent(actual, expected, case.exact) => {}
             Some(_) => wrong.push(field.clone()),
             // An absent field is wrong rather than skipped -- the schema requires every
             // field, so a missing one is the model having got round the schema.
@@ -235,6 +296,7 @@ pub fn built_in_cases(adapter: Adapter) -> Vec<Case> {
             ("needs_fresh_facts".to_string(), json!(fresh)),
             ("is_code".to_string(), json!(code)),
         ]),
+        exact: false,
     };
     match adapter {
         Adapter::Judge => vec![
@@ -786,6 +848,7 @@ mod tests {
         Case {
             message: message.to_string(),
             expect: serde_json::Map::from_iter([("difficulty".to_string(), json!(difficulty))]),
+            exact: false,
         }
     }
 
@@ -869,6 +932,81 @@ mod tests {
             vec!["difficulty".to_string()],
             "the schema requires it, so an absent field is the model having got round it"
         );
+    }
+
+    #[test]
+    fn capitals_and_spacing_are_forgiven() {
+        for answered in ["simple", "Simple", "SIMPLE", " simple ", "simple\n"] {
+            let outcome = judge_case(&case("hello", "simple"), &json!({"difficulty": answered}));
+            assert!(
+                outcome.passed(),
+                "{answered:?} is the answer the case asked for, however it is typed"
+            );
+        }
+    }
+
+    #[test]
+    fn forgiving_the_spacing_does_not_merge_two_answers() {
+        let case = Case {
+            message: "hello".to_string(),
+            expect: serde_json::Map::from_iter([("verdict".to_string(), json!("not code"))]),
+            exact: false,
+        };
+        assert!(
+            judge_case(&case, &json!({"verdict": "Not   Code"})).passed(),
+            "runs of space between the same words are the same answer"
+        );
+        assert_eq!(
+            judge_case(&case, &json!({"verdict": "notcode"})).wrong,
+            vec!["verdict".to_string()],
+            "deleting the space would make a different answer look like the right one"
+        );
+    }
+
+    #[test]
+    fn a_case_can_ask_for_the_characters_themselves() {
+        let exact = |exact| Case {
+            message: "hello".to_string(),
+            expect: serde_json::Map::from_iter([("marker".to_string(), json!("AETHER1"))]),
+            exact,
+        };
+        assert_eq!(
+            judge_case(&exact(true), &json!({"marker": "aether1"})).wrong,
+            vec!["marker".to_string()],
+            "a case that says exact is scored on the characters"
+        );
+        assert!(
+            judge_case(&exact(false), &json!({"marker": "aether1"})).passed(),
+            "and every other case is not"
+        );
+    }
+
+    #[test]
+    fn only_text_is_forgiven() {
+        let case = Case {
+            message: "hello".to_string(),
+            expect: serde_json::Map::from_iter([
+                ("is_code".to_string(), json!(false)),
+                ("count".to_string(), json!(2)),
+            ]),
+            exact: false,
+        };
+        let outcome = judge_case(&case, &json!({"is_code": "false", "count": "2"}));
+        assert_eq!(
+            outcome.wrong.len(),
+            2,
+            "a string is not a boolean or a number however it is spelled: {:?}",
+            outcome.wrong
+        );
+    }
+
+    #[test]
+    fn an_operators_case_file_need_not_mention_exact() {
+        let written: Vec<Case> =
+            serde_json::from_str(r#"[{"message": "hello", "expect": {"difficulty": "Simple"}}]"#)
+                .expect("a case file written before `exact` existed still reads");
+        assert!(!written[0].exact, "and is forgiving, which is the default");
+        assert!(judge_case(&written[0], &json!({"difficulty": "simple"})).passed());
     }
 
     #[test]
