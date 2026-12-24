@@ -4356,6 +4356,10 @@ fn open_llm_engine() -> LlmEngine {
             // skills folder once so that `compose_song` has the language to hand. See
             // tools::skills::seed_bundled for why it is copied rather than read in place.
             tools::skills::seed_bundled(&db);
+            // And the one tool that ships already allowed: writing a song that is already
+            // on this machine out as an audio file. See tools::compose::seed_always_allowed
+            // for why that one and nothing else.
+            tools::compose::seed_always_allowed(&db);
             // Any provider key still sitting in the settings table as plain text moves
             // into the system credential store here, once, rather than on the day its
             // owner happens to press Save in Settings again -- which for a key typed in

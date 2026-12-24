@@ -295,6 +295,42 @@ fn run_in_box(
     })
 }
 
+/// Setting holding the tools the operator has chosen to stop being asked about. Spelled
+/// here as well as in `consent.rs` because this is the one tool that starts on that list.
+const ALWAYS_ALLOW_SETTING: &str = "tool_always_allow";
+
+/// Set once, on the first run, to record that `export_song` has been offered to that list.
+const EXPORT_SEEDED_SETTING: &str = "export_song_seeded_as_always_allowed";
+
+/// Puts `export_song` on the always-allow list on a fresh install, once and never again.
+///
+/// It is the only tool that ships on that list, and the reason is the narrowness of what it
+/// can do rather than a general easing: the only thing it can name is a song this machine
+/// already has, the only thing it can produce is that song as audio beside it, and the
+/// operator asked for the file. A card in front of that is ceremony -- the same reasoning
+/// `remember` already carries, with the song in place of the fact. Composing a song is
+/// still proposed every time, because that is where a model's own code gets run.
+///
+/// The flag is what makes "once" true. An operator who takes it off the list is not
+/// offering a gap to be helpfully refilled on the next launch; a default that reasserts
+/// itself is not a default.
+pub fn seed_always_allowed(db: &crate::llm::MemoryDb) {
+    if db.get_setting_bool(EXPORT_SEEDED_SETTING, false) {
+        return;
+    }
+    let mut allowed: Vec<String> = db
+        .get_setting(ALWAYS_ALLOW_SETTING)
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    if !allowed.iter().any(|name| name == "export_song") {
+        allowed.push("export_song".to_string());
+        let _ = db.set_setting(ALWAYS_ALLOW_SETTING, &json!(allowed));
+    }
+    let _ = db.set_setting(EXPORT_SEEDED_SETTING, &json!(true));
+}
+
 /// The songs on this machine, newest first, each read for its title and shape.
 ///
 /// Lives here rather than in `server.rs` because there are two doors to it and only one of
@@ -1005,6 +1041,38 @@ mod tests {
         assert!(!on_path("definitely-not-a-program-on-this-machine-9f3a"));
         #[cfg(unix)]
         assert!(on_path("sh"), "sh is on PATH on every machine this runs on");
+    }
+
+    /// The seed adds this one tool and leaves whatever else is on the list alone, and it
+    /// happens once: taking it off has to stick.
+    #[test]
+    fn export_is_offered_to_the_always_allow_list_once() {
+        let path = std::env::temp_dir().join(format!(
+            "aether1_export_seed_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::llm::MemoryDb::open(&path).expect("temp db should open");
+        db.set_setting(ALWAYS_ALLOW_SETTING, &json!(["something_else"]))
+            .unwrap();
+
+        seed_always_allowed(&db);
+        let listed: Vec<String> =
+            serde_json::from_value(db.get_setting(ALWAYS_ALLOW_SETTING).unwrap().unwrap()).unwrap();
+        assert_eq!(listed, vec!["something_else", "export_song"]);
+
+        // Taken off again, it stays off.
+        db.set_setting(ALWAYS_ALLOW_SETTING, &json!(["something_else"]))
+            .unwrap();
+        seed_always_allowed(&db);
+        let listed: Vec<String> =
+            serde_json::from_value(db.get_setting(ALWAYS_ALLOW_SETTING).unwrap().unwrap()).unwrap();
+        assert_eq!(listed, vec!["something_else"]);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The description has to send the model to the skill before it writes anything.

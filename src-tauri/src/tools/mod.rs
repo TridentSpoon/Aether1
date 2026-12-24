@@ -1010,10 +1010,11 @@ mod tests {
                 tool could name it. On this side of the line because it writes a file and the
                 trace, the undo record and the card should all treat it as the write it is,
                 and because it starts `node` and a minute of music is a minute of synthesis.
-                It carries no standing yes of its own -- handing someone a file is the kind
-                of thing the operator should see going out, even when it goes no further
-                than their own disk -- and like compose_song it can be put on the
-                always-allow list by the operator if they tire of saying yes. The undo
+                It carries no standing yes in the code, and it is the one tool that ships
+                already on the operator's always-allow list instead -- which is a different
+                thing, because they can take it off. What makes that defensible is the
+                narrowness: the only thing it can name is a song already on this machine,
+                and the only thing it can produce is that song as audio beside it. The undo
                 removes what it wrote and leaves the song. See tools/compose.rs. */
                 "export_song",
                 /* It replaces the running program with a newer build of itself and
