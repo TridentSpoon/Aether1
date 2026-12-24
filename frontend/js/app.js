@@ -18009,6 +18009,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const connectorsList = document.getElementById('connectors-list');
 
+    /* Splits the ARGUMENTS field into arguments, honouring quotes around one that holds a
+       space.
+
+       Splitting on every space is wrong for the commonest connector there is: a program and
+       a path. `dotnet "C:\Users\me\My Projects\BoredMCP.dll"` became two arguments, neither
+       of them a file, and the pane then painted them back joined by a space -- so the field
+       read exactly as it was typed while the stored command could never start. The quotes
+       are the field's own, not a shell's: nothing here is run through a shell, and a quote
+       inside an argument is kept by doubling it or by quoting with the other mark. */
+    function splitArguments(text) {
+        const out = [];
+        let current = '';
+        let started = false;
+        let quote = '';
+        for (const ch of text || '') {
+            if (quote) {
+                if (ch === quote) quote = '';
+                else current += ch;
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+                started = true;
+            } else if (ch === ' ' || ch === '\t') {
+                if (started) out.push(current);
+                current = '';
+                started = false;
+            } else {
+                current += ch;
+                started = true;
+            }
+        }
+        if (started) out.push(current);
+        return out;
+    }
+
     async function fetchConnectors() {
         if (IS_TAURI) return tauriInvoke('connectors_rust');
         const res = await apiFetch('/api/connectors');
@@ -18047,6 +18081,182 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
         return res.json();
+    }
+
+    async function tryConnectorTool(name, tool, args) {
+        if (IS_TAURI) return tauriInvoke('try_connector_tool_rust', { name, tool, arguments: args });
+        const res = await apiFetch('/api/connectors/try', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, tool, arguments: args }),
+        });
+        if (!res.ok) throw new Error((await res.text()) || `status ${res.status}`);
+        return res.json();
+    }
+
+    /* A scalar the pane can put a field in front of. Anything else -- an object, an array,
+       a schema with no type at all -- falls back to one JSON box for the whole arguments,
+       rather than a form that quietly cannot express what the tool takes. */
+    function simpleField(spec) {
+        if (!spec || typeof spec !== 'object') return null;
+        if (Array.isArray(spec.enum)) return 'enum';
+        if (spec.type === 'string') return 'string';
+        if (spec.type === 'number' || spec.type === 'integer') return spec.type;
+        if (spec.type === 'boolean') return 'boolean';
+        return null;
+    }
+
+    /* The bench: the tool's own schema as a form, the call, and what came back.
+
+       The point of running it here rather than in an outside inspector is that this is the
+       box the AI's call will get -- no network, no home directory, a folder of its own --
+       so a server that works elsewhere and fails here fails here, where it matters. */
+    function buildBench(bench, server, tool, onAnswered) {
+        const schema = tool.input_schema || {};
+        const properties = (schema && typeof schema.properties === 'object' && schema.properties) || {};
+        const names = Object.keys(properties);
+        const required = Array.isArray(schema.required) ? schema.required : [];
+        const kinds = {};
+        names.forEach((n) => { kinds[n] = simpleField(properties[n]); });
+        const asForm = names.length > 0 && names.every((n) => kinds[n]);
+
+        const fields = {};
+        if (asForm) {
+            names.forEach((name) => {
+                const spec = properties[name] || {};
+                const wrap = document.createElement('div');
+                wrap.className = 'mt-1';
+                const label = document.createElement('label');
+                label.className = 'text-[10px] font-mono text-cyan-300 block';
+                label.textContent = name + (required.includes(name) ? ' *' : '')
+                    + (spec.description ? ` — ${spec.description}` : '');
+                let input;
+                if (kinds[name] === 'enum') {
+                    input = document.createElement('select');
+                    spec.enum.forEach((choice) => {
+                        const option = document.createElement('option');
+                        option.value = String(choice);
+                        option.textContent = String(choice);
+                        input.appendChild(option);
+                    });
+                } else if (kinds[name] === 'boolean') {
+                    input = document.createElement('select');
+                    ['', 'true', 'false'].forEach((choice) => {
+                        const option = document.createElement('option');
+                        option.value = choice;
+                        option.textContent = choice || '(left out)';
+                        input.appendChild(option);
+                    });
+                } else {
+                    input = document.createElement('input');
+                    input.type = kinds[name] === 'string' ? 'text' : 'number';
+                    if (kinds[name] === 'integer') input.step = '1';
+                }
+                input.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 '
+                    + 'text-[10px] font-mono text-slate-200';
+                fields[name] = { input, kind: kinds[name] };
+                wrap.append(label, input);
+                bench.appendChild(wrap);
+            });
+        } else if (names.length) {
+            const label = document.createElement('label');
+            label.className = 'text-[10px] font-mono text-cyan-300 block mt-1';
+            label.textContent = 'ARGUMENTS as JSON (this tool takes more than plain values)';
+            const box = document.createElement('textarea');
+            box.rows = 3;
+            box.value = '{}';
+            box.className = 'w-full bg-slate-950 border border-cyan-500/40 rounded px-2 py-1 '
+                + 'text-[10px] font-mono text-slate-200';
+            fields.__json = { input: box, kind: 'json' };
+            bench.append(label, box);
+        } else {
+            const none = document.createElement('p');
+            none.className = 'text-[10px] font-mono text-slate-500 mt-1';
+            none.textContent = 'This tool takes no arguments.';
+            bench.appendChild(none);
+        }
+
+        const run = document.createElement('button');
+        run.type = 'button';
+        run.className = 'mt-1 text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+            + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer';
+        run.textContent = 'Run it';
+
+        const out = document.createElement('div');
+        out.className = 'font-mono text-[10px] leading-snug mt-1 whitespace-pre-wrap break-words';
+
+        run.addEventListener('click', async () => {
+            let args = {};
+            if (fields.__json) {
+                try {
+                    args = JSON.parse(fields.__json.input.value || '{}');
+                } catch (err) {
+                    out.textContent = `That is not JSON: ${err.message}`;
+                    return;
+                }
+            } else {
+                Object.entries(fields).forEach(([name, field]) => {
+                    const raw = field.input.value;
+                    if (raw === '') return;
+                    if (field.kind === 'boolean') args[name] = raw === 'true';
+                    else if (field.kind === 'number' || field.kind === 'integer') args[name] = Number(raw);
+                    else args[name] = raw;
+                });
+            }
+            run.disabled = true;
+            run.textContent = 'Running…';
+            out.textContent = '';
+            try {
+                const attempt = await tryConnectorTool(server.name, tool.name, args);
+                showAttempt(out, attempt);
+                if (attempt.answered && onAnswered) onAnswered();
+            } catch (err) {
+                out.textContent = `AETHER1 could not run it: ${err.message || err}`;
+            } finally {
+                run.disabled = false;
+                run.textContent = 'Run it';
+            }
+        });
+
+        bench.append(run, out);
+    }
+
+    /* What came back, in the order it is worth reading: whether the tool answered, the
+       words the AI would have been handed, then the server's own result and error output
+       for when those words are not enough. */
+    function showAttempt(out, attempt) {
+        out.textContent = '';
+        const verdict = document.createElement('p');
+        verdict.className = attempt.answered ? 'text-emerald-300' : 'text-red-400';
+        verdict.textContent = attempt.answered
+            ? `It answered in ${attempt.millis} ms. It can now be allowed to run without being asked.`
+            : `It did not answer (${attempt.millis} ms). It stays on the ask-me list.`;
+        out.appendChild(verdict);
+
+        const said = document.createElement('p');
+        said.className = 'text-slate-300 mt-1';
+        said.textContent = `What the AI would be given:\n${attempt.model_text}`;
+        out.appendChild(said);
+
+        if (attempt.result) {
+            const raw = document.createElement('details');
+            raw.className = 'mt-1 text-slate-400';
+            const summary = document.createElement('summary');
+            summary.className = 'cursor-pointer text-cyan-300';
+            summary.textContent = 'What the server actually sent';
+            const body = document.createElement('pre');
+            body.className = 'whitespace-pre-wrap break-words';
+            body.textContent = JSON.stringify(attempt.result, null, 2);
+            raw.append(summary, body);
+            out.appendChild(raw);
+        }
+
+        if (attempt.stderr) {
+            const err = document.createElement('p');
+            err.className = 'text-amber-300 mt-1';
+            err.textContent = `On its error output:\n${attempt.stderr}`;
+            out.appendChild(err);
+        }
     }
 
     async function fetchConnectorRecipes() {
@@ -18164,7 +18374,13 @@ document.addEventListener('DOMContentLoaded', () => {
             name.textContent = server.name;
             const command = document.createElement('span');
             command.className = 'font-mono text-[10px] text-slate-500 truncate';
-            command.textContent = [server.command].concat(server.args || []).join(' ');
+            /* Quoted back when an argument holds a space, so the line shows how the
+               arguments were actually split rather than a space-joined string that reads
+               the same whether the split was right or wrong. */
+            command.textContent = [server.command]
+                .concat(server.args || [])
+                .map((part) => (/[ \t]/.test(part) ? `"${part}"` : part))
+                .join(' ');
             head.append(name, command);
 
             const check = document.createElement('button');
@@ -18208,12 +18424,23 @@ document.addEventListener('DOMContentLoaded', () => {
             card.appendChild(status);
 
             (server.tools || []).forEach((tool) => {
+                const line = document.createElement('div');
+                line.className = 'flex items-start gap-2 mt-1.5';
+
                 const row = document.createElement('label');
-                row.className = 'flex items-start gap-2 mt-1.5 cursor-pointer';
+                row.className = 'flex items-start gap-2 cursor-pointer flex-1 min-w-0';
                 const box = document.createElement('input');
                 box.type = 'checkbox';
                 box.className = 'mt-0.5 rounded bg-slate-900 border-cyan-500 text-cyan-400 focus:ring-0';
                 box.checked = (server.allowed || []).includes(tool.name);
+                /* A tool that has never answered cannot be given the strongest grant in the
+                   pane. Check proves a server can list, not that its tools work, and the
+                   backend refuses this too -- the disabled box is so the reason is read
+                   before the press, not after it. */
+                box.disabled = !tool.answered && !box.checked;
+                box.title = box.disabled
+                    ? 'Press Try first. A tool can run without being asked only once it has answered here.'
+                    : 'Let this one tool of this one connector run without being asked.';
                 box.addEventListener('change', async () => {
                     box.disabled = true;
                     try {
@@ -18230,14 +18457,50 @@ document.addEventListener('DOMContentLoaded', () => {
                 text.append(label, document.createTextNode(
                     ` — ${tool.description || 'the connector gave no description'}`
                 ));
+                if (tool.answered) {
+                    const seen = document.createElement('span');
+                    seen.className = 'connector-answered text-emerald-300';
+                    seen.textContent = ' · answered here';
+                    text.appendChild(seen);
+                }
                 row.append(box, text);
-                card.appendChild(row);
+
+                const bench = document.createElement('div');
+                bench.className = 'hidden mt-1 ml-5 border-l border-cyan-500/30 pl-2';
+
+                const tryIt = document.createElement('button');
+                tryIt.type = 'button';
+                tryIt.className = 'text-[10px] font-mono text-cyan-300 hover:text-cyan-100 '
+                    + 'border border-cyan-500/40 rounded px-2 py-0.5 bg-cyan-950/40 cursor-pointer shrink-0';
+                tryIt.textContent = 'Try';
+                /* Unlocking the tick is done here rather than by reloading the pane:
+                   a repaint throws away the bench, and with it the result the operator
+                   pressed Try to read. */
+                const unlock = () => {
+                    tool.answered = true;
+                    box.disabled = false;
+                    box.title = 'Let this one tool of this one connector run without being asked.';
+                    if (!text.querySelector('.connector-answered')) {
+                        const seen = document.createElement('span');
+                        seen.className = 'connector-answered text-emerald-300';
+                        seen.textContent = ' · answered here';
+                        text.appendChild(seen);
+                    }
+                };
+                tryIt.addEventListener('click', () => {
+                    const nowHidden = bench.classList.toggle('hidden');
+                    if (!nowHidden && !bench.childElementCount) buildBench(bench, server, tool, unlock);
+                });
+
+                line.append(row, tryIt);
+                card.append(line, bench);
             });
 
             if ((server.tools || []).length) {
                 const note = document.createElement('p');
                 note.className = 'font-mono text-[10px] text-slate-500 leading-snug mt-1';
-                note.textContent = 'Ticked tools run without asking. The rest are put to you each time.';
+                note.textContent = 'Try runs the tool here, in the same sandbox the AI would get. '
+                    + 'Ticked tools then run without asking; the rest are put to you each time.';
                 card.appendChild(note);
             }
             connectorsList.appendChild(card);
@@ -18275,7 +18538,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const next = {
             name: nameEl.value.trim(),
             command: commandEl.value.trim(),
-            args: (argsEl?.value || '').split(' ').map((a) => a.trim()).filter(Boolean),
+            args: splitArguments(argsEl?.value || ''),
         };
         try {
             const current = (await fetchConnectors()).map(asSaved);
