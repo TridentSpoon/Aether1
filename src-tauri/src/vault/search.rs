@@ -272,6 +272,24 @@ pub struct Results {
     pub scanned: usize,
     /// True when the scan stopped at the cap rather than at the end of the vault.
     pub partial: bool,
+    /// Archived conversation notes that matched, by name, with no text taken from them.
+    ///
+    /// **An archive is not a secret, and this must not be written up as though it were.**
+    /// The same words are in `chats/` and in `daily/`, which are ordinary notes by the
+    /// operator's own no-culling rule, and a search returns their snippets like any other --
+    /// driven, searching for a word from a pruned exchange returns the `chats/` note for
+    /// that conversation. What withholding the archive's text guarantees is that *the
+    /// archive never loads itself*: the note the prune created does not come back into the
+    /// window because a keyword matched it. It does not make the conversation unfindable,
+    /// and nothing here should claim it does.
+    ///
+    /// **Named and not read, which is the operator's rule for them**: an archive is "saved
+    /// but not accessed unless requested". A keyword search that returned a snippet from
+    /// one would quietly put part of a set-aside conversation back into the window, which
+    /// is the opposite of what setting it aside was for -- and it would do it without
+    /// anybody asking. So the search says the note exists and matched; reading it is a
+    /// separate thing somebody has to do on purpose.
+    pub archived: Vec<String>,
 }
 
 /// Searches every note in the vault.
@@ -286,6 +304,7 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
     names.truncate(MAX_NOTES_SCANNED);
 
     let mut hits = Vec::new();
+    let mut archived = Vec::new();
     for name in &names {
         let path = root.join(name);
         if !readable_size(&path) {
@@ -297,6 +316,11 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
         let Some((score, heading, snippet)) = score(name, &contents, &terms) else {
             continue;
         };
+        if super::archive::is_archive(name) {
+            // Matched, and that is all that is said about it. See `Results::archived`.
+            archived.push(name.clone());
+            continue;
+        }
         hits.push(Hit {
             note: name.clone(),
             score,
@@ -322,10 +346,14 @@ pub fn search(db: &MemoryDb, query: &str) -> Results {
         super::consulted::record(&hit.note, super::consulted::How::Found);
     }
 
+    archived.sort();
+    archived.truncate(MAX_HITS);
+
     Results {
         hits,
         scanned: names.len(),
         partial,
+        archived,
     }
 }
 
@@ -342,10 +370,11 @@ fn modified_at(path: &Path) -> SystemTime {
 /// The search written out for the model: what matched, where, and how to read it.
 pub fn render(db: &MemoryDb, query: &str, results: &Results) -> String {
     let root = super::vault_path(db);
+    let set_aside = archived_line(db, results);
     if results.hits.is_empty() {
         return format!(
             "No note matches {query:?} ({} notes searched in {}). The vault may simply not \
-             have this yet -- say so rather than guessing.",
+             have this yet -- say so rather than guessing.{set_aside}",
             results.scanned,
             root.display()
         );
@@ -375,6 +404,31 @@ pub fn render(db: &MemoryDb, query: &str, results: &Results) -> String {
             ""
         },
         body.join("\n"),
+        root.display()
+    ) + &set_aside
+}
+
+/// What is said about archived conversations that matched: that they did, and nothing else.
+fn archived_line(db: &MemoryDb, results: &Results) -> String {
+    if results.archived.is_empty() {
+        return String::new();
+    }
+    let root = super::vault_path(db);
+    format!(
+        "\n\nAlso matching, in conversations that were set aside: {}. Nothing has been read \
+         from {} -- an archive is kept rather than loaded. Read it in full with read_file, \
+         prefixing the path with `{}/`, if the older conversation is what is wanted.",
+        results
+            .archived
+            .iter()
+            .map(|note| format!("`{note}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if results.archived.len() == 1 {
+            "it"
+        } else {
+            "them"
+        },
         root.display()
     )
 }

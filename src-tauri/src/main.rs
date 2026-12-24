@@ -35,6 +35,7 @@ mod code_openat;
 mod code_perms;
 mod code_policy;
 mod code_proxy;
+mod code_review;
 mod code_sandbox;
 mod code_scratch;
 mod code_setup;
@@ -696,6 +697,18 @@ fn member_age_rust(
     group: String,
 ) -> Result<(), String> {
     commands::set_age_group(&engine, &id, members::AgeGroup::from_key(&group))
+}
+
+/// Says whether a member shares the household's companion rather than having one of their
+/// own. The owner's call -- the desktop window is the owner's, which is what makes this the
+/// twin of an owner-only route.
+#[tauri::command(async)]
+fn member_shares_aurora_rust(
+    engine: tauri::State<LlmEngine>,
+    id: String,
+    shares: bool,
+) -> Result<(), String> {
+    commands::set_shares_aurora(&engine, &id, shares)
 }
 
 #[tauri::command(async)]
@@ -2127,6 +2140,21 @@ impl code_unattended::Crew for AppCrew {
         commands::code_engine_run(&engine, prompt, Some(task), &mut nowhere)
             .map(|reply| reply.status)
     }
+
+    fn review(&self, task: &str, since: Option<&str>) -> Result<code_review::Review, String> {
+        let engine = self.app.state::<LlmEngine>();
+        let task = code_tasks::resolve(engine.db(), Some(task))?;
+        code_review::review_task(engine.db(), &task, since)
+    }
+}
+
+/// Marks what the piece of work has changed, because the operator asked for it now.
+#[tauri::command(async)]
+fn code_review_now_rust(
+    engine: tauri::State<LlmEngine>,
+    task: Option<String>,
+) -> Result<code_review::Review, String> {
+    commands::code_review_now(&engine, task.as_deref())
 }
 
 /// What is waiting to run on its own, and what has already run.
@@ -2532,10 +2560,15 @@ fn pending_actions_rust(engine: tauri::State<LlmEngine>) -> Vec<llm::ActionRecor
 fn approve_action_rust(
     engine: tauri::State<LlmEngine>,
     id: i64,
+    trusted: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     // The window runs on the machine itself, so whoever is at it is the owner -- the same
     // reasoning as the loopback path in `server::CallerOf`.
-    commands::approve_action(&engine, id, &engine.db().owner().name)
+    //
+    // `trusted` is the page's `MouseEvent.isTrusted` for the click that got here. What it
+    // can and cannot vouch for is on `Approval::from_window`.
+    let via = tools::consent::Approval::from_window(trusted);
+    commands::approve_action(&engine, id, &engine.db().owner().name, via)
 }
 
 /// Hands an approved action's output back to the model and streams what it says once it can
@@ -2613,6 +2646,23 @@ fn set_always_allowed_rust(
     allowed: bool,
 ) -> Result<(), String> {
     commands::set_always_allowed(&engine, tool, allowed)
+}
+
+/// Turns "only at this machine" on or off for one tool. `trusted` is the page's
+/// `MouseEvent.isTrusted`, read the same way as `approve_action_rust`'s.
+#[tauri::command(async)]
+fn set_press_only_rust(
+    engine: tauri::State<LlmEngine>,
+    tool: String,
+    required: bool,
+    trusted: Option<bool>,
+) -> Result<(), String> {
+    commands::set_press_only(
+        &engine,
+        tool,
+        required,
+        tools::consent::Approval::from_window(trusted),
+    )
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4470,6 +4520,7 @@ fn main() {
             undo_action_rust,
             reject_action_rust,
             set_always_allowed_rust,
+            set_press_only_rust,
             persona_access_rust,
             set_persona_access_rust,
             get_messages_rust,
@@ -4552,6 +4603,7 @@ fn main() {
             code_task_brief_rust,
             code_task_pin_rust,
             code_task_delete_rust,
+            code_review_now_rust,
             code_unattended_rust,
             code_unattended_start_rust,
             code_unattended_stop_rust,
@@ -4583,6 +4635,7 @@ fn main() {
             member_rename_rust,
             member_authority_rust,
             member_age_rust,
+            member_shares_aurora_rust,
             house_rules_rust,
             house_rules_save_rust,
             household_flags_rust,

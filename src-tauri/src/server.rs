@@ -458,6 +458,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/code/tasks/done", post(code_task_done))
         .route("/api/code/tasks/pin", post(code_task_pin))
         .route("/api/code/tasks/delete", post(code_task_delete))
+        .route("/api/code/review", post(code_review_now))
         .route("/api/code/unattended", get(code_unattended))
         .route("/api/code/unattended/start", post(code_unattended_start))
         .route("/api/code/unattended/stop", post(code_unattended_stop))
@@ -513,6 +514,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/actions/{id}/undo", post(undo_action))
         .route("/api/actions/{id}/reject", post(reject_action))
         .route("/api/tools/always-allow", post(set_always_allowed))
+        .route("/api/tools/press-only", post(set_press_only))
         .route("/api/browser/status", get(browser_status))
         .route("/api/browser/take-over", post(browser_take_over))
         .route("/api/browser/stop", post(browser_stop))
@@ -530,6 +532,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/members/authority", post(set_member_authority))
         .route("/api/members/remove", post(remove_member))
         .route("/api/members/age", post(set_member_age))
+        .route("/api/members/shares-aurora", post(set_member_shares))
         .route(
             "/api/household/rules",
             get(house_rules).post(save_house_rules),
@@ -1590,7 +1593,12 @@ async fn approve_action(
         // The approver's own space, so `approve_action` can tell whether the conversation it
         // resumes is theirs; the tool itself runs in the space of whoever asked for it.
         let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
-        commands::approve_action(&engine, id, &approver)
+        // Everything that arrives here arrived over HTTP, and this server cannot tell the
+        // HUD in a browser from a paired phone from a `curl` that read the key out of
+        // `backend/serve_local_token`: all three are the same bytes on the same socket.
+        // So the route says exactly that much and no more. A tool the operator has marked
+        // press-only is refused on this path, which is the point of the mark.
+        commands::approve_action(&engine, id, &approver, crate::tools::consent::Approval::Api)
     })
     .await
     .map_err(internal_error)?
@@ -1744,6 +1752,41 @@ async fn set_always_allowed(
     commands::set_always_allowed(&state.engine, req.tool, req.allowed)
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct PressOnlyRequest {
+    tool: String,
+    required: bool,
+}
+
+/// Marks a tool as answerable only by a press at this machine, or clears the mark.
+///
+/// Reachable over HTTP, which looks odd for a setting about presses until you read which
+/// direction it can move it. Switching it **on** is refused here, by `set_press_only`
+/// itself, because nothing that arrives over HTTP is a press and a program with the key
+/// must not be able to decide what the household may no longer approve from a phone.
+/// Switching it **off** is allowed, so the browser HUD is still a way back from a mark
+/// somebody set and regrets -- it loosens, and loosening is not what the mark guards.
+async fn set_press_only(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<PressOnlyRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !caller.may_approve() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            members::refusal(&caller, "Changing where a tool may be approved"),
+        ));
+    }
+    commands::set_press_only(
+        &state.engine,
+        req.tool,
+        req.required,
+        crate::tools::consent::Approval::Api,
+    )
+    .map(|()| StatusCode::NO_CONTENT)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 /// Aurora's browser holds the owner's logins, so what it is showing, and the controls on
@@ -2393,6 +2436,24 @@ async fn code_task_delete(
 }
 
 /// What is waiting to run on its own, and what has already run.
+#[derive(Deserialize)]
+struct CodeReviewRequest {
+    #[serde(default)]
+    task: Option<String>,
+}
+
+async fn code_review_now(
+    State(state): State<AppState>,
+    Json(req): Json<CodeReviewRequest>,
+) -> Result<Json<crate::code_review::Review>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::code_review_now(&engine, req.task.as_deref()))
+        .await
+        .expect("code_review_now panicked")
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 async fn code_unattended(State(state): State<AppState>) -> Json<crate::code_unattended::Board> {
     Json(
         tokio::task::spawn_blocking(move || commands::code_unattended_board(&state.engine))
@@ -3366,6 +3427,28 @@ async fn set_member_age(
     the_owner_alone(&caller, "Saying how old somebody is")?;
     let engine = state.engine.clone();
     tokio::task::spawn_blocking(move || commands::set_age_group(&engine, &req.id, req.group))
+        .await
+        .map_err(internal_error)?
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(Deserialize)]
+struct MemberSharing {
+    id: String,
+    shares: bool,
+}
+
+/// Says whether somebody shares the household's companion. The owner's call, for the reason
+/// `commands::set_shares_aurora` gives: it decides whose companion is whose.
+async fn set_member_shares(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<MemberSharing>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    the_owner_alone(&caller, "Saying who shares a companion")?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || commands::set_shares_aurora(&engine, &req.id, req.shares))
         .await
         .map_err(internal_error)?
         .map(|()| StatusCode::NO_CONTENT)

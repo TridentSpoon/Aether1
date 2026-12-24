@@ -24,7 +24,9 @@ mod eventlog;
 pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
+pub mod packet;
 pub mod protocol;
+pub mod prune;
 pub(crate) mod selfcheck;
 pub mod skills;
 pub mod sources;
@@ -95,14 +97,30 @@ pub trait Tool: Send + Sync {
     ///
     /// So a tool may keep a narrower answer of its own and report it here. The default is
     /// false, which leaves every existing tool exactly where it was: the list decides.
-    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> bool {
-        false
+    /// Returns the gate that allowed it, which goes into the action log as the authorization
+    /// for the run, or `None` when nothing has.
+    ///
+    /// **It carries the gate's name because the log is read.** It used to return a bare
+    /// `bool` and `run` wrote `"connector allow-list"` for every `true` -- true of
+    /// `use_connector`, which is what it was written for, and false of the `browser` tool's
+    /// per-site rule and of `run_command`'s sandbox, both of which would be recorded as
+    /// having been allowed by a connector list that had never heard of them. The log is the
+    /// operator's only account of what ran without them being asked, so a wrong gate in it is
+    /// not a cosmetic slip. Caught by Codex on #370.
+    fn pre_approved(&self, _args: &Value, _ctx: &ToolContext) -> Option<&'static str> {
+        None
     }
 
     /// Anything about the arguments the flat schema cannot say -- how long, how many, what
     /// shape inside a list. Asked before the call is run *or proposed*, so a malformed
     /// request is a message back to the model and never a card in front of the operator.
-    fn check(&self, _args: &Value) -> Result<(), String> {
+    ///
+    /// Given the context as well as the arguments, because some of what makes a request
+    /// malformed is about this machine rather than the JSON: `run_command` has to know where
+    /// the vault and AETHER1's own state are before it can say that a folder a script asked
+    /// for is one it may not have, and saying that *here* is the difference between the model
+    /// being told and the operator being shown a card for a call that would then be refused.
+    fn check(&self, _args: &Value, _ctx: &ToolContext) -> Result<(), String> {
         Ok(())
     }
 
@@ -386,8 +404,10 @@ pub fn registry() -> &'static Registry {
             Box::new(mutating::SetSetting),
             Box::new(mutating::RunCommand),
             Box::new(notes::AppendNote),
+            Box::new(notes::RememberAboutSelf),
             Box::new(notes::WriteNote),
             Box::new(notes::ArchiveNote),
+            Box::new(prune::PruneConversation),
             // Replaces the running program and restarts it, so it is proposed every time
             // and can never be pre-approved -- see its `always_allowable`.
             Box::new(update::InstallUpdate),
@@ -566,7 +586,7 @@ pub fn run(
     };
 
     validate_args(&tool.parameters(), args)?;
-    tool.check(args)?;
+    tool.check(args, ctx)?;
 
     // The domain check comes first, so a read outside the active persona's field takes the
     // same road a mutating call does: written down, shown to the operator, run only if they
@@ -604,7 +624,15 @@ pub fn run(
         // allowed for all of them. See `Tool::pre_approved`.
         let narrowly_approved = tool.pre_approved(args, ctx);
         let listed = tool.always_allowable() && consent::is_always_allowed(ctx.db, name);
-        if every_time.is_some() || !(listed || narrowly_approved) {
+        // "Only a press may let this through" has to mean "there is always something to
+        // press", or it is a mark on a tool that silently never applies. Both standing
+        // exceptions are off the table for a press-only tool: the operator's always-allow
+        // list, and a tool's own narrower record. `set_always_allowed` refuses the
+        // combination outright, so this is the floor under that refusal rather than the
+        // only thing holding it -- a row left in an older database, or a connector that
+        // pre-approved itself, must not be a way past the mark either.
+        let only_by_press = consent::is_press_only(ctx.db, name);
+        if every_time.is_some() || only_by_press || !(listed || narrowly_approved.is_some()) {
             // The reason is only worth showing when it is why the card is there at all:
             // without always-allow on, this call would have been asked about anyway.
             let reason = every_time.filter(|_| consent::is_always_allowed(ctx.db, name));
@@ -627,10 +655,11 @@ pub fn run(
             if listed {
                 "always-allow"
             } else {
-                // Named differently in the log, because it is a different decision: the
-                // operator allowed this one tool of this one connector, not the tool that
-                // reached it.
-                "connector allow-list"
+                // Named differently in the log, because it is a different decision, and
+                // named by the tool because only the tool knows which of its gates let this
+                // call through: the operator's standing yes to one tool of one connector,
+                // their yes to one site, or a box the kernel is holding.
+                narrowly_approved.unwrap_or("automatic")
             },
         );
     }
@@ -666,6 +695,16 @@ fn run_now(
             ctx.session_id.as_deref(),
         )
         .ok();
+
+    // Nobody answered this one. Saying so in the route is what keeps the log honest about
+    // the rest: a row with no route at all means "we did not record it", so every path
+    // that runs a tool has to write its own, including the path where the answer was a
+    // rule the operator set earlier rather than a person at the machine now.
+    if let Some(id) = id {
+        let _ = ctx
+            .db
+            .set_action_route(id, consent::Approval::Rule.as_str());
+    }
 
     let outcome = tool.call(args, ctx);
     if let Some(id) = id {
@@ -781,6 +820,12 @@ pub fn catalog(db: &crate::llm::MemoryDb, registry: &Registry) -> Value {
         "tools": registry.schemas(),
         "always_allowed": consent::always_allowed(db),
         "proposal_ttl_minutes": consent::PROPOSAL_TTL_MINUTES,
+        /* Deliberately a key of its own and not a field on each schema. `schemas_json` is
+           what the catalogue is *costed* with against the context window, and the written
+           reasons are long -- folding them into a schema would quietly add kilobytes to a
+           figure several measurements depend on, while none of it would ever reach the
+           model. This half is for the operator. */
+        "classification": packet::PACKET,
     })
 }
 
@@ -910,6 +955,25 @@ mod tests {
                 because without one it answered "are you up to date?" out of its training
                 -- see tools/update.rs. */
                 "install_update",
+                /* It stops part of its own conversation from being sent, which is a change
+                to what the companion remembers and so belongs on this list. One of the two
+                entries that run without a card, and what buys that is not a judgement about
+                the model: `vault::archive` writes the messages word for word into a sealed
+                note attributed to `aurora` before any of them is set aside, the rows and the
+                `daily/` journal are untouched, and one undo puts them back. `pre_approved`
+                is conditional on that archive being writable and returns nothing when it is
+                not -- see tools/prune.rs. */
+                "prune_conversation",
+                /* The other write that does not wait for the operator. It is in this list
+                because it writes a file and the trace, undo record and Memories pane should
+                all treat it as the write it is; it does not stop at a card because
+                `Tool::pre_approved` answers yes, standing. Approving a companion's own
+                favourite colour is ceremony, not consent -- the same reasoning the
+                `remember that ...` shortcut already applies to the operator's own facts,
+                with the parties swapped. Narrow enough to be safe to stand: one line of
+                text, into one note it names itself, with no path to give it. See
+                tools/notes.rs. */
+                "remember_about_self",
                 "run_command",
                 /* It starts the model server, downloads the configured model or voice, or
                 clears the stale proposals -- every one of them a change to the machine, so
@@ -1068,6 +1132,29 @@ mod tests {
         let logged = db.recent_actions(1).unwrap();
         assert_eq!(logged[0].status, ActionStatus::Executed);
         assert_eq!(logged[0].approved_by.as_deref(), Some("always-allow"));
+    }
+
+    /// A press-only tool always has something to press. The mark is enforced in
+    /// `consent::approve`, and a pre-approved tool never reaches it -- so without this,
+    /// a tool carrying both marks ran with no press and no card, and the mark meant
+    /// nothing. `set_always_allowed` refuses the combination, so the row here is written
+    /// straight into the setting: an older database, or a hand edit, must not be a way
+    /// past it either.
+    #[test]
+    fn a_press_only_tool_is_proposed_even_when_the_always_allow_list_says_otherwise() {
+        let db = temp_db("run_press_only");
+        let ctx = ToolContext::new(&db);
+        let mut registry = Registry::new();
+        registry.register(probe("probe_writer", true)).unwrap();
+
+        db.set_setting("tool_always_allow", &json!(["probe_writer"]))
+            .unwrap();
+        db.set_setting("tool_press_only", &json!(["probe_writer"]))
+            .unwrap();
+
+        let reply = run(&registry, &ctx, "probe_writer", &json!({"path": "/tmp"})).unwrap();
+        assert!(reply.starts_with("PROPOSED"), "{reply}");
+        assert_eq!(consent::pending(&db, &registry).len(), 1);
     }
 
     /// The list is advice, not authority. A tool that refuses pre-approval is proposed
@@ -1268,7 +1355,8 @@ mod tests {
         assert!(first.starts_with("PROPOSED"), "{first}");
         let id = consent::pending(&db, &registry)[0].id;
 
-        let result = consent::approve(&registry, &ctx, id, "operator").unwrap();
+        let result =
+            consent::approve(&registry, &ctx, id, "operator", consent::Approval::Pressed).unwrap();
         assert!(result.starts_with("saw"), "{result}");
         assert!(consent::pending(&db, &registry).is_empty());
 
@@ -1330,7 +1418,8 @@ mod tests {
 
         // And through the approval path, which is the road an elevation takes.
         let id = consent::propose(&db, "read_file", &args, false, Some("elevation"), None).unwrap();
-        let err = consent::approve(registry, &ctx, id, "operator").unwrap_err();
+        let err = consent::approve(registry, &ctx, id, "operator", consent::Approval::Pressed)
+            .unwrap_err();
         assert!(err.contains("off limits"), "{err}");
     }
 

@@ -110,6 +110,47 @@ pub struct Run {
     /// different claims and only one of them is true here.
     #[serde(default)]
     pub noticed: bool,
+    /// Which time round this is for this piece of work, counting from one. A second round
+    /// exists only because a reviewer found something in the first.
+    #[serde(default)]
+    pub round: u32,
+    /// What the reviewer made of the work this run did, once it has been marked. `None`
+    /// means it was not marked -- no model earmarked, no checkpoint, nothing changed -- and
+    /// that is deliberately not the same value as a review that found nothing.
+    #[serde(default)]
+    pub marked: Option<Marked>,
+}
+
+/// A review, as the board keeps it.
+///
+/// The whole `code_review::Review` is not stored: fifty runs each holding a verdict per file
+/// is a log turning into an archive, which `MAX_RUNS` exists to prevent. What is kept is what
+/// the operator reads on the board and what the next round was told, both of which are
+/// claims about the past and stay true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marked {
+    /// Nothing found, and something was read. Never true of a review that read nothing --
+    /// see `code_review::Review::clean`.
+    pub clean: bool,
+    /// One line for the board: what was found, by which model.
+    pub says: String,
+    /// True when the work was sent back because of this. False with `clean` false means the
+    /// rounds ran out, or the loop is switched off.
+    pub sent_back: bool,
+}
+
+/// A piece of work a reviewer sent back, and what it is to be told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Again {
+    pub task: String,
+    /// Which round this will be, counting from one. The first run of a piece of work is 1.
+    pub round: u32,
+    /// What the reviewer found, as the worker will be given it.
+    pub say: String,
+    /// The checkpoint this piece of work is marked against, from the first round. Carried
+    /// because each run takes a checkpoint of its own and overwrites the task's -- see
+    /// `code_review::Review::since`.
+    pub since: String,
 }
 
 /// The queue and the log, as stored.
@@ -118,6 +159,12 @@ pub struct Board {
     /// Task ids waiting, in order. Never started on open; see the header.
     #[serde(default)]
     pub queue: Vec<String>,
+    /// Work a reviewer sent back, waiting for its next round. Taken before `queue`, because
+    /// it is the continuation of something already started rather than a new job -- finishing
+    /// one piece of work beats starting a fifth. Stored for the same reason the queue is: a
+    /// list of what is waiting is still true after a crash. Cleared by the same stop.
+    #[serde(default)]
+    pub again: Vec<Again>,
     #[serde(default)]
     pub runs: Vec<Run>,
 }
@@ -241,6 +288,13 @@ pub trait Crew: Send + Sync {
     /// task's kind and writes the exchange into the task's transcript -- the same path the
     /// button takes, which is the point: unattended is *when*, not *what*.
     fn work(&self, task: &str, prompt: &str) -> Result<i32, String>;
+    /// Marks what that job did, with the model in the Review seat. See `code_review`.
+    ///
+    /// On the trait beside `work` for the same reason `work` is: the loop can then be driven
+    /// in a test with a reviewer that answers to order, and the decision about what to do
+    /// with a verdict is tested without a model server anywhere near it.
+    fn review(&self, task: &str, since: Option<&str>)
+        -> Result<crate::code_review::Review, String>;
 }
 
 /// Reads something out of the lent database.
@@ -288,8 +342,12 @@ pub fn queue(db: &MemoryDb, tasks: &[String]) -> Result<Board, String> {
 /// start.
 pub fn clear_queue(db: &MemoryDb) -> Result<usize, String> {
     change(db, |_db, board| {
-        let dropped = board.queue.len();
+        // Work sent back for another round is work the operator is stopping too. It is in a
+        // different list only because it is taken first, and a stop that left it running
+        // would be a stop that did not stop.
+        let dropped = board.queue.len() + board.again.len();
         board.queue.clear();
+        board.again.clear();
         Ok(dropped)
     })
 }
@@ -310,17 +368,34 @@ pub fn drain(crew: &dyn Crew) -> usize {
         // `read` wants a `Default` to fall back on and there is no honest default here --
         // "nothing was taken" and "the board could not be read" are different answers -- so
         // the database is borrowed directly and what came of it is carried out.
-        let mut taken: Option<Result<(String, String, u64), ()>> = None;
+        type Job = (String, String, u64, u32, Option<String>);
+        let mut taken: Option<Result<Job, ()>> = None;
         let mut looked = false;
         crew.with_db(&mut |db| {
             looked = true;
             taken = change(db, |db, board| {
-                if board.queue.is_empty() {
+                // Work sent back comes before work not started: finishing one job beats
+                // beginning a fifth, and a review round left waiting behind four fresh jobs
+                // is a round the operator will read hours after the thing it is about.
+                let (id, round, sent_back, since) = if !board.again.is_empty() {
+                    let again = board.again.remove(0);
+                    (again.task, again.round, Some(again.say), Some(again.since))
+                } else if !board.queue.is_empty() {
+                    (board.queue.remove(0), 1, None, None)
+                } else {
                     return Ok(None);
-                }
-                let id = board.queue.remove(0);
+                };
                 let job = crate::code_tasks::resolve(db, Some(&id)).and_then(|task| {
-                    what_to_do(db, &task).map(|prompt| (task.title.clone(), prompt))
+                    what_to_do(db, &task).map(|brief| {
+                        // A second round starts from the brief and then says what was
+                        // found: the worker needs to know what it was asked for before it
+                        // is told what is wrong with what it did.
+                        let prompt = match &sent_back {
+                            Some(say) => format!("{brief}\n\n{say}"),
+                            None => brief,
+                        };
+                        (task.title.clone(), prompt)
+                    })
                 });
                 let started = now();
                 match job {
@@ -337,9 +412,11 @@ pub fn drain(crew: &dyn Crew) -> usize {
                             ended: None,
                             ended_at: None,
                             noticed: false,
+                            round,
+                            marked: None,
                         });
                         trim(board);
-                        Ok(Some(Ok((id, prompt, started))))
+                        Ok(Some(Ok((id, prompt, started, round, since))))
                     }
                     Err(why) => {
                         // Written down rather than dropped: a job that vanished between being
@@ -353,6 +430,8 @@ pub fn drain(crew: &dyn Crew) -> usize {
                             ended: Some(Ended::Failed { why }),
                             ended_at: Some(started),
                             noticed: false,
+                            round,
+                            marked: None,
                         });
                         trim(board);
                         Ok(Some(Err(())))
@@ -362,7 +441,7 @@ pub fn drain(crew: &dyn Crew) -> usize {
             .unwrap_or(None);
         });
 
-        let (id, prompt, started) = match taken {
+        let (id, prompt, started, round, since) = match taken {
             Some(Ok(job)) => job,
             Some(Err(())) => {
                 done += 1;
@@ -381,6 +460,24 @@ pub fn drain(crew: &dyn Crew) -> usize {
             Err(why) => Ended::Failed { why },
         };
 
+        // Marked only when the engine actually ran. A job that could not be started has
+        // changed nothing, so there is nothing to mark and a reviewer asked anyway would be
+        // marking the round before it.
+        let marked = match ended {
+            Ended::Worked { .. } => mark(crew, &id, round, since.as_deref()),
+            _ => None,
+        };
+        let send_back = marked
+            .as_ref()
+            .and_then(|(_, back)| back.clone())
+            .map(|(say, since)| Again {
+                task: id.clone(),
+                round: round + 1,
+                say,
+                since,
+            });
+        let marked = marked.map(|(marked, _)| marked);
+
         // Read again rather than reused: the operator may have queued or stopped more while
         // this ran, and only this run's own row is this loop's to write.
         crew.with_db(&mut |db| {
@@ -391,12 +488,78 @@ pub fn drain(crew: &dyn Crew) -> usize {
                     }) {
                         run.ended = Some(ended.clone());
                         run.ended_at = Some(now());
+                        run.marked = marked.clone();
+                    }
+                    // Queued inside the same change as the verdict that caused it, so a stop
+                    // between the two cannot leave a board that says "sent back" with nothing
+                    // coming. If the operator cleared the queue while this ran, `again` is
+                    // empty here and this adds the one round that was already decided -- which
+                    // is the same thing the queue does with a job taken before a stop.
+                    if let Some(again) = send_back.clone() {
+                        board.again.push(again);
                     }
                     Ok(())
                 });
         });
         done += 1;
     }
+}
+
+/// Marks one finished run, and says what the worker should be told if anything.
+///
+/// Returns `None` when the work was not marked at all -- no model earmarked for reviewing,
+/// no checkpoint to compare against, the reviewer unreachable. That is deliberately not the
+/// same value as a review that found nothing: a board that showed "nothing to fix" for a
+/// piece of work nobody looked at would be the one lie this whole feature exists to avoid.
+/// The reason is not thrown away; it goes on the run as a line that says it was not marked.
+fn mark(
+    crew: &dyn Crew,
+    task: &str,
+    round: u32,
+    since: Option<&str>,
+) -> Option<(Marked, Option<(String, String)>)> {
+    let rounds = read(crew, crate::code_review::rounds);
+    let review = match crew.review(task, since) {
+        Ok(review) => review,
+        Err(why) => {
+            return Some((
+                Marked {
+                    clean: false,
+                    says: format!("not marked: {why}"),
+                    sent_back: false,
+                },
+                None,
+            ))
+        }
+    };
+    // Rounds left, not rounds used: `round` is the one that just finished, so the next one
+    // is `round + 1` and it has to be within the operator's number. With rounds at zero the
+    // work is still marked and the verdict still shown -- knowing is useful even when
+    // nothing acts on it.
+    let may_go_again = round < rounds;
+    let back = if may_go_again {
+        review
+            .for_the_worker()
+            .map(|say| (say, review.since.clone()))
+    } else {
+        None
+    };
+    let mut says = review.line();
+    if !review.clean() && !review.gaps().is_empty() && back.is_none() {
+        says.push_str(if rounds == 0 {
+            " -- not sent back, rounds are off"
+        } else {
+            " -- not sent back, out of rounds"
+        });
+    }
+    Some((
+        Marked {
+            clean: review.clean(),
+            says,
+            sent_back: back.is_some(),
+        },
+        back,
+    ))
 }
 
 fn trim(board: &mut Board) {
@@ -453,6 +616,12 @@ mod tests {
         db: MemoryDb,
         asked: std::sync::Mutex<Vec<(String, String)>>,
         answer: std::sync::Mutex<Vec<Result<i32, String>>>,
+        /// What the reviewer says, one entry per marking, oldest first. Empty means nothing
+        /// is marked at all, which is every test written before there was a reviewer.
+        verdicts: std::sync::Mutex<Vec<Result<crate::code_review::Review, String>>>,
+        /// Which checkpoint each marking was asked to read against, in order. `None` is the
+        /// first round, which reads against the task's own.
+        marked_against: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl Crew for Stub {
@@ -472,6 +641,23 @@ mod tests {
                 answers.remove(0)
             }
         }
+
+        fn review(
+            &self,
+            _task: &str,
+            since: Option<&str>,
+        ) -> Result<crate::code_review::Review, String> {
+            self.marked_against
+                .lock()
+                .unwrap()
+                .push(since.map(str::to_string));
+            let mut verdicts = self.verdicts.lock().unwrap();
+            if verdicts.is_empty() {
+                Err("nothing is earmarked for reviewing a change".to_string())
+            } else {
+                verdicts.remove(0)
+            }
+        }
     }
 
     fn stub(name: &str) -> Stub {
@@ -487,6 +673,40 @@ mod tests {
             db: MemoryDb::open(dir.join("aether1_memory.db")).expect("temp db should open"),
             asked: std::sync::Mutex::new(Vec::new()),
             answer: std::sync::Mutex::new(Vec::new()),
+            verdicts: std::sync::Mutex::new(Vec::new()),
+            marked_against: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A review that found what is listed, in files named after the findings.
+    fn found(gaps: &[&str]) -> crate::code_review::Review {
+        crate::code_review::Review {
+            model: "a-reviewer".to_string(),
+            since: "refs/aether1/checkpoints/000000000001".to_string(),
+            done_when: "the tests pass".to_string(),
+            looked: gaps
+                .iter()
+                .enumerate()
+                .map(|(n, says)| crate::code_review::Look {
+                    file: format!("src/f{n}.rs"),
+                    saw: crate::code_review::Saw::Gap,
+                    says: (*says).to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A review that read something and found nothing.
+    fn found_nothing() -> crate::code_review::Review {
+        crate::code_review::Review {
+            model: "a-reviewer".to_string(),
+            since: "refs/aether1/checkpoints/000000000001".to_string(),
+            done_when: "the tests pass".to_string(),
+            looked: vec![crate::code_review::Look {
+                file: "src/a.rs".to_string(),
+                saw: crate::code_review::Saw::Nothing,
+                says: String::new(),
+            }],
         }
     }
 
@@ -503,6 +723,7 @@ mod tests {
     fn a_run_from_a_process_that_is_gone_is_not_a_run_that_is_going() {
         let board = Board {
             queue: Vec::new(),
+            again: Vec::new(),
             runs: vec![
                 Run {
                     task: "t1".into(),
@@ -512,6 +733,8 @@ mod tests {
                     ended: None,
                     ended_at: None,
                     noticed: false,
+                    round: 1,
+                    marked: None,
                 },
                 Run {
                     task: "t2".into(),
@@ -521,6 +744,8 @@ mod tests {
                     ended: None,
                     ended_at: None,
                     noticed: false,
+                    round: 1,
+                    marked: None,
                 },
                 Run {
                     task: "t3".into(),
@@ -530,6 +755,8 @@ mod tests {
                     ended: Some(Ended::Worked { status: 0 }),
                     ended_at: Some(700),
                     noticed: false,
+                    round: 1,
+                    marked: None,
                 },
             ],
         };
@@ -728,6 +955,245 @@ mod tests {
                 crate::code_tasks::delete(&crew.db, &id).unwrap();
             }
         }
+    }
+
+    /// The whole point of the loop: a gap found by the reviewer sends the work back, once,
+    /// and the worker is told what was found on top of what it was asked for.
+    #[test]
+    fn a_gap_sends_the_work_back_with_the_finding_on_it() {
+        let crew = stub("sent-back");
+        let task = job(&crew.db, "Resolve the SID", "Use the principal identity.");
+        *crew.verdicts.lock().unwrap() = vec![
+            Ok(found(&["the new branch never calls save()"])),
+            Ok(found_nothing()),
+        ];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        let asked = crew.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "the work went round twice and then stopped");
+        assert_eq!(
+            asked[0].1, "Use the principal identity.",
+            "the first round is the brief and nothing else"
+        );
+        assert!(
+            asked[1].1.starts_with("Use the principal identity."),
+            "the second round starts from what was asked for"
+        );
+        assert!(
+            asked[1].1.contains("never calls save()"),
+            "and carries what the reviewer found: {}",
+            asked[1].1
+        );
+
+        let runs = board(&crew.db).runs;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].round, 1);
+        assert_eq!(runs[1].round, 2, "the second run says which round it is");
+        let first = runs[0].marked.clone().expect("the first run was marked");
+        assert!(!first.clean);
+        assert!(first.sent_back);
+        assert!(first.says.contains("1 thing to fix"), "{}", first.says);
+        let second = runs[1]
+            .marked
+            .clone()
+            .expect("the second run was marked too");
+        assert!(second.clean);
+        assert!(!second.sent_back, "nothing was found, so nothing goes back");
+        assert!(board(&crew.db).again.is_empty());
+    }
+
+    /// Every round is marked against where the *job* started, not against what the last
+    /// round alone changed. Each engine run takes a checkpoint of its own and overwrites the
+    /// task's, so without this a second round would be judged on its own small edit and a
+    /// fix that left the real gap untouched would read as finished.
+    #[test]
+    fn later_rounds_are_marked_against_where_the_work_began() {
+        let crew = stub("since");
+        let task = job(&crew.db, "Two rounds", "Do it.");
+        *crew.verdicts.lock().unwrap() = vec![Ok(found(&["not yet"])), Ok(found_nothing())];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        let against = crew.marked_against.lock().unwrap().clone();
+        assert_eq!(against.len(), 2);
+        assert_eq!(
+            against[0], None,
+            "the first round reads the task's own checkpoint"
+        );
+        assert_eq!(
+            against[1].as_deref(),
+            Some("refs/aether1/checkpoints/000000000001"),
+            "and the second is told to read against where the first one started"
+        );
+    }
+
+    /// The bound. Titus does ten rounds on a hosted model; whatever the number is here, the
+    /// loop stops at it and says why rather than going quiet.
+    #[test]
+    fn the_rounds_run_out_and_the_board_says_so() {
+        let crew = stub("rounds-out");
+        crew.db
+            .set_setting(crate::code_review::ROUNDS_SETTING, &serde_json::json!(2))
+            .unwrap();
+        let task = job(&crew.db, "Never happy", "Do it.");
+        *crew.verdicts.lock().unwrap() = vec![
+            Ok(found(&["still wrong"])),
+            Ok(found(&["still wrong"])),
+            Ok(found(&["still wrong"])),
+            Ok(found(&["still wrong"])),
+        ];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        assert_eq!(
+            crew.asked.lock().unwrap().len(),
+            2,
+            "two rounds is two runs, not three"
+        );
+        let runs = board(&crew.db).runs;
+        let last = runs[1].marked.clone().expect("marked");
+        assert!(!last.sent_back);
+        assert!(last.says.contains("out of rounds"), "{}", last.says);
+        assert!(board(&crew.db).again.is_empty());
+    }
+
+    /// Zero rounds is a real setting and not the same as no reviewer: the work is still
+    /// marked, and the verdict is still on the board for the operator to read.
+    #[test]
+    fn with_rounds_off_the_work_is_still_marked() {
+        let crew = stub("rounds-off");
+        crew.db
+            .set_setting(crate::code_review::ROUNDS_SETTING, &serde_json::json!(0))
+            .unwrap();
+        let task = job(&crew.db, "Once only", "Do it.");
+        *crew.verdicts.lock().unwrap() = vec![Ok(found(&["a thing"]))];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        assert_eq!(crew.asked.lock().unwrap().len(), 1);
+        let marked = board(&crew.db).runs[0].marked.clone().expect("marked");
+        assert!(!marked.clean);
+        assert!(!marked.sent_back);
+        assert!(marked.says.contains("rounds are off"), "{}", marked.says);
+    }
+
+    /// A review that could not read anything must not read as a pass, and must not send the
+    /// work round again either -- there is nothing to act on. The abstain rule, as the loop
+    /// sees it.
+    #[test]
+    fn a_review_that_checked_nothing_neither_passes_nor_loops() {
+        let crew = stub("checked-nothing");
+        let task = job(&crew.db, "Too big", "Do it.");
+        *crew.verdicts.lock().unwrap() = vec![Ok(crate::code_review::Review {
+            model: "a-reviewer".to_string(),
+            since: "refs/aether1/checkpoints/000000000001".to_string(),
+            done_when: "the tests pass".to_string(),
+            looked: vec![crate::code_review::Look {
+                file: "src/huge.rs".to_string(),
+                saw: crate::code_review::Saw::NotChecked,
+                says: "too big to look at in one question".to_string(),
+            }],
+        })];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        assert_eq!(crew.asked.lock().unwrap().len(), 1);
+        let marked = board(&crew.db).runs[0].marked.clone().expect("marked");
+        assert!(!marked.clean, "nothing read is not a pass");
+        assert!(!marked.sent_back, "and there is nothing to send back");
+        assert!(
+            marked.says.contains("nothing could be checked"),
+            "{}",
+            marked.says
+        );
+    }
+
+    /// With no reviewer the loop behaves exactly as it did before this existed, and says on
+    /// the board that the work was not marked -- rather than leaving a blank that reads like
+    /// a pass.
+    #[test]
+    fn with_nothing_earmarked_the_run_says_it_was_not_marked() {
+        let crew = stub("unmarked");
+        let task = job(&crew.db, "Unmarked", "Do it.");
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        assert_eq!(crew.asked.lock().unwrap().len(), 1);
+        let marked = board(&crew.db).runs[0]
+            .marked
+            .clone()
+            .expect("a line about it");
+        assert!(!marked.clean);
+        assert!(!marked.sent_back);
+        assert!(marked.says.starts_with("not marked:"), "{}", marked.says);
+    }
+
+    /// A job that could not even start has changed nothing, so there is nothing to mark --
+    /// and asking a reviewer anyway would have it marking the round before it.
+    #[test]
+    fn work_that_never_ran_is_not_marked() {
+        let crew = stub("never-ran");
+        let task = job(&crew.db, "Fails", "Do it.");
+        *crew.answer.lock().unwrap() = vec![Err("no engine".to_string())];
+        *crew.verdicts.lock().unwrap() = vec![Ok(found(&["should never be asked"]))];
+        queue(&crew.db, std::slice::from_ref(&task)).unwrap();
+        drain(&crew);
+
+        let runs = board(&crew.db).runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].marked, None);
+        assert_eq!(
+            crew.verdicts.lock().unwrap().len(),
+            1,
+            "the reviewer was never asked"
+        );
+    }
+
+    /// Stopping stops both lists. Work sent back for another round is work the operator is
+    /// stopping too; it is in a list of its own only because it is taken first.
+    #[test]
+    fn stopping_clears_the_work_that_was_sent_back() {
+        let crew = stub("stop-again");
+        let task = job(&crew.db, "Sent back", "Do it.");
+        change(&crew.db, |_db, board| {
+            board.again.push(Again {
+                task: task.clone(),
+                round: 2,
+                say: "fix this".to_string(),
+                since: "refs/aether1/checkpoints/000000000001".to_string(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(clear_queue(&crew.db).unwrap(), 1);
+        assert!(board(&crew.db).again.is_empty());
+        drain(&crew);
+        assert!(crew.asked.lock().unwrap().is_empty());
+    }
+
+    /// Work sent back is picked up before work that has not started: finishing one job beats
+    /// beginning a fifth.
+    #[test]
+    fn a_second_round_is_taken_before_a_fresh_job() {
+        let crew = stub("order");
+        let waiting = job(&crew.db, "Fresh", "Start me.");
+        let going = job(&crew.db, "Half done", "Finish me.");
+        queue(&crew.db, std::slice::from_ref(&waiting)).unwrap();
+        change(&crew.db, |_db, board| {
+            board.again.push(Again {
+                task: going.clone(),
+                round: 2,
+                say: "fix this".to_string(),
+                since: "refs/aether1/checkpoints/000000000001".to_string(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        drain(&crew);
+        let asked = crew.asked.lock().unwrap().clone();
+        assert_eq!(asked[0].0, going, "the round in flight goes first");
+        assert_eq!(asked[1].0, waiting);
     }
 
     /// The log is a log. Fifty runs is what the panel can be read in; the journal holds

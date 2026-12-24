@@ -684,6 +684,133 @@ pub fn latest(root: &Path) -> Result<Option<Checkpoint>, String> {
     Ok(list(root)?.into_iter().next())
 }
 
+/// Which files have changed since a checkpoint, by path, relative to the workspace root.
+///
+/// Read out of `preview`, which answers the same question in gix: a path the checkpoint held
+/// whose content now hashes to something else is `changed_files`, and a path on disk the
+/// checkpoint never held is `leave_alone`. A reviewer needs both -- a job whose whole output
+/// is a new file would otherwise be read as having done nothing at all -- so this is their
+/// union, sorted.
+///
+/// **Not `git diff --name-only`, deliberately.** Checkpoints are taken with no git binary
+/// present, so a review that shelled out to one would be the single part of the loop that
+/// stopped working on exactly the machines the port was for.
+pub fn changed_files(root: &Path, reference: &str) -> Result<Vec<String>, String> {
+    let looked = preview(root, Some(reference))?;
+    let mut files = looked.changed_files;
+    files.extend(looked.leave_alone);
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// What changed in one file since a checkpoint, as a unified diff.
+///
+/// Also in gix, for the reason above. The checkpoint's copy comes out of its tree and the
+/// working tree's copy off disk; a file the checkpoint did not hold is diffed against
+/// nothing, which is how a new file reads as all additions rather than as no change at all.
+/// A path that has not changed produces an empty string, which is the honest answer about it.
+///
+/// Binary content is not diffed. A reviewer cannot read it and a model shown a blob of bytes
+/// will say something about them anyway, so it is named as a change with no text instead.
+pub fn diff_of(root: &Path, reference: &str, path: &str) -> Result<String, String> {
+    use gix::diff::blob::{
+        sources, unified_diff::ContextSize, Algorithm, Diff, InternedInput, UnifiedDiff,
+    };
+
+    let target = selected(root, Some(reference))?;
+    let repo = open(root)?;
+    let held = held_by(&repo, &target.reference)?;
+
+    let before = match held.iter().find(|(held_path, _)| held_path == path) {
+        Some((_, oid)) => {
+            let object = repo
+                .find_object(*oid)
+                .map_err(|e| format!("{path} cannot be read out of the checkpoint: {e}"))?;
+            object.data.clone()
+        }
+        None => Vec::new(),
+    };
+    let whole = root.join(path);
+    let after = if whole.is_file() {
+        std::fs::read(&whole).map_err(|e| format!("{path} cannot be read: {e}"))?
+    } else {
+        Vec::new()
+    };
+    if before == after {
+        return Ok(String::new());
+    }
+    if before.contains(&0) || after.contains(&0) {
+        return Ok(format!("{path}: binary, so there is no diff to read\n"));
+    }
+
+    let before = String::from_utf8_lossy(&before).into_owned();
+    let after = String::from_utf8_lossy(&after).into_owned();
+    let input = InternedInput::new(sources::lines(&before), sources::lines(&after));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    let body = UnifiedDiff::new(&diff, &input, Hunks::default(), ContextSize::symmetrical(3))
+        .consume()
+        .map_err(|e| format!("the change to {path} cannot be read: {e}"))?;
+    Ok(format!("--- a/{path}\n+++ b/{path}\n{body}"))
+}
+
+/// Writes the hunks of a diff out in the shape `git diff` writes them.
+///
+/// gix hands over each hunk as its header and its lines, and leaves the formatting to the
+/// caller. The format is the one every model has read a million of, which is the whole reason
+/// for matching it rather than inventing something tidier.
+#[derive(Default)]
+struct Hunks {
+    out: String,
+}
+
+impl gix::diff::blob::unified_diff::ConsumeHunk for Hunks {
+    type Out = String;
+
+    fn consume_hunk(
+        &mut self,
+        header: gix::diff::blob::unified_diff::HunkHeader,
+        lines: &[(gix::diff::blob::unified_diff::DiffLineKind, &[u8])],
+    ) -> std::io::Result<()> {
+        use gix::diff::blob::unified_diff::DiffLineKind;
+        use std::fmt::Write;
+
+        // Written the way git writes it, down to the two places it leaves a number out: a
+        // side of one line is its start alone, and a side of no lines starts at 0 because
+        // there is no line there to start at. A reviewer reads this format from memory, so
+        // the nearer it is to the one it has read a million of, the less of the question is
+        // spent on the notation.
+        let side = |start: u32, len: u32| match len {
+            0 => "0,0".to_string(),
+            1 => start.to_string(),
+            _ => format!("{start},{len}"),
+        };
+        let _ = writeln!(
+            self.out,
+            "@@ -{} +{} @@",
+            side(header.before_hunk_start, header.before_hunk_len),
+            side(header.after_hunk_start, header.after_hunk_len)
+        );
+        for (kind, line) in lines {
+            self.out.push(match kind {
+                DiffLineKind::Context => ' ',
+                DiffLineKind::Add => '+',
+                DiffLineKind::Remove => '-',
+            });
+            self.out.push_str(&String::from_utf8_lossy(line));
+            if !line.ends_with(b"\n") {
+                self.out.push('\n');
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {
+        self.out
+    }
+}
+
 /// Puts the working tree back to a checkpoint, additively: everything the checkpoint held is
 /// written back, and anything created since is left where it is and named in the report.
 ///
@@ -751,6 +878,97 @@ mod tests {
         git(&dir, &["add", "-A"], None).unwrap();
         git(&dir, &["commit", "-qm", "first"], None).unwrap();
         dir
+    }
+
+    /// What a reviewer is handed has to include a file that did not exist before. A job whose
+    /// whole output is a new file is the ordinary case for this harness, and if the list came
+    /// only from what the checkpoint held, that job would read as having changed nothing.
+    #[test]
+    fn what_changed_covers_an_edit_and_a_file_that_is_new() {
+        let dir = repo("changed");
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+
+        std::fs::write(dir.join("kept.txt"), "edited\n").unwrap();
+        std::fs::write(dir.join("fresh.txt"), "brand new\n").unwrap();
+        let changed = changed_files(&dir, &made.reference).expect("the change can be read");
+
+        assert_eq!(
+            changed,
+            vec!["fresh.txt".to_string(), "kept.txt".to_string()],
+            "an edited file and an untracked new one both have to be reviewable"
+        );
+    }
+
+    /// The diff is read in gix, not from a `git` binary -- `take` already works without one,
+    /// and a review that shelled out would be the one part of the loop that stopped working
+    /// on exactly the machines the port was for. So the shape has to be checked here.
+    #[test]
+    fn the_diff_of_one_file_reads_as_a_unified_diff() {
+        let dir = repo("diff");
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+
+        std::fs::write(dir.join("kept.txt"), "edited\n").unwrap();
+        let diff = diff_of(&dir, &made.reference, "kept.txt").expect("the diff can be read");
+
+        assert!(
+            diff.starts_with("--- a/kept.txt\n+++ b/kept.txt\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("@@ -1 +1 @@"),
+            "the hunk header is written the way git writes it: {diff}"
+        );
+        assert!(diff.contains("-original\n"), "{diff}");
+        assert!(diff.contains("+edited\n"), "{diff}");
+    }
+
+    /// A file the checkpoint never held is diffed against nothing, so it reads as all
+    /// additions. A file nothing touched gives an empty string rather than an error, because
+    /// "it did not change" is the honest answer about it and not a failure to look.
+    #[test]
+    fn a_new_file_is_all_additions_and_an_untouched_one_is_empty() {
+        let dir = repo("newfile");
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+
+        std::fs::write(dir.join("fresh.txt"), "first line\nsecond line\n").unwrap();
+        let added = diff_of(&dir, &made.reference, "fresh.txt").expect("a new file has a diff");
+        assert!(
+            added.contains("@@ -0,0 +1,2 @@"),
+            "a side with no lines starts at 0, as git writes it: {added}"
+        );
+        assert!(added.contains("+first line\n"), "{added}");
+        assert!(added.contains("+second line\n"), "{added}");
+        assert!(
+            !added.lines().skip(2).any(|line| line.starts_with('-')),
+            "nothing was removed, past the `--- a/` header: {added}"
+        );
+
+        let quiet = diff_of(&dir, &made.reference, "kept.txt").expect("an untouched file is fine");
+        assert_eq!(
+            quiet, "",
+            "an untouched file has no diff, and that is not an error"
+        );
+    }
+
+    /// A model shown a blob of bytes will say something about them anyway, so binary content
+    /// is named as a change with no text rather than decoded into nonsense.
+    #[test]
+    fn binary_content_is_named_rather_than_diffed() {
+        let dir = repo("binary");
+        let made = take(&dir, "test")
+            .unwrap()
+            .expect("a repo gets a checkpoint");
+
+        std::fs::write(dir.join("blob.bin"), [0x00, 0x01, 0x02, 0x00]).unwrap();
+        let said = diff_of(&dir, &made.reference, "blob.bin").expect("binary is not an error");
+
+        assert_eq!(said, "blob.bin: binary, so there is no diff to read\n");
     }
 
     /// A checkpoint is Aurora1's commit and carries Aurora1's name, whatever the operator
