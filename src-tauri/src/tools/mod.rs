@@ -26,6 +26,7 @@ pub(crate) mod fs_guard;
 pub mod mutating;
 mod notes;
 pub mod packet;
+pub mod project;
 pub mod protocol;
 pub mod prune;
 pub mod reader;
@@ -384,6 +385,11 @@ pub fn registry() -> &'static Registry {
             // The catalogue of other people's tools, found the same way and for the same
             // reason: nothing about a connector is in the prompt until the model asks.
             Box::new(connectors::FindConnector),
+            /* And the coding project's own memory, found the same way again. One tool with
+            an optional name rather than the panel's two, because this catalogue is already a
+            quarter of a 16k window before a word of conversation and a second verb does not
+            earn that. `Root::ProjectVault` is the other half of it -- see `tools::project`. */
+            Box::new(project::ProjectNotes),
             // Looks over the vault and says what wants attention. Reads only: it
             // reports what to propose, and `archive_note` is what acts.
             Box::new(crate::vault::curator::ReviewMemory),

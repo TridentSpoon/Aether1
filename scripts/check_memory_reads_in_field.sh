@@ -38,6 +38,20 @@
 # the documented failure three sessions in a row produced with `search_web`, and it is worse
 # for memory, because the invented answer is about the operator's own life.
 #
+#   * `project_notes` is the seventh, and was added with this line rather than after being
+#     found: the coding project's own notes and the record of what was said while it was
+#     worked on were readable by the coding model alone, so the companion could not read a
+#     conversation she was half of. Trident, 2026-12-24: "it should automatically be able to
+#     use the folder the project it is working on is in."
+#
+# And note what this guard still cannot see, which #353 found the hard way: being in a field
+# is one gate and `tools::domain::within_roots` is the other. `find_skill` was put in all
+# three constants and still pointed at files nothing could open, because no `Root` covered
+# the skills directory. The matching assertion for a tool that returns paths lives in
+# `tools::domain`'s tests -- `every_persona_can_read_the_skills_it_is_told_to_find` and
+# `every_persona_can_read_the_project_notes_it_is_told_to_find`. A name added here that
+# returns paths wants one there too.
+#
 # Reading the operator's notes is not a privilege. These tools only ever return note names
 # and one-line descriptions; `read_file` is already in the two file-reading fields, and
 # every tool that *writes* a note goes through consent and is deliberately not listed here.
@@ -51,7 +65,10 @@ PERSONA="src-tauri/src/llm/persona.rs"
 # thing it finds invisible rather than merely slower to reach.
 # `review_memory` is here because it is a read of the same notes, one level up: it reports
 # what is wrong with them rather than what they say.
-MEMORY_READS=(search_memory find_memory related_notes review_memory find_connector find_skill)
+# `project_notes` is the same shape one level out: a project's notes rather than the
+# operator's, and the only way to learn that either the notes or the conversation records
+# exist.
+MEMORY_READS=(search_memory find_memory related_notes review_memory find_connector find_skill project_notes)
 
 status=0
 compared=0
