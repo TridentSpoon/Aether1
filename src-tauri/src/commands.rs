@@ -3232,6 +3232,9 @@ pub fn code_run_approved(
     if let Some(refusal) = desktop_opener_refusal(&argv) {
         return Err(refusal);
     }
+    if let Some(refusal) = interactive_editor_refusal(engine.db(), &argv) {
+        return Err(refusal);
+    }
     if first == "gh" {
         if remember_similar {
             return Err("GitHub changes are always approved one at a time.".to_string());
@@ -3425,6 +3428,57 @@ fn desktop_opener_refusal(argv: &[String]) -> Option<String> {
          with no desktop to open one on. Use To terminal for it: it types the line in the same \
          folder, and your Return key opens it.",
         argv[0]
+    ))
+}
+
+/// Editors that take over the terminal and wait for a person to type into them.
+///
+/// Boxed with no stdin, every one of these either sits there until the timeout or dies with
+/// something that reads like a fault in the file. Neither is the answer to "change this
+/// file", and both are what the operator gets today when a model's plan ends in `nano
+/// game.js` -- which is what qwen2.5-coder:14b offered on 2026-12-25, with Edit switched on
+/// and a tool sitting right there that would have done it.
+const INTERACTIVE_EDITORS: &[&str] = &[
+    "nano",
+    "pico",
+    "vi",
+    "vim",
+    "nvim",
+    "emacs",
+    "emacsclient",
+    "ed",
+    "micro",
+    "joe",
+    "mcedit",
+    "helix",
+    "hx",
+    "kak",
+    "ne",
+    "jed",
+    "tilde",
+];
+
+/// Why a command that opens an editor cannot run here, and what to do instead.
+///
+/// The second half is the whole point, and it depends on the Edit grant, because "ask
+/// Aurora1 to change it" is not advice you can take with Edit off -- that is the fault #395
+/// fixed one row lower down, and repeating it here would be repeating it.
+fn interactive_editor_refusal(db: &crate::llm::MemoryDb, argv: &[String]) -> Option<String> {
+    let program = argv.first()?;
+    if !INTERACTIVE_EDITORS.contains(&program.as_str()) {
+        return None;
+    }
+    let file = argv.get(1).map(String::as_str).unwrap_or("the file");
+    let instead = if crate::code_perms::granted(db, crate::code_perms::Grant::Edit) {
+        format!("Ask Aurora1 to change {file} instead -- she can, Edit is on.")
+    } else {
+        "Press \"Let it change files\" above and ask her to change it instead, or use To \
+         terminal to open the editor yourself."
+            .to_string()
+    };
+    Some(format!(
+        "`{program}` waits for somebody to type into it, and commands Aurora1 runs are boxed \
+         with no keyboard attached, so it would sit there until it was killed. {instead}"
     ))
 }
 
@@ -5736,6 +5790,36 @@ mod tests {
         assert!(desktop_opener_refusal(&words("gio list .")).is_none());
         assert!(desktop_opener_refusal(&words("python3 -m http.server")).is_none());
         assert!(desktop_opener_refusal(&words("mkdir site")).is_none());
+    }
+
+    /// From the 2026-12-25 transcript: the model's plan ended in `nano game.js`, the
+    /// operator pressed Run with Aurora1, and a boxed editor with no keyboard is a wait
+    /// until the timeout. The decision under test is not that it is refused -- it is which
+    /// sentence follows, because "ask Aurora1 instead" is advice you cannot take with Edit
+    /// off, and offering it there is the fault one row lower that #395 also fixes.
+    #[test]
+    fn an_editor_is_refused_and_the_way_out_depends_on_the_edit_grant() {
+        let words = |line: &str| split_approved_command(line).unwrap();
+        let home = std::env::temp_dir().join(format!("aether1_editor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let db = crate::llm::MemoryDb::open(home.join("db.sqlite")).unwrap();
+
+        crate::code_perms::set(&db, crate::code_perms::Grant::Edit, false).unwrap();
+        let off = interactive_editor_refusal(&db, &words("nano game.js")).unwrap();
+        assert!(off.contains("Let it change files"), "{off}");
+
+        crate::code_perms::set(&db, crate::code_perms::Grant::Edit, true).unwrap();
+        let on = interactive_editor_refusal(&db, &words("nano game.js")).unwrap();
+        assert!(on.contains("Edit is on"), "{on}");
+        assert!(on.contains("game.js"), "{on}");
+
+        assert!(interactive_editor_refusal(&db, &words("vim src/main.rs")).is_some());
+        // Not every program with an editor's reputation: these are builds and tests, which
+        // are the whole point of the button.
+        assert!(interactive_editor_refusal(&db, &words("cargo test")).is_none());
+        assert!(interactive_editor_refusal(&db, &words("node index.js")).is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

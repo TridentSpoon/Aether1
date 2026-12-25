@@ -138,6 +138,19 @@ pub struct CodeReply {
 /// mid-sentence produces a reply with nothing to press. Saying how to format it is cheaper
 /// and more reliable than a parser clever enough not to need it.
 pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
+    /* How to make a file that a step needs, which is not the same sentence with Edit on and
+    with Edit off -- and saying the off version with Edit on is how the operator spends an
+    evening being handed code to paste by a model that could have written it. Until #395
+    this read "write it first, or show its whole contents and say where to save it" in both
+    states, so the prompt offered the paste as an equal option three paragraphs above the
+    section telling the model to call create_file. On a 14B the easier branch wins. */
+    let how_to_make_it = if crate::code_perms::granted(db, crate::code_perms::Grant::Edit) {
+        "Write it yourself with create_file or edit_file, in this turn, before the block \
+         that uses it. Do not paste a file's contents for the operator to save by hand: you \
+         can write it, so write it."
+    } else {
+        "Write it first, or show its whole contents and say where to save it."
+    };
     let base = format!(
         "You are the coding assistant inside AETHER1, a companion HUD running on {os}. You \
          are {model}, running locally on this machine. The person you are talking to is the \
@@ -170,8 +183,8 @@ pub fn system_prompt(db: &MemoryDb, os: &str, model: &str) -> String {
          project folder are simpler than cd. Commands Aurora1 runs have no desktop, so a line \
          that opens a page or an app, like xdg-open index.html, works only with To terminal.\n\n\
          A command can only use a file that exists. Before you suggest a line that opens, \
-         runs or builds a file, make sure it is there: write it first, or show its whole \
-         contents and say where to save it. Never suggest opening a file nobody has written.\n\n\
+         runs or builds a file, make sure it is there. {how_to_make_it} Never suggest \
+         opening a file nobody has written.\n\n\
          When the next step is something to run, put it in a fenced block tagged `bash`, \
          one command per line, with no prompt marker and no line continuations. Each line \
          becomes a button that types that command into the operator's terminal, so a line \
