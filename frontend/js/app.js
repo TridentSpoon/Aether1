@@ -6333,7 +6333,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? ' That folder is not there yet, so run the line above that makes it first.'
                 : '';
             const missing = Array.isArray(place.missing) && place.missing.length
-                ? ` ${codeMissingWords(place.missing, place.folder)}`
+                ? ` ${codeMissingWords(place.missing, place.folder, place.can_edit)}`
                 : '';
             explain.textContent = `This runs the exact command above in ${place.folder}, inside the sandbox. To terminal uses the same folder.${notYet}${missing} Allow once, or remember this build/test command class for this project.`;
         });
@@ -6350,11 +6350,20 @@ document.addEventListener('DOMContentLoaded', () => {
         return wrapper;
     }
 
-    function codeMissingWords(missing, folder) {
+    /* Says which file the step needs and what to do about it -- and the second half depends
+       on whether Aurora1 may write files at all. With Edit off she cannot, and telling the
+       operator to ask her for it is the panel sending them at the one thing it has switched
+       off. On 2026-12-24 that is what it did: this note read "Ask Aurora1 to write it before
+       this step" under three answers running while Edit sat at its default of off, and the
+       operator asked three times. Now it names the button instead. */
+    function codeMissingWords(missing, folder, canEdit = true) {
         const names = missing.join(', ');
-        return missing.length === 1
-            ? `${names} is not in ${folder}. Ask Aurora1 to write it before this step.`
-            : `${names} are not in ${folder}. Ask Aurora1 to write them before this step.`;
+        const one = missing.length === 1;
+        const where = one ? `${names} is not in ${folder}.` : `${names} are not in ${folder}.`;
+        if (canEdit === false) {
+            return `${where} Aurora1 cannot write ${one ? 'it' : 'them'} yet: press "Let it change files" above to turn Edit on, then ask her for ${one ? 'it' : 'them'}.`;
+        }
+        return `${where} Ask Aurora1 to write ${one ? 'it' : 'them'} before this step.`;
     }
 
     /* One line under a row, replaced rather than stacked. */
@@ -6383,7 +6392,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         if (place.exists && Array.isArray(place.missing) && place.missing.length) {
-            showCodeRowNote(wrapper, codeMissingWords(place.missing, place.folder), true);
+            showCodeRowNote(wrapper, codeMissingWords(place.missing, place.folder, place.can_edit), true);
             return;
         }
         showCodeRowNote(wrapper, '', false);

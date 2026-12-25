@@ -356,6 +356,35 @@ pub fn resolve_readable(path: &str) -> Result<PathBuf, String> {
 /// the file itself may not exist yet, and a resolver that required it to exist could not
 /// create anything.
 pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
+    writable(path, Want::File)
+}
+
+/// Resolves `path` for writing *into*, as a working directory, or explains why it can't be.
+///
+/// Every rule `resolve_writable` applies applies here -- denied names, the fenced vault or
+/// the home directory, a symlink resolved before containment is judged. The one difference
+/// is the last question, and it is the mirror image: a file write refuses a path that is a
+/// directory, and a working directory refuses a path that is not one.
+///
+/// It exists because the two were one function and the file's answer was being used for
+/// both. `code_workspace::run` resolved the folder a command runs in with the file
+/// resolver, so every `cwd` was refused with "X is a directory" -- which is true, and was
+/// the whole point. Driven on 2026-12-25: with the project folder set to the folder that
+/// *holds* a project, every "Run with Aurora1" under a `cd` failed, and that is every
+/// command such an operator can run.
+pub fn resolve_writable_dir(path: &str) -> Result<PathBuf, String> {
+    writable(path, Want::Dir)
+}
+
+/// Which of the two a caller means. Two states that look alike and mean different things,
+/// kept apart rather than collapsed -- see the house rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    File,
+    Dir,
+}
+
+fn writable(path: &str, want: Want) -> Result<PathBuf, String> {
     let expanded = paths::expand_home(path);
 
     let Some(parent) = expanded.parent() else {
@@ -426,14 +455,22 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
                 target.display()
             ));
         }
-        return Ok(target);
+        return judged(target, want);
     }
 
-    if resolved.is_dir() {
-        return Err(format!("{} is a directory", resolved.display()));
-    }
+    judged(resolved, want)
+}
 
-    Ok(resolved)
+/// The last question, asked the same way on both paths through `writable`: a link that was
+/// followed and a plain path. Shared because a check written twice is a check that drifts.
+fn judged(resolved: PathBuf, want: Want) -> Result<PathBuf, String> {
+    match want {
+        Want::File if resolved.is_dir() => Err(format!("{} is a directory", resolved.display())),
+        Want::Dir if !resolved.is_dir() => {
+            Err(format!("{} is not a directory", resolved.display()))
+        }
+        _ => Ok(resolved),
+    }
 }
 
 /// One lock for every test that swaps HOME or USERPROFILE out from under the process.
@@ -635,6 +672,31 @@ mod tests {
             std::os::unix::fs::symlink("/etc", &link_dir).unwrap();
             let err = resolve_writable(link_dir.join("newfile").to_str().unwrap()).unwrap_err();
             assert!(err.contains("only writes inside"), "{err}");
+        });
+    }
+
+    /// The two questions kept apart. A file write refuses a folder and a working directory
+    /// refuses a file, and the denied-name rule still answers both -- the containment did
+    /// not get a second, laxer door when the folder question got its own.
+    #[test]
+    fn a_folder_is_writable_to_run_in_and_not_to_write_to() {
+        with_home(|home| {
+            let dir = home.join("project");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("main.rs");
+            std::fs::write(&file, "fn main() {}").unwrap();
+
+            assert!(resolve_writable_dir(dir.to_str().unwrap()).is_ok());
+            let err = resolve_writable(dir.to_str().unwrap()).unwrap_err();
+            assert!(err.contains("is a directory"), "{err}");
+
+            assert!(resolve_writable(file.to_str().unwrap()).is_ok());
+            let err = resolve_writable_dir(file.to_str().unwrap()).unwrap_err();
+            assert!(err.contains("is not a directory"), "{err}");
+
+            std::fs::create_dir_all(home.join(".ssh")).unwrap();
+            let err = resolve_writable_dir(home.join(".ssh").to_str().unwrap()).unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
         });
     }
 

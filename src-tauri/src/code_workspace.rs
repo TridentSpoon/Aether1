@@ -274,6 +274,55 @@ pub fn resolve(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Resolves a folder a command will run in, or says why it is out of bounds.
+///
+/// The sibling of `resolve`, and deliberately not `resolve` itself. `resolve` answers "may
+/// I write this file", and its last question -- asked for it by `fs_guard` -- is "and it is
+/// not a directory, is it". A working directory is a directory, so putting one through
+/// `resolve` refuses it every single time, with the true and useless words "X is a
+/// directory".
+///
+/// That is what `run` did until #395. The operator's project folder was the folder that
+/// *holds* their projects, so every command they ran sat under a `cd` into one of them, and
+/// every one was refused. Driven 2026-12-25 against the real binary: `/…/Projects/Pongle is
+/// a directory`, the same sentence they had on screen.
+///
+/// A folder a command runs in must already exist -- there is nothing to create here, and a
+/// `cd` into a folder that is not there is a mistake in the plan, not a folder to make -- so
+/// this canonicalizes the whole path rather than its parent.
+pub fn resolve_dir(db: &MemoryDb, path: &str) -> Result<PathBuf, String> {
+    let root = root(db)?;
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("path is required".to_string());
+    }
+    let expanded = crate::paths::expand_home(raw);
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        root.join(expanded)
+    };
+    // The whole path, so a symlinked folder is resolved to where it really points before
+    // containment is decided -- the same hole `resolve` closes by canonicalizing a parent.
+    let resolved = joined
+        .canonicalize()
+        .map_err(|e| format!("cannot open the folder {}: {e}", joined.display()))?;
+    if !resolved.is_dir() {
+        return Err(format!("{} is not a folder", resolved.display()));
+    }
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "{} is outside the project folder ({}), and a command may only run inside it",
+            resolved.display(),
+            root.display()
+        ));
+    }
+    // And the companion's own guard on top, as `resolve` does: the denied names and the
+    // home-directory rule are answered in one place for the whole program.
+    crate::tools::fs_guard::resolve_writable_dir(&resolved.to_string_lossy())?;
+    Ok(resolved)
+}
+
 /// The deepest folder on `path` that exists, canonicalized, and the names of the folders
 /// below it that do not exist yet, top first.
 ///
@@ -608,13 +657,8 @@ fn run_inner(db: &MemoryDb, args: &Value, approved_once: bool) -> Result<String,
     };
     let cwd = match args.get("cwd").and_then(Value::as_str) {
         None | Some("") => root.clone(),
-        Some(sub) => {
-            let dir = resolve(db, sub)?;
-            if !dir.is_dir() {
-                return Err(format!("{} is not a directory", dir.display()));
-            }
-            dir
-        }
+        // `resolve_dir`, never `resolve`: see its doc comment for the fault that was.
+        Some(sub) => resolve_dir(db, sub)?,
     };
 
     let timeout = match args.get("timeout_secs").and_then(Value::as_u64) {
@@ -896,6 +940,36 @@ pub(crate) mod tests {
             None => std::env::remove_var("HOME"),
         }
         out
+    }
+
+    /// The fault that cost an operator an evening on 2026-12-25: their project folder was
+    /// the folder that *holds* their projects, so every command sat under a `cd` into one,
+    /// and every one was refused with "X is a directory" -- `resolve`'s answer to a question
+    /// about a file, asked about a folder. The decision under test is that the two questions
+    /// have two answers, and that each still refuses what the other allows.
+    #[test]
+    fn a_folder_resolves_for_running_in_and_a_file_does_not() {
+        let (db, project, home) = workspace("resolvedir");
+        with_home(&home, || {
+            let dir = resolve_dir(&db, "src").expect("a folder a command runs in");
+            assert_eq!(dir, project.join("src"));
+
+            // The old path, still refusing a folder, because a file write must.
+            let err = resolve(&db, "src").unwrap_err();
+            assert!(err.contains("is a directory"), "{err}");
+
+            // And the mirror image: a file is not somewhere to run.
+            std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+            let err = resolve_dir(&db, "src/main.rs").unwrap_err();
+            assert!(
+                err.contains("not a folder") || err.contains("not a directory"),
+                "{err}"
+            );
+
+            // Containment is unchanged by the new door.
+            let err = resolve_dir(&db, "..").unwrap_err();
+            assert!(err.contains("outside the project folder"), "{err}");
+        });
     }
 
     #[test]

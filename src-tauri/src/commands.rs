@@ -2461,10 +2461,14 @@ fn answer_from_results(
     let cited = tools::sources::cited_in(&reply);
     tools::sources::taken();
     let agent_name = engine.agent_name();
+    /* Stripped before storing, like the ordinary answer path above. Missed in the first cut
+    and found by `check_traces_not_stored.sh` the day it was written: an answer the companion
+    gave after an approved action carries the audit's verdict and every trace line of that
+    turn, and stored with them it comes back next turn as the model's own words. */
     engine.add_message(
         session_id,
         &agent_name.to_lowercase(),
-        &tools::sources::for_storage(&reply, &cited),
+        &tools::sources::for_storage(&tools::protocol::without_trace_lines(&reply), &cited),
     );
 
     Ok(serde_json::json!({
@@ -3228,6 +3232,9 @@ pub fn code_run_approved(
     if let Some(refusal) = desktop_opener_refusal(&argv) {
         return Err(refusal);
     }
+    if let Some(refusal) = interactive_editor_refusal(engine.db(), &argv) {
+        return Err(refusal);
+    }
     if first == "gh" {
         if remember_similar {
             return Err("GitHub changes are always approved one at a time.".to_string());
@@ -3424,6 +3431,57 @@ fn desktop_opener_refusal(argv: &[String]) -> Option<String> {
     ))
 }
 
+/// Editors that take over the terminal and wait for a person to type into them.
+///
+/// Boxed with no stdin, every one of these either sits there until the timeout or dies with
+/// something that reads like a fault in the file. Neither is the answer to "change this
+/// file", and both are what the operator gets today when a model's plan ends in `nano
+/// game.js` -- which is what qwen2.5-coder:14b offered on 2026-12-25, with Edit switched on
+/// and a tool sitting right there that would have done it.
+const INTERACTIVE_EDITORS: &[&str] = &[
+    "nano",
+    "pico",
+    "vi",
+    "vim",
+    "nvim",
+    "emacs",
+    "emacsclient",
+    "ed",
+    "micro",
+    "joe",
+    "mcedit",
+    "helix",
+    "hx",
+    "kak",
+    "ne",
+    "jed",
+    "tilde",
+];
+
+/// Why a command that opens an editor cannot run here, and what to do instead.
+///
+/// The second half is the whole point, and it depends on the Edit grant, because "ask
+/// Aurora1 to change it" is not advice you can take with Edit off -- that is the fault #395
+/// fixed one row lower down, and repeating it here would be repeating it.
+fn interactive_editor_refusal(db: &crate::llm::MemoryDb, argv: &[String]) -> Option<String> {
+    let program = argv.first()?;
+    if !INTERACTIVE_EDITORS.contains(&program.as_str()) {
+        return None;
+    }
+    let file = argv.get(1).map(String::as_str).unwrap_or("the file");
+    let instead = if crate::code_perms::granted(db, crate::code_perms::Grant::Edit) {
+        format!("Ask Aurora1 to change {file} instead -- she can, Edit is on.")
+    } else {
+        "Press \"Let it change files\" above and ask her to change it instead, or use To \
+         terminal to open the editor yourself."
+            .to_string()
+    };
+    Some(format!(
+        "`{program}` waits for somebody to type into it, and commands Aurora1 runs are boxed \
+         with no keyboard attached, so it would sit there until it was killed. {instead}"
+    ))
+}
+
 /// Programs whose file arguments are files they read or open, so a name that is not in the
 /// folder is a step that will fail. Not `mkdir`, `touch` or a compiler's output name, where
 /// a missing name is the point.
@@ -3567,11 +3625,21 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
                 .map(|argv| missing_inputs(&folder, &argv))
                 .unwrap_or_default();
             let exists = folder.is_dir();
+            /* Whether the note under a row may tell them to ask Aurora1 to write the missing
+            file. Until #395 it always did, and with Edit off that is the panel telling the
+            operator to ask for the one thing the panel has switched off -- which is what
+            happened on 2026-12-24: the row said "Ask Aurora1 to write it before this step"
+            three answers running while `code_perm_edit` was at its default of off, and the
+            model, correctly, would not write it. Said here rather than in the page because
+            the grant is read fresh per call (`code_perms::granted`) and a switch flipped in
+            Settings must show in the next note, not after a reload. */
+            let can_edit = crate::code_perms::granted(engine.db(), crate::code_perms::Grant::Edit);
             match terminal_line_in(&folder, command) {
                 Some(line) => serde_json::json!({
                     "folder": shown_path(&folder),
                     "exists": exists,
                     "missing": missing,
+                    "can_edit": can_edit,
                     "terminal_line": line,
                 }),
                 // Typed without the change of folder it would run in the home folder while
@@ -3580,6 +3648,7 @@ pub fn code_run_folder(engine: &LlmEngine, command: &str, before: &[String]) -> 
                     "folder": shown_path(&folder),
                     "exists": exists,
                     "missing": missing,
+                    "can_edit": can_edit,
                     "terminal_line": Value::Null,
                     "why": "the folder's name has a quote or backslash in it, which cannot be \
                             typed safely in front of a command",
@@ -5721,6 +5790,36 @@ mod tests {
         assert!(desktop_opener_refusal(&words("gio list .")).is_none());
         assert!(desktop_opener_refusal(&words("python3 -m http.server")).is_none());
         assert!(desktop_opener_refusal(&words("mkdir site")).is_none());
+    }
+
+    /// From the 2026-12-25 transcript: the model's plan ended in `nano game.js`, the
+    /// operator pressed Run with Aurora1, and a boxed editor with no keyboard is a wait
+    /// until the timeout. The decision under test is not that it is refused -- it is which
+    /// sentence follows, because "ask Aurora1 instead" is advice you cannot take with Edit
+    /// off, and offering it there is the fault one row lower that #395 also fixes.
+    #[test]
+    fn an_editor_is_refused_and_the_way_out_depends_on_the_edit_grant() {
+        let words = |line: &str| split_approved_command(line).unwrap();
+        let home = std::env::temp_dir().join(format!("aether1_editor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let db = crate::llm::MemoryDb::open(home.join("db.sqlite")).unwrap();
+
+        crate::code_perms::set(&db, crate::code_perms::Grant::Edit, false).unwrap();
+        let off = interactive_editor_refusal(&db, &words("nano game.js")).unwrap();
+        assert!(off.contains("Let it change files"), "{off}");
+
+        crate::code_perms::set(&db, crate::code_perms::Grant::Edit, true).unwrap();
+        let on = interactive_editor_refusal(&db, &words("nano game.js")).unwrap();
+        assert!(on.contains("Edit is on"), "{on}");
+        assert!(on.contains("game.js"), "{on}");
+
+        assert!(interactive_editor_refusal(&db, &words("vim src/main.rs")).is_some());
+        // Not every program with an editor's reputation: these are builds and tests, which
+        // are the whole point of the button.
+        assert!(interactive_editor_refusal(&db, &words("cargo test")).is_none());
+        assert!(interactive_editor_refusal(&db, &words("node index.js")).is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
