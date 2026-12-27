@@ -1765,3 +1765,115 @@ html[data-shell="studio"][data-mode="conversation"] .mode-strip {
 html[data-shell="studio"]:not([data-mode="conversation"]) #studio-model-trigger {
   display: none;
 }
+
+/* ====================================================== STUDIO THEME CHARACTER =======
+ * Daylight & Midnight stay clean, rounded, modern pill/card shells (Claude / Unsloth).
+ * Cyberpunk keeps its lit neon/grid/scanline character. These three let Goth, Steampunk
+ * and Retro feel unmistakably like themselves inside Studio too -- using only var()s so
+ * custom accents, saturation and depth continue to work. */
+
+/* ---- Goth: pointed 0px geometry, tall serif display, bone double-hairline frames -- */
+html[data-shell="studio"][data-theme="goth"] :is(.studio-nav, .studio-recent, .studio-operator,
+  .studio-icon-btn, .studio-model-trigger, .chat-chip, .brain-pop-tab, .brain-pop-item,
+  .brain-pop-search, #btn-mic, #btn-chat-media, #btn-hush, #btn-send, .mode-strip-mode) {
+  border-radius: 0;
+}
+
+html[data-shell="studio"][data-theme="goth"] :is(.studio-greeting-line, .studio-greeting-line.font-orbitron,
+  .studio-brand-name) {
+  font-family: 'Hoefler Text', 'Didot', Garamond, 'Times New Roman', serif;
+  letter-spacing: 0.08em;
+}
+
+html[data-shell="studio"][data-theme="goth"] #chat-view-conversation > div:last-child > .flex,
+html[data-shell="studio"][data-theme="goth"] #chat-actions,
+html[data-shell="studio"][data-theme="goth"] #chat-messages > .msg-user,
+html[data-shell="studio"][data-theme="goth"] .brain-popover {
+  border-radius: 0;
+  border-color: var(--border-neon);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text-highlight) 10%, transparent);
+}
+
+/* ---- Steampunk: book serif headings, soft cast-brass corners & bevel frames ------- */
+html[data-shell="studio"][data-theme="steampunk"] :is(.studio-greeting-line, .studio-greeting-line.font-orbitron,
+  .studio-brand-name) {
+  font-family: 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
+  letter-spacing: 0.03em;
+}
+
+html[data-shell="studio"][data-theme="steampunk"] :is(.studio-nav, .studio-recent,
+  .studio-model-trigger, .chat-chip, #btn-mic, #btn-chat-media, #btn-hush, #btn-send,
+  .mode-strip-mode) {
+  border-radius: 6px;
+}
+
+html[data-shell="studio"][data-theme="steampunk"] #studio-sidebar {
+  border-right-color: color-mix(in srgb, var(--neon-cyan) 42%, transparent);
+  box-shadow: inset -1px 0 0 color-mix(in srgb, var(--neon-cyan) 14%, transparent);
+}
+
+html[data-shell="studio"][data-theme="steampunk"] #chat-view-conversation > div:last-child > .flex {
+  border-radius: 10px 10px 0 0;
+  border-color: color-mix(in srgb, var(--neon-cyan) 44%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--neon-cyan) 28%, transparent);
+}
+
+html[data-shell="studio"][data-theme="steampunk"] #chat-actions {
+  border-radius: 0 0 10px 10px;
+  border-color: color-mix(in srgb, var(--neon-cyan) 44%, transparent);
+  box-shadow:
+    inset 0 -1px 0 color-mix(in srgb, var(--neon-cyan) 18%, transparent),
+    0 12px 28px -18px rgba(0, 0, 0, 0.65);
+}
+
+html[data-shell="studio"][data-theme="steampunk"] #chat-messages > .msg-user,
+html[data-shell="studio"][data-theme="steampunk"] .brain-popover {
+  border-radius: 8px;
+  border-color: color-mix(in srgb, var(--neon-cyan) 42%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--neon-cyan) 24%, transparent),
+    0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* ---- Retro: printed manual / early-OS square 0px corners, 2px ink borders & mono -- */
+html[data-shell="studio"][data-theme="retro"] {
+  --studio-font-ui: 'Courier New', 'Lucida Console', ui-monospace, monospace;
+}
+
+html[data-shell="studio"][data-theme="retro"] :is(.studio-nav, .studio-recent, .studio-operator,
+  .studio-icon-btn, .studio-model-trigger, .chat-chip, .brain-pop-tab, .brain-pop-item,
+  .brain-pop-search, #btn-mic, #btn-chat-media, #btn-hush, #btn-send, .mode-strip-mode,
+  .studio-brand-tag) {
+  border-radius: 0;
+}
+
+html[data-shell="studio"][data-theme="retro"] #studio-sidebar {
+  border-right: 2px solid var(--border-neon);
+}
+
+html[data-shell="studio"][data-theme="retro"] #chat-view-conversation > div:last-child > .flex {
+  border-radius: 0;
+  border: 2px solid var(--border-neon);
+  border-bottom: 0;
+  box-shadow: 4px 0 0 rgba(0, 0, 0, 0.18);
+}
+
+html[data-shell="studio"][data-theme="retro"] #chat-actions {
+  border-radius: 0;
+  border: 2px solid var(--border-neon);
+  border-top: 1px dashed var(--border-neon);
+  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.22);
+}
+
+html[data-shell="studio"][data-theme="retro"] :is(#chat-messages > .msg-user, .brain-popover) {
+  border-radius: 0;
+  border: 2px solid var(--border-neon);
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.20);
+}
+
+html[data-shell="studio"][data-theme="retro"] :is(.chat-chip, .studio-model-trigger, #btn-send) {
+  border: 2px solid var(--border-neon);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+

@@ -359,16 +359,31 @@
    it and still have Goth.
    --------------------------------------------------------------------------------------- */
 
-/* Goth: a serif with some height to it, and corners that come to a point. Nothing is
-   rounded and nothing is lit; the only light in the room is the pale hairline on a panel
-   edge, which theme.js draws from the bone-coloured companion. */
+/* Goth: a tall serif, razor-sharp 0px corners, cathedral double hairlines, deep shadows,
+   and low-light vignette framing. Nothing is rounded and nothing glows. */
 [data-theme="goth"] .font-orbitron {
   font-family: 'Hoefler Text', 'Didot', Garamond, 'Times New Roman', serif;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
 }
 
 [data-theme="goth"] .hud-panel {
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  border-color: var(--border-neon);
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 3px color-mix(in srgb, var(--text-highlight) 12%, transparent),
+    0 14px 36px rgba(0, 0, 0, 0.65);
+}
+
+[data-theme="goth"] .cyber-btn {
+  border-color: var(--border-neon);
+  letter-spacing: 0.06em;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text-highlight) 10%, transparent);
+}
+
+[data-theme="goth"] .hud-slideout {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--text-highlight) 10%, transparent),
+    0 18px 44px rgba(0, 0, 0, 0.72);
 }
 
 /* The vignette is the one piece of the lit chrome Goth wants back: the edges of the window
@@ -376,7 +391,7 @@
    than Cyberpunk's, which is drawn to suggest a CRT's curvature rather than low light. */
 [data-theme="goth"] .vignette {
   display: block;
-  box-shadow: inset 0 0 160px rgba(0, 0, 0, 0.75);
+  box-shadow: inset 0 0 170px rgba(0, 0, 0, 0.78);
 }
 
 /* ...and the lace over it. A pseudo-element rather than a border on .vignette itself,
@@ -399,17 +414,7 @@
 /* The window's content is inset by exactly the depth of the lace, so the lace lies on bare
    ground rather than over the top bar's chips and the chin's readings. A trim is something
    the page sits inside; overlapping it was the lace covering the window rather than framing
-   it.
-
-   The padding is on <body>, which is the flex column everything else is a child of, so the
-   header, the shell row and the chin all come in together and no inner layout has to know.
-   body is already height:100vh/width:100vw and the sheet sets box-sizing: border-box
-   globally, so this takes the padding out of the window rather than adding to it.
-
-   The one thing it costs: the top bar is the title bar, and the strip above it is now bare
-   ground, which is not draggable. The bar itself still is, and resizing is unaffected --
-   #window-resize-grips are position: fixed at the window's real edges, under lace that is
-   pointer-events: none. */
+   it. */
 [data-theme="goth"] body {
   padding: 30px;
 }
@@ -425,55 +430,132 @@
   }
 }
 
-/* Steampunk: a book serif, a gentler corner than the flat shells', and brass rivets where
-   Cyberpunk has corner brackets -- the same two pseudo-elements, turned from a bracket into
-   a dot. They take the accent, so swapping brass for copper or gunmetal moves them too. */
+/* Steampunk: book serif headings, cast brass double-bevel frames, metallic corner rivets,
+   and a subtle engraved diagonal texture on the ground so it reads as instrument brass on
+   walnut rather than a dark flat shell with brown text. */
+[data-theme="steampunk"] body {
+  background-image:
+    repeating-linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--neon-cyan) 3%, transparent) 0px,
+      color-mix(in srgb, var(--neon-cyan) 3%, transparent) 1px,
+      transparent 1px,
+      transparent 22px
+    ),
+    radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--neon-cyan) 8%, transparent), transparent 65%);
+}
+
 [data-theme="steampunk"] .font-orbitron {
   font-family: 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.03em;
+}
+
+[data-theme="steampunk"] .hud-panel {
+  border-width: 1px;
+  border-color: color-mix(in srgb, var(--neon-cyan) 42%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--neon-cyan) 28%, transparent),
+    inset 0 0 0 2px color-mix(in srgb, #000000 35%, transparent),
+    inset 0 0 0 3px color-mix(in srgb, var(--neon-cyan) 14%, transparent),
+    0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
 [data-theme="steampunk"] .hud-panel::before,
 [data-theme="steampunk"] .hud-panel::after {
   display: block;
-  width: 5px;
-  height: 5px;
+  width: 7px;
+  height: 7px;
   border: 0;
   border-radius: 50%;
-  background: var(--neon-cyan);
-  opacity: 0.55;
+  background: radial-gradient(circle at 32% 30%, color-mix(in srgb, #ffffff 45%, var(--neon-cyan)), var(--neon-cyan) 58%, rgba(0, 0, 0, 0.65) 100%);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+  opacity: 0.82;
 }
 
 [data-theme="steampunk"] .hud-panel::before {
-  top: 5px; left: 5px;
+  top: 7px;
+  left: 7px;
 }
 
 [data-theme="steampunk"] .hud-panel::after {
-  bottom: 5px; right: 5px;
+  bottom: 7px;
+  right: 7px;
 }
 
-/* Retro: a typewriter face, square corners, a heavier border and a shadow that is a hard
-   offset block rather than a blur. The border weight is the detail that does the most work
-   -- a 1px hairline is what every modern shell uses, and 2px of flat ink is what a printed
-   manual and an early GUI have in common. */
+[data-theme="steampunk"] .cyber-btn {
+  border-color: color-mix(in srgb, var(--neon-cyan) 40%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--neon-cyan) 24%, transparent),
+    0 2px 5px rgba(0, 0, 0, 0.35);
+}
+
+[data-theme="steampunk"] .hud-slideout {
+  border-color: color-mix(in srgb, var(--neon-cyan) 45%, transparent);
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, var(--neon-cyan) 14%, transparent),
+    0 12px 30px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="steampunk"] header,
+[data-theme="steampunk"] footer {
+  border-color: color-mix(in srgb, var(--neon-cyan) 34%, transparent);
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--neon-cyan) 14%, transparent);
+}
+
+/* Retro: printed technical manual / classic early-OS workstation. Dot-matrix paper ground,
+   typewriter/mono headings, 2px ink borders, square 0px corners, and hard offset block
+   shadows that depress on click. */
+[data-theme="retro"] body {
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--text-main) 11%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 16px 16px;
+}
+
 [data-theme="retro"] .font-orbitron {
   font-family: 'Courier New', 'Lucida Console', ui-monospace, monospace;
-  letter-spacing: 0.04em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
 [data-theme="retro"] .hud-panel {
   border-width: 2px;
-  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.18);
+  border-color: var(--border-neon);
+  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.22);
 }
 
 [data-theme="retro"] .cyber-btn {
   border-width: 2px;
+  border-color: var(--border-neon);
+  font-family: 'Courier New', 'Lucida Console', ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.22);
+  transition: transform 0.06s ease, box-shadow 0.06s ease;
+}
+
+[data-theme="retro"] .cyber-btn:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.24);
+}
+
+[data-theme="retro"] .cyber-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 rgba(0, 0, 0, 0.22);
 }
 
 [data-theme="retro"] .hud-slideout {
   border-width: 2px;
-  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.22);
+  border-color: var(--border-neon);
+  box-shadow: 5px 5px 0 rgba(0, 0, 0, 0.26);
+}
+
+[data-theme="retro"] .msg-user,
+[data-theme="retro"] .msg-agent {
+  border-width: 2px;
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.14);
 }
 
 /* ---------------------------------------------------------------------------------------
