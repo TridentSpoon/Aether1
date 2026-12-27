@@ -355,6 +355,59 @@ pub fn resolve_readable(path: &str) -> Result<PathBuf, String> {
 /// the operator's home directory, and the file's *parent* is what gets canonicalized --
 /// the file itself may not exist yet, and a resolver that required it to exist could not
 /// create anything.
+fn writable_area() -> Result<(PathBuf, PathBuf, &'static str), String> {
+    // Fenced, outside the owner's space, to the one folder that turn may change: its own
+    // vault. See `allowed_roots` for why the home directory is not that folder.
+    match crate::spaces::fenced_vault() {
+        Some(theirs) => {
+            let root = comparable_root(&theirs);
+            Ok((
+                theirs,
+                root,
+                "and a member's companion only writes in their own notes",
+            ))
+        }
+        None => {
+            let Some(home) = paths::home_dir() else {
+                return Err(
+                    "no home directory could be found (neither HOME nor USERPROFILE is set)"
+                        .to_string(),
+                );
+            };
+            let root = comparable_root(&home);
+            Ok((
+                home,
+                root,
+                "and Aether1 only writes inside the operator's home directory",
+            ))
+        }
+    }
+}
+
+fn check_existing_writable_target(resolved: PathBuf, area_root: &Path) -> Result<PathBuf, String> {
+    // An existing symlink is followed to its target, and the target is judged too --
+    // otherwise a link inside home is a hole straight out of it.
+    if resolved.is_symlink() {
+        let target = resolved
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve the symlink {}: {e}", resolved.display()))?;
+        if denied(&target) || !target.starts_with(area_root) {
+            return Err(format!(
+                "{} is a symlink pointing outside the writable area ({})",
+                resolved.display(),
+                target.display()
+            ));
+        }
+        return Ok(target);
+    }
+
+    if resolved.is_dir() {
+        return Err(format!("{} is a directory", resolved.display()));
+    }
+
+    Ok(resolved)
+}
+
 pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
     let expanded = paths::expand_home(path);
 
@@ -379,32 +432,7 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    // Fenced, outside the owner's space, to the one folder that turn may change: its own
-    // vault. See `allowed_roots` for why the home directory is not that folder.
-    let (area, area_root, why) = match crate::spaces::fenced_vault() {
-        Some(theirs) => {
-            let root = comparable_root(&theirs);
-            (
-                theirs,
-                root,
-                "and a member's companion only writes in their own notes",
-            )
-        }
-        None => {
-            let Some(home) = paths::home_dir() else {
-                return Err(
-                    "no home directory could be found (neither HOME nor USERPROFILE is set)"
-                        .to_string(),
-                );
-            };
-            let root = comparable_root(&home);
-            (
-                home,
-                root,
-                "and Aether1 only writes inside the operator's home directory",
-            )
-        }
-    };
+    let (area, area_root, why) = writable_area()?;
     if !resolved.starts_with(&area_root) {
         return Err(format!(
             "{} is outside {}, {why}",
@@ -413,27 +441,105 @@ pub fn resolve_writable(path: &str) -> Result<PathBuf, String> {
         ));
     }
 
-    // An existing symlink is followed to its target, and the target is judged too --
-    // otherwise a link inside home is a hole straight out of it.
-    if resolved.is_symlink() {
-        let target = resolved
-            .canonicalize()
-            .map_err(|e| format!("cannot resolve the symlink {}: {e}", resolved.display()))?;
-        if denied(&target) || !target.starts_with(&area_root) {
+    check_existing_writable_target(resolved, &area_root)
+}
+
+/// Like `resolve_writable`, but allows missing parent directories inside the writable area.
+///
+/// Walks upward to the deepest existing ancestor, canonicalizes it, and refuses dangling
+/// symlinks or `..`/`.` segments in the missing suffix so containment is proven before any
+/// directory is created. Returns `(resolved_file, existing_ancestor, missing_dirs)` with
+/// `missing_dirs` ordered shallowest-to-deepest so callers can create with `code_openat` and
+/// clean up empty directories on undo.
+pub fn resolve_writable_creating(path: &str) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), String> {
+    let expanded = paths::expand_home(path);
+
+    let Some(parent) = expanded.parent() else {
+        return Err(format!("{} has no parent directory", expanded.display()));
+    };
+    let Some(name) = expanded.file_name() else {
+        return Err(format!("{} does not name a file", expanded.display()));
+    };
+
+    let mut probe = parent.to_path_buf();
+    let mut missing = Vec::new();
+    let anchor = loop {
+        match probe.canonicalize() {
+            Ok(dir) => {
+                if !dir.is_dir() {
+                    return Err(format!("{} is not a folder", dir.display()));
+                }
+                break dir;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if probe.symlink_metadata().is_ok() {
+                    return Err(format!("{} is a link that points nowhere", probe.display()));
+                }
+                match probe.components().next_back() {
+                    Some(std::path::Component::Normal(part)) => missing.push(part.to_owned()),
+                    _ => return Err(format!("cannot write into {}: {e}", parent.display())),
+                }
+                if !probe.pop() {
+                    return Err(format!("cannot write into {}: {e}", parent.display()));
+                }
+            }
+            Err(e) => return Err(format!("cannot write into {}: {e}", parent.display())),
+        }
+    };
+    missing.reverse();
+
+    let (area, area_root, why) = writable_area()?;
+    if !anchor.starts_with(&area_root) {
+        return Err(format!(
+            "{} is outside {}, {why}",
+            anchor.display(),
+            area.display()
+        ));
+    }
+    if denied(&anchor) {
+        return Err(format!(
+            "{} is off limits: it matches Aether1's list of paths that are never touched",
+            anchor.display()
+        ));
+    }
+
+    let mut step = anchor.clone();
+    let mut created_dirs = Vec::with_capacity(missing.len());
+    for part in &missing {
+        step.push(part);
+        if denied(&step) {
             return Err(format!(
-                "{} is a symlink pointing outside the writable area ({})",
-                resolved.display(),
-                target.display()
+                "{} is off limits: it matches Aether1's list of paths that are never touched",
+                step.display()
             ));
         }
-        return Ok(target);
+        if !step.starts_with(&area_root) {
+            return Err(format!(
+                "{} is outside {}, {why}",
+                step.display(),
+                area.display()
+            ));
+        }
+        created_dirs.push(step.clone());
     }
 
-    if resolved.is_dir() {
-        return Err(format!("{} is a directory", resolved.display()));
+    let resolved = step.join(name);
+    if denied(&resolved) {
+        return Err(format!(
+            "{} is off limits: it matches Aether1's list of paths that are never touched",
+            resolved.display()
+        ));
+    }
+    if !resolved.starts_with(&area_root) {
+        return Err(format!(
+            "{} is outside {}, {why}",
+            resolved.display(),
+            area.display()
+        ));
     }
 
-    Ok(resolved)
+    let resolved = check_existing_writable_target(resolved, &area_root)?;
+    Ok((resolved, anchor, created_dirs))
 }
 
 /// One lock for every test that swaps HOME or USERPROFILE out from under the process.
@@ -645,6 +751,35 @@ mod tests {
             let err =
                 resolve_writable(home.join(".ssh/authorized_keys").to_str().unwrap()).unwrap_err();
             assert!(err.contains("off limits"), "{err}");
+        });
+    }
+
+    #[test]
+    fn resolve_writable_creating_allows_missing_subdirs_and_keeps_guards() {
+        with_home(|home| {
+            let nested = home.join("site/assets/index.html");
+            let (resolved, anchor, missing) =
+                resolve_writable_creating(nested.to_str().unwrap()).unwrap();
+            assert_eq!(resolved, nested);
+            assert_eq!(anchor, home.canonicalize().unwrap());
+            assert_eq!(missing, vec![home.join("site"), home.join("site/assets")]);
+
+            let secret = home.join(".ssh/newdir/authorized_keys");
+            let err = resolve_writable_creating(secret.to_str().unwrap()).unwrap_err();
+            assert!(err.contains("off limits"), "{err}");
+
+            let climbing = home.join("newdir/../escaped.txt");
+            assert!(resolve_writable_creating(climbing.to_str().unwrap()).is_err());
+
+            #[cfg(unix)]
+            {
+                let link_dir = home.join("out_link");
+                std::os::unix::fs::symlink("/etc", &link_dir).unwrap();
+                let err =
+                    resolve_writable_creating(link_dir.join("missing/file.txt").to_str().unwrap())
+                        .unwrap_err();
+                assert!(err.contains("only writes inside"), "{err}");
+            }
         });
     }
 

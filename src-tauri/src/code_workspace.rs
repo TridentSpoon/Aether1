@@ -406,7 +406,7 @@ pub fn edit_file(db: &MemoryDb, args: &Value) -> Result<String, String> {
         None,
     );
 
-    Ok(format!(
+    let mut message = format!(
         "{} updated: {} line(s) replaced by {} line(s).\n\n{}",
         display_in_root(db, &resolved),
         find.lines().count().max(1),
@@ -415,7 +415,129 @@ pub fn edit_file(db: &MemoryDb, args: &Value) -> Result<String, String> {
             .count()
             .max(if replace.is_empty() { 0 } else { 1 }),
         sketch(&after, replace_start(&before, &find))
-    ))
+    );
+    if let Some(warning) = check_written(&resolved, &after) {
+        message.push_str(&format!("\n\n{warning}"));
+    }
+    Ok(message)
+}
+
+/// Deterministic post-write checks for common structured formats (`.json`, `.html`, `.htm`).
+///
+/// The write itself already succeeded; this only appends a factual note when the written
+/// text has an obvious syntax/structure problem so the model fixes it immediately instead of
+/// reporting success on a broken file. Returns `None` when no issue is found.
+fn check_written(path: &Path, content: &str) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "json" => serde_json::from_str::<Value>(content)
+            .err()
+            .map(|e| format!("Check warning (JSON): {e}. Fix this before relying on the file.")),
+        "html" | "htm" => {
+            let mut warnings = Vec::new();
+            let stripped = strip_html_comments(content);
+            for tag in ["script", "style", "html", "head", "body"] {
+                let open = count_html_open_tags(&stripped, tag);
+                let close = count_html_close_tags(&stripped, tag);
+                if open > close {
+                    warnings.push(format!(
+                        "unclosed <{tag}> ({open} opening, {close} closing)"
+                    ));
+                } else if close > open {
+                    warnings.push(format!("extra </{tag}> ({open} opening, {close} closing)"));
+                }
+            }
+            if warnings.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Check warning (HTML): {}. Fix this before claiming the page is complete.",
+                    warnings.join("; ")
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn count_html_open_tags(html: &str, tag: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{tag}");
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let idx = from + rel;
+        let after_name = idx + needle.len();
+        let bytes = lower.as_bytes();
+        let boundary = bytes
+            .get(after_name)
+            .copied()
+            .is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace());
+        if boundary {
+            if let Some(gt) = find_tag_close(&lower[after_name..]) {
+                let inner = lower[after_name..after_name + gt].trim_end();
+                if !inner.ends_with('/') {
+                    count += 1;
+                }
+                from = after_name + gt + 1;
+                continue;
+            }
+        }
+        from = after_name;
+    }
+    count
+}
+
+fn count_html_close_tags(html: &str, tag: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("</{tag}");
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let idx = from + rel;
+        let after_name = idx + needle.len();
+        let bytes = lower.as_bytes();
+        let boundary = bytes
+            .get(after_name)
+            .copied()
+            .is_some_and(|b| b == b'>' || b.is_ascii_whitespace());
+        if boundary {
+            count += 1;
+        }
+        from = after_name;
+    }
+    count
+}
+
+fn find_tag_close(slice: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in slice.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '>' => return Some(i),
+            None => {}
+        }
+    }
+    None
 }
 
 /// `create_file {"path": ..., "content": ...}` -- a new file, or the whole of an existing one.
@@ -454,13 +576,17 @@ pub fn create_file(db: &MemoryDb, args: &Value) -> Result<String, String> {
         None,
     );
 
-    Ok(format!(
+    let mut message = format!(
         "{} {}: {} bytes, {} line(s).",
         display_in_root(db, &resolved),
         if existed { "overwritten" } else { "created" },
         content.len(),
         content.lines().count()
-    ))
+    );
+    if let Some(warning) = check_written(&resolved, content) {
+        message.push_str(&format!("\n\n{warning}"));
+    }
+    Ok(message)
 }
 
 // ---------------------------------------------------------------------------- running
@@ -1822,5 +1948,27 @@ mod toctou_tests {
         assert!(
             crate::code_openat::steps_within(&project, &project.join("../outside.txt")).is_err()
         );
+    }
+
+    #[test]
+    fn check_written_flags_broken_json_and_html_only() {
+        assert!(check_written(Path::new("a.json"), r#"{"ok": true}"#).is_none());
+        let bad_json = check_written(Path::new("a.json"), r#"{"ok": }"#).unwrap();
+        assert!(bad_json.contains("JSON"), "{bad_json}");
+
+        let good_html = "<!doctype html><html><head><title>Hi</title></head>\
+                         <body><!-- <script>ignored</script> -->\
+                         <script>const gt = 2 > 1;</script></body></html>";
+        assert!(check_written(Path::new("index.html"), good_html).is_none());
+
+        let bad_html = check_written(
+            Path::new("index.html"),
+            "<html><body><script>console.log(1)</body>",
+        )
+        .unwrap();
+        assert!(bad_html.contains("unclosed <script>"), "{bad_html}");
+        assert!(bad_html.contains("unclosed <html>"), "{bad_html}");
+
+        assert!(check_written(Path::new("notes.txt"), "<script>").is_none());
     }
 }
