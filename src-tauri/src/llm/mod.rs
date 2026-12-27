@@ -1552,6 +1552,52 @@ impl LlmEngine {
             "list memory" | "show memories" | "recall memories" | "list notes" => {
                 return Some(crate::vault::describe(&self.db));
             }
+            "time" | "what time is it" | "what time is it?" | "date" | "what's the date"
+            | "what's the date?" | "what is the date" | "what is the date?" | "what day is it"
+            | "what day is it?" => {
+                return Some(format!("It is {}.", self.db.local_date_sentence()));
+            }
+            "battery" | "battery status" | "battery level" | "how much battery"
+            | "how much battery?" | "what's my battery" | "what's my battery?" => {
+                return Some(match Telemetry::snapshot().battery {
+                    Some(b) => format!(
+                        "Battery: **{:.0}%** ({}, {}).",
+                        b.percent,
+                        b.state,
+                        if b.on_battery {
+                            "on battery"
+                        } else {
+                            "plugged in"
+                        }
+                    ),
+                    None => "No battery reported on this machine.".to_string(),
+                });
+            }
+            "ram" | "memory usage" | "how much ram" | "how much ram?" => {
+                let t = Telemetry::snapshot();
+                return Some(format!(
+                    "Memory: **{:.1} / {:.1} GB** ({:.0}% used).",
+                    t.ram_used_gb, t.ram_total_gb, t.ram_percent
+                ));
+            }
+            "cpu" | "cpu usage" => {
+                let t = Telemetry::snapshot();
+                return Some(format!(
+                    "CPU: **{:.0}%** across {} logical cores.",
+                    t.cpu_percent, t.cpu_cores_logical
+                ));
+            }
+            "disk" | "disk usage" | "storage" => {
+                let t = Telemetry::snapshot();
+                return Some(format!(
+                    "Storage: **{:.1} / {:.1} GB** ({:.0}% used).",
+                    t.disk_used_gb, t.disk_total_gb, t.disk_percent
+                ));
+            }
+            "uptime" => {
+                let t = Telemetry::snapshot();
+                return Some(format!("Uptime: **{}**.", t.uptime));
+            }
             _ => {}
         }
 
@@ -5090,6 +5136,36 @@ mod tests {
             contents.contains("the laptop is called tycho"),
             "{contents}"
         );
+    }
+
+    #[test]
+    fn everyday_system_queries_answer_deterministically_without_a_model() {
+        let _guard = env_guard();
+        let engine = temp_engine("instant_queries");
+        let config = engine.load_config();
+
+        assert!(engine
+            .check_instant_commands("what time is it?", &config)
+            .is_some_and(|r| r.starts_with("It is ")));
+        assert!(engine
+            .check_instant_commands("battery", &config)
+            .is_some_and(|r| r.contains("Battery:") || r.contains("No battery")));
+        assert!(engine
+            .check_instant_commands("ram", &config)
+            .is_some_and(|r| r.starts_with("Memory:")));
+        assert!(engine
+            .check_instant_commands("cpu", &config)
+            .is_some_and(|r| r.starts_with("CPU:")));
+        assert!(engine
+            .check_instant_commands("disk usage", &config)
+            .is_some_and(|r| r.starts_with("Storage:")));
+        assert!(engine
+            .check_instant_commands("uptime", &config)
+            .is_some_and(|r| r.starts_with("Uptime:")));
+        // Conversational prose mentioning the same words must still reach the model.
+        assert!(engine
+            .check_instant_commands("tell me a story about time", &config)
+            .is_none());
     }
 
     /// The name was picked for its nicknames, so being told "Good evening Rori" and

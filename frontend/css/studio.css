@@ -35,27 +35,46 @@
 
 /* ================================================================== THE STUDIO ======= */
 
+html[data-shell="studio"] {
+  --studio-font-ui: 'Noto Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --studio-font-mono: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+  --studio-hairline: color-mix(in srgb, var(--border-neon) 38%, transparent);
+  --studio-hairline-strong: color-mix(in srgb, var(--border-neon-bright) 55%, transparent);
+  --studio-surface-soft: color-mix(in srgb, var(--bg-panel-solid) 86%, transparent);
+  --studio-mode-accent: var(--neon-cyan);
+}
+
+html[data-shell="studio"][data-mode="code"] {
+  --studio-mode-accent: var(--neon-purple);
+}
+
+html[data-shell="studio"][data-mode="terminal"] {
+  --studio-mode-accent: var(--neon-amber);
+}
+
 html[data-shell="studio"] #studio-sidebar {
   display: flex;
   flex-direction: column;
-  width: 248px;
-  flex: 0 0 248px;
+  width: 256px;
+  flex: 0 0 256px;
   min-height: 0;
-  padding: 10px 10px 8px;
+  padding: 12px 10px 10px;
   gap: 8px;
+  font-family: var(--studio-font-ui);
   background: var(--bg-panel-solid);
-  border-right: 1px solid var(--border-neon);
+  border-right: 1px solid var(--studio-hairline);
   overflow: hidden;
+  transition: width 0.16s ease, flex-basis 0.16s ease, padding 0.16s ease;
 }
 
 html[data-shell="studio"][data-studio-sidebar="closed"] #studio-sidebar {
-  width: 56px;
-  flex-basis: 56px;
-  padding-left: 6px;
-  padding-right: 6px;
+  width: 58px;
+  flex-basis: 58px;
+  padding-left: 7px;
+  padding-right: 7px;
 }
 
-/* Collapsed, the sidebar is its icons. The labels go rather than shrink: a 56px column of
+/* Collapsed, the sidebar is its icons. The labels go rather than shrink: a 58px column of
    truncated words is a column of words nobody can read taking the space the icons need. */
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-nav-label,
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-brand-name,
@@ -74,35 +93,38 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 .studio-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 4px 8px;
-  border-bottom: 1px solid var(--border-neon);
+  gap: 9px;
+  padding: 4px 6px 12px;
+  border-bottom: 1px solid var(--studio-hairline);
 }
 
 .studio-brand-mark {
-  width: 20px;
-  height: 20px;
-  flex: 0 0 20px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, var(--neon-cyan), transparent 62%),
-              radial-gradient(circle at 70% 75%, var(--neon-purple), transparent 60%);
-  box-shadow: var(--glow-cyan);
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 35% 30%, var(--neon-cyan), transparent 64%),
+              radial-gradient(circle at 70% 75%, var(--neon-purple), transparent 62%);
+  box-shadow: 0 0 0 1px var(--studio-hairline);
 }
 
 .studio-brand-name {
-  font-size: 13px;
-  letter-spacing: 0.14em;
-  color: var(--text-accent);
+  font-family: var(--studio-font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-main);
 }
 
 .studio-brand-tag {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 8px;
-  letter-spacing: 0.18em;
+  font-family: var(--studio-font-mono);
+  font-size: 9px;
+  letter-spacing: 0.12em;
   color: var(--text-dim);
-  border: 1px solid var(--border-neon);
-  border-radius: 3px;
-  padding: 1px 4px;
+  background: var(--tint-main);
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 7px;
 }
 
 /* ---- the nav --------------------------------------------------------------------- */
@@ -110,26 +132,29 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 .studio-nav-list {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   overflow-y: auto;
   min-height: 0;
+  scrollbar-width: thin;
 }
 
 .studio-nav {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 7px 9px;
-  border: 1px solid transparent;
-  border-radius: 5px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-dim);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 12px;
+  font-family: var(--studio-font-ui);
+  font-size: 13px;
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
 .studio-nav:hover {
@@ -139,21 +164,31 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 
 .studio-nav[aria-current="true"] {
   background: var(--tint-main);
-  border-color: var(--border-neon);
-  color: var(--text-accent);
+  color: var(--text-main);
 }
 
-/* The accent rail on the chosen entry -- the cue that reads at a glance, before the
-   colour does, and the one that survives a theme where the tint is nearly the panel. */
+/* Subtle LCARS pill rail on the active entry: reads at a glance without wrapping every
+   row in a heavy border. Colour tracks the active mode on html[data-mode]. */
+.studio-nav[aria-current="true"]::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--studio-mode-accent);
+}
+
 .studio-nav[aria-current="true"] .studio-nav-icon {
-  text-shadow: var(--glow-cyan);
+  color: var(--studio-mode-accent);
 }
 
 .studio-nav-icon {
   width: 16px;
   flex: 0 0 16px;
   text-align: center;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .studio-nav-label {
@@ -163,34 +198,34 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 }
 
 .studio-nav-primary {
-  border-color: var(--border-neon);
   color: var(--text-accent);
   background: var(--tint-main);
+  margin-bottom: 4px;
 }
 
 .studio-nav-primary:hover {
-  border-color: var(--border-neon-bright);
-  box-shadow: var(--glow-cyan);
+  background: var(--bg-panel-hover);
+  color: var(--text-main);
 }
 
 .studio-nav-rule {
   height: 1px;
-  margin: 6px 6px;
-  background: var(--border-neon);
-  opacity: 0.6;
+  margin: 8px 8px;
+  background: var(--studio-hairline);
 }
 
 /* The names on the seam. The rule drew the split between the modes and the shelves
    from the start; this says which is which, because the split is the whole idea the
    mode strip is built on and a bare line says nothing about it. */
 .studio-nav-head {
-  margin: 10px 9px 3px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 9px;
-  letter-spacing: 0.18em;
+  margin: 12px 11px 4px;
+  font-family: var(--studio-font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--text-dim);
-  opacity: 0.75;
+  opacity: 0.72;
 }
 
 .studio-nav-list > .studio-nav-head:first-child {
@@ -205,16 +240,19 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   flex-direction: column;
   min-height: 0;
   gap: 2px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-neon);
+  padding-top: 10px;
+  border-top: 1px solid var(--studio-hairline);
 }
 
 .studio-recents-head {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 9px;
-  letter-spacing: 0.18em;
+  font-family: var(--studio-font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
   color: var(--text-dim);
-  padding: 0 6px 4px;
+  opacity: 0.72;
+  padding: 0 10px 4px;
 }
 
 .studio-recents-list {
@@ -222,25 +260,27 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   flex-direction: column;
   gap: 1px;
   overflow-y: auto;
-  max-height: 160px;
+  max-height: 168px;
   min-height: 0;
+  scrollbar-width: thin;
 }
 
 .studio-recent {
   display: block;
   width: 100%;
   text-align: left;
-  padding: 5px 8px;
+  padding: 6px 10px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-dim);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+  font-family: var(--studio-font-ui);
+  font-size: 12.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .studio-recent:hover {
@@ -249,9 +289,9 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 }
 
 .studio-recents-empty {
-  padding: 5px 8px;
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+  padding: 6px 10px;
+  font-family: var(--studio-font-ui);
+  font-size: 12px;
   color: var(--text-dim);
   opacity: 0.7;
 }
@@ -261,23 +301,24 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 .studio-foot {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-neon);
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--studio-hairline);
 }
 
 .studio-operator {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 4px 6px;
+  padding: 5px 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 999px;
   background: transparent;
   cursor: pointer;
   text-align: left;
+  transition: background 0.12s ease;
 }
 
 .studio-operator:hover {
@@ -285,18 +326,19 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 }
 
 .studio-operator-mark {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
-  border-radius: 50%;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 999px;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--tint-main);
-  border: 1px solid var(--border-neon);
+  border: 1px solid var(--studio-hairline);
   color: var(--text-accent);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+  font-family: var(--studio-font-ui);
   font-size: 11px;
+  font-weight: 600;
 }
 
 .studio-operator-text {
@@ -306,8 +348,9 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 }
 
 .studio-operator-name {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+  font-family: var(--studio-font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--text-main);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -315,8 +358,8 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 }
 
 .studio-operator-sub {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 9px;
+  font-family: var(--studio-font-ui);
+  font-size: 10.5px;
   color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -325,22 +368,22 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
 
 .studio-icon-btn {
   flex: 0 0 auto;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 5px;
+  border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-dim);
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease;
 }
 
 .studio-icon-btn:hover {
-  border-color: var(--border-neon);
-  color: var(--text-accent);
+  color: var(--text-main);
   background: var(--bg-panel-hover);
 }
 
@@ -823,19 +866,21 @@ html[data-shell="studio"] #studio-stage-bar {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
+  padding: 6px 14px;
+  border: 1px solid var(--studio-hairline);
+  border-radius: 999px;
+  background: var(--studio-surface-soft);
   color: var(--text-main);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+  font-family: var(--studio-font-ui);
   font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
 .studio-model-trigger:hover,
 .studio-model-trigger[aria-expanded="true"] {
-  border-color: var(--border-neon);
+  border-color: var(--studio-hairline-strong);
   background: var(--bg-panel-solid);
   color: var(--text-accent);
 }
@@ -849,24 +894,24 @@ html[data-shell="studio"] #studio-stage-bar {
 
 .studio-model-caret {
   font-size: 9px;
-  opacity: 0.8;
+  opacity: 0.7;
 }
 
 .brain-popover {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   left: 0;
   z-index: 50;
   width: min(680px, calc(100vw - 48px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--border-neon);
-  border-radius: 14px;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--studio-hairline);
+  border-radius: 18px;
   background: var(--bg-panel-solid);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 30px 80px -30px #000, var(--glow-cyan);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 26px 64px -24px rgba(0, 0, 0, 0.55);
 }
 
 .brain-popover.hidden {
@@ -877,8 +922,8 @@ html[data-shell="studio"] #studio-stage-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
-  border: 1px solid var(--border-neon);
+  padding: 8px 14px;
+  border: 1px solid var(--studio-hairline);
   border-radius: 999px;
   background: var(--bg-panel);
 }
@@ -894,8 +939,8 @@ html[data-shell="studio"] #studio-stage-bar {
   border: 0;
   background: transparent;
   color: var(--text-main);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 12px;
+  font-family: var(--studio-font-ui);
+  font-size: 13px;
   outline: none;
 }
 
@@ -918,27 +963,30 @@ html[data-shell="studio"] #studio-stage-bar {
   border-radius: 999px;
   background: transparent;
   color: var(--text-dim);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+  font-family: var(--studio-font-ui);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
 .brain-pop-tab:hover {
   color: var(--text-main);
+  background: var(--bg-panel-hover);
 }
 
 .brain-pop-tab[aria-selected="true"] {
   background: var(--tint-main);
-  border-color: var(--border-neon);
+  border-color: var(--studio-hairline-strong);
   color: var(--text-accent);
 }
 
 /* AUTO, above the tabs and outside the list, because it is not one of the things the
    tabs sort: it is the decision about which of them to use, made per message. */
 .brain-pop-auto {
-  border: 1px solid var(--border-neon);
-  border-radius: 10px;
-  background: linear-gradient(100deg, var(--bg-wash-main), transparent 70%);
+  border: 1px solid var(--studio-hairline);
+  border-radius: 12px;
+  background: linear-gradient(100deg, var(--bg-wash-main), transparent 72%);
 }
 
 .brain-auto-row {
@@ -946,13 +994,13 @@ html[data-shell="studio"] #studio-stage-bar {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 9px 12px;
+  padding: 10px 13px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 12px;
   background: transparent;
   color: var(--text-main);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 12px;
+  font-family: var(--studio-font-ui);
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -970,12 +1018,11 @@ html[data-shell="studio"] #studio-stage-bar {
 }
 
 .brain-pop-auto:has(.brain-auto-row[aria-selected="true"]) {
-  border-color: var(--border-neon-bright);
-  box-shadow: var(--glow-purple);
+  border-color: var(--studio-hairline-strong);
 }
 
 .brain-auto-row[aria-selected="true"] .brain-auto-badge {
-  border-color: var(--border-neon-bright);
+  border-color: var(--studio-hairline-strong);
   color: var(--text-accent);
 }
 
@@ -992,22 +1039,24 @@ html[data-shell="studio"] #studio-stage-bar {
 
 .brain-auto-name {
   color: var(--text-accent);
-  letter-spacing: 0.08em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 .brain-auto-sub {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-dim);
 }
 
 .brain-auto-badge {
   margin-left: auto;
   flex: 0 0 auto;
-  padding: 2px 7px;
-  border: 1px solid var(--border-neon);
+  padding: 2px 8px;
+  border: 1px solid var(--studio-hairline);
   border-radius: 999px;
+  font-family: var(--studio-font-mono);
   font-size: 9px;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.08em;
   color: var(--text-dim);
 }
 
@@ -1018,24 +1067,26 @@ html[data-shell="studio"] #studio-stage-bar {
   max-height: min(46vh, 380px);
   overflow-y: auto;
   min-height: 0;
+  scrollbar-width: thin;
 }
 
 .brain-pop-group {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   padding: 10px 10px 4px;
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 9px;
-  letter-spacing: 0.16em;
+  font-family: var(--studio-font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
   color: var(--text-dim);
 }
 
 .brain-pop-group-rule {
   flex: 1 1 auto;
   height: 1px;
-  background: var(--border-neon);
-  opacity: 0.5;
+  background: var(--studio-hairline);
 }
 
 .brain-pop-item {
@@ -1043,15 +1094,16 @@ html[data-shell="studio"] #studio-stage-bar {
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 7px 10px;
+  padding: 8px 11px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-main);
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 12px;
+  font-family: var(--studio-font-ui);
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .brain-pop-item:hover {
@@ -1059,7 +1111,7 @@ html[data-shell="studio"] #studio-stage-bar {
 }
 
 .brain-pop-item[aria-selected="true"] {
-  border-color: var(--border-neon);
+  border-color: var(--studio-hairline-strong);
   background: var(--tint-main);
   color: var(--text-accent);
 }
@@ -1080,16 +1132,17 @@ html[data-shell="studio"] #studio-stage-bar {
 .brain-pop-note {
   margin-left: auto;
   flex: 0 0 auto;
-  font-size: 9px;
-  letter-spacing: 0.08em;
+  font-family: var(--studio-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
   color: var(--neon-amber);
 }
 
 .brain-pop-empty {
   padding: 18px 10px;
   text-align: center;
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+  font-family: var(--studio-font-ui);
+  font-size: 12px;
   color: var(--text-dim);
 }
 
@@ -1601,8 +1654,18 @@ html[data-shell="studio"][data-studio-avatar="background"] #stage-avatar-opacity
 html[data-shell="studio"] .mode-strip {
   border-bottom: 0;
   background: transparent;
-  padding-top: 6px;
-  padding-bottom: 0;
+  padding-top: 8px;
+  padding-bottom: 4px;
+  font-family: var(--studio-font-ui);
+}
+
+html[data-shell="studio"] .mode-strip-mode {
+  border-radius: 999px;
+  padding: 2px 10px;
+  border-left: 3px solid var(--studio-mode-accent);
+  font-family: var(--studio-font-ui);
+  font-weight: 600;
+  letter-spacing: 0.04em;
 }
 
 /* Only in Chat, where the conversation below it is a centred 820px column and a

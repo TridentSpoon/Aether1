@@ -71,22 +71,29 @@ impl Tool for WriteFile {
             .and_then(Value::as_str)
             .map(str::len)
             .unwrap_or(0);
-        match fs_guard::resolve_writable(path) {
-            Ok(resolved) if resolved.exists() => {
+        match fs_guard::resolve_writable_creating(path) {
+            Ok((resolved, _, _)) if resolved.exists() => {
                 format!("Replace {} with {bytes} bytes", resolved.display())
             }
-            Ok(resolved) => format!("Create {} ({bytes} bytes)", resolved.display()),
+            Ok((resolved, _, dirs)) if !dirs.is_empty() => format!(
+                "Create {} ({bytes} bytes, creating {} missing folder(s))",
+                resolved.display(),
+                dirs.len()
+            ),
+            Ok((resolved, _, _)) => format!("Create {} ({bytes} bytes)", resolved.display()),
             Err(_) => format!("Write {bytes} bytes to {path} (which Aether1 will refuse)"),
         }
     }
 
     fn asks_every_time(&self, args: &Value) -> Option<&'static str> {
         let path = args.get("path").and_then(Value::as_str)?;
-        fs_guard::runs_later(&fs_guard::resolve_writable(path).ok()?)
+        let (resolved, _, _) = fs_guard::resolve_writable_creating(path).ok()?;
+        fs_guard::runs_later(&resolved)
     }
 
     fn call(&self, args: &Value, _ctx: &ToolContext) -> Result<Outcome, String> {
-        let path = fs_guard::resolve_writable(string_arg(args, "path")?)?;
+        let (path, anchor, created_dirs) =
+            fs_guard::resolve_writable_creating(string_arg(args, "path")?)?;
         let content = string_arg(args, "content")?;
         if content.len() > MAX_WRITE_BYTES {
             return Err(format!(
@@ -111,12 +118,23 @@ impl Tool for WriteFile {
             Err(e) => return Err(format!("cannot read {} first: {e}", path.display())),
         };
 
-        std::fs::write(&path, content)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        // Reuse the openat/O_NOFOLLOW writer from code_openat so missing directories and the
+        // target file are created by descending from the canonicalized existing ancestor.
+        crate::code_openat::write(&anchor, &path, content.as_bytes(), !created_dirs.is_empty())?;
 
         let undo = match &previous {
             Some(text) => json!({"path": path.to_string_lossy(), "previous": text}),
-            None => json!({"path": path.to_string_lossy(), "created": true}),
+            None => {
+                let mut obj = json!({"path": path.to_string_lossy(), "created": true});
+                if !created_dirs.is_empty() {
+                    let dirs: Vec<String> = created_dirs
+                        .iter()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .collect();
+                    obj["created_dirs"] = json!(dirs);
+                }
+                obj
+            }
         };
         Ok(Outcome::reversible(
             format!(
@@ -143,6 +161,22 @@ impl Tool for WriteFile {
         if undo.get("created").and_then(Value::as_bool) == Some(true) {
             std::fs::remove_file(&resolved)
                 .map_err(|e| format!("cannot remove {}: {e}", resolved.display()))?;
+            if let Some(dirs) = undo.get("created_dirs").and_then(Value::as_array) {
+                for dir in dirs.iter().rev().filter_map(Value::as_str) {
+                    let raw = std::path::Path::new(dir);
+                    if !raw.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+                        continue;
+                    }
+                    let probe = raw.join(".aether1_undo_check");
+                    if let Ok((p, _, _)) =
+                        fs_guard::resolve_writable_creating(&probe.to_string_lossy())
+                    {
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::remove_dir(parent);
+                        }
+                    }
+                }
+            }
             return Ok(format!("Removed {} again", resolved.display()));
         }
 
@@ -1412,6 +1446,41 @@ mod tests {
             let undo = outcome.undo.expect("a write records how to undo itself");
             WriteFile.undo(&undo, &ctx).unwrap();
             assert!(!target.exists(), "undoing a creation removes the file");
+        });
+    }
+
+    #[test]
+    fn writing_into_missing_folders_creates_and_undoes_them_safely() {
+        let (db, dir) = fixture("write_nested");
+        with_home(&dir, || {
+            let ctx = ToolContext::new(&db);
+            let target = dir.join("site/assets/index.html");
+            let args = json!({"path": target.to_str().unwrap(), "content": "<h1>hi</h1>"});
+
+            assert!(WriteFile
+                .preview(&args)
+                .contains("creating 2 missing folder(s)"));
+            let outcome = WriteFile.call(&args, &ctx).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "<h1>hi</h1>");
+
+            let undo = outcome.undo.expect("a write records how to undo itself");
+            WriteFile.undo(&undo, &ctx).unwrap();
+            assert!(!target.exists());
+            assert!(!dir.join("site/assets").exists());
+            assert!(!dir.join("site").exists());
+
+            // Non-empty directory created during the write must survive undo.
+            let outcome = WriteFile.call(&args, &ctx).unwrap();
+            std::fs::write(dir.join("site/keep.txt"), "keep").unwrap();
+            WriteFile.undo(&outcome.undo.unwrap(), &ctx).unwrap();
+            assert!(!target.exists());
+            assert!(!dir.join("site/assets").exists());
+            assert!(dir.join("site/keep.txt").exists());
+
+            let autostart = dir.join(".config/autostart/foo.desktop");
+            assert!(WriteFile
+                .asks_every_time(&json!({"path": autostart.to_str().unwrap()}))
+                .is_some());
         });
     }
 
