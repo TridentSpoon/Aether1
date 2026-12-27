@@ -74,18 +74,42 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #studio-sidebar {
   padding-right: 7px;
 }
 
-/* Collapsed, the sidebar is its icons. The labels go rather than shrink: a 58px column of
-   truncated words is a column of words nobody can read taking the space the icons need. */
+/* Collapsed, the sidebar is its icons. The labels and section heads go rather than shrink
+   or slice mid-word: a 58px column of truncated words takes the space the icons need. */
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-nav-label,
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-nav-head,
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-brand-name,
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-brand-tag,
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-brand-mark,
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-recents,
 html[data-shell="studio"][data-studio-sidebar="closed"] .studio-operator-text {
   display: none;
 }
 
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-brand {
+  justify-content: center;
+  padding: 4px 0 10px;
+}
+
 html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
+  margin-left: 0;
   transform: scaleX(-1);
+}
+
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-nav {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-foot {
+  flex-direction: column;
+  gap: 4px;
+}
+
+html[data-shell="studio"][data-studio-sidebar="closed"] .studio-operator {
+  justify-content: center;
+  padding: 4px;
 }
 
 /* ---- the brand ------------------------------------------------------------------- */
@@ -138,7 +162,9 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   scrollbar-width: thin;
 }
 
-.studio-nav {
+/* Scoped with html[data-shell="studio"] so pill geometry beats A1theme.css's
+   `[data-chrome="flat"] :is(..., .studio-nav, ...)` square-control override. */
+html[data-shell="studio"] .studio-nav {
   position: relative;
   display: flex;
   align-items: center;
@@ -157,19 +183,19 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   transition: background 0.14s ease, color 0.14s ease;
 }
 
-.studio-nav:hover {
+html[data-shell="studio"] .studio-nav:hover {
   background: var(--bg-panel-hover);
   color: var(--text-main);
 }
 
-.studio-nav[aria-current="true"] {
+html[data-shell="studio"] .studio-nav[aria-current="true"] {
   background: var(--tint-main);
   color: var(--text-main);
 }
 
 /* Subtle LCARS pill rail on the active entry: reads at a glance without wrapping every
    row in a heavy border. Colour tracks the active mode on html[data-mode]. */
-.studio-nav[aria-current="true"]::before {
+html[data-shell="studio"] .studio-nav[aria-current="true"]::before {
   content: '';
   position: absolute;
   left: 3px;
@@ -180,7 +206,7 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   background: var(--studio-mode-accent);
 }
 
-.studio-nav[aria-current="true"] .studio-nav-icon {
+html[data-shell="studio"] .studio-nav[aria-current="true"] .studio-nav-icon {
   color: var(--studio-mode-accent);
 }
 
@@ -197,13 +223,13 @@ html[data-shell="studio"][data-studio-sidebar="closed"] #btn-studio-sidebar {
   white-space: nowrap;
 }
 
-.studio-nav-primary {
+html[data-shell="studio"] .studio-nav-primary {
   color: var(--text-accent);
   background: var(--tint-main);
   margin-bottom: 4px;
 }
 
-.studio-nav-primary:hover {
+html[data-shell="studio"] .studio-nav-primary:hover {
   background: var(--bg-panel-hover);
   color: var(--text-main);
 }
@@ -550,6 +576,43 @@ html[data-shell="studio"] #chat-input:focus {
   outline: none;
 }
 
+/* Beat `[data-chrome="flat"] .cyber-btn` so the composer's inner controls match the
+   rounded Material/Claude composer card instead of looking like boxy HUD buttons. */
+html[data-shell="studio"] :is(#btn-mic, #btn-chat-media, #btn-hush) {
+  border-radius: 999px;
+  border: 1px solid var(--studio-hairline);
+  background: transparent;
+  color: var(--text-dim);
+  padding: 7px 10px;
+  box-shadow: none;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+html[data-shell="studio"] :is(#btn-mic, #btn-chat-media, #btn-hush):hover {
+  color: var(--text-main);
+  background: var(--bg-panel-hover);
+  border-color: var(--studio-hairline-strong);
+}
+
+html[data-shell="studio"] #btn-send {
+  border-radius: 999px;
+  border: 1px solid var(--studio-hairline-strong);
+  background: var(--tint-main);
+  color: var(--text-accent);
+  font-family: var(--studio-font-ui);
+  font-weight: 600;
+  padding: 7px 18px;
+  text-transform: none;
+  letter-spacing: 0.01em;
+  box-shadow: none;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+html[data-shell="studio"] #btn-send:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-main);
+}
+
 /* The two selects that are a popover's worth of list in a 10px control. In the studio the
    popover at the top of the stage is the picker, and these would be a third copy of the
    same question in the same window. They keep working in the HUD, untouched. */
@@ -686,16 +749,19 @@ html[data-shell="studio"] #chat-view-conversation:not(.has-messages) #studio-gre
   min-height: 0;
 }
 
-.studio-greeting-line {
-  font-size: clamp(20px, 3.4vw, 34px);
+/* High specificity overrides Steampunk/Goth `.font-orbitron` font swaps on the greeting. */
+html[data-shell="studio"] .studio-greeting-line,
+html[data-shell="studio"] .studio-greeting-line.font-orbitron {
+  font-family: var(--studio-font-ui);
+  font-size: clamp(22px, 3.2vw, 32px);
+  font-weight: 600;
   color: var(--text-main);
-  text-shadow: 0 0 26px var(--viewport-glow);
-  letter-spacing: 0.02em;
+  letter-spacing: -0.02em;
 }
 
-.studio-greeting-sub {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 11px;
+html[data-shell="studio"] .studio-greeting-sub {
+  font-family: var(--studio-font-ui);
+  font-size: 13px;
   color: var(--text-dim);
 }
 
@@ -1574,16 +1640,32 @@ html[data-shell="studio"][data-studio-sidebar="closed"] .studio-operator {
  * a zigzag. What the operator typed stays a bubble, over on their side and capped, so
  * the two voices are still told apart at a glance without a label.
  */
-html[data-shell="studio"] #chat-messages > .msg-agent,
+html[data-shell="studio"] #chat-messages > .msg-agent {
+  align-self: stretch;
+  margin-right: 0;
+  background: transparent;
+  border: 0;
+  border-left: 0;
+  border-radius: 14px;
+  padding: 10px 4px;
+  box-shadow: none;
+}
+
 html[data-shell="studio"] #chat-messages > .msg-system {
   align-self: stretch;
   margin-right: 0;
+  border-radius: 14px;
 }
 
 html[data-shell="studio"] #chat-messages > .msg-user {
   align-self: flex-end;
   max-width: min(78%, 620px);
   margin-left: 0;
+  background: var(--tint-main);
+  border: 1px solid var(--studio-hairline);
+  border-left: 1px solid var(--studio-hairline);
+  border-radius: 18px 18px 6px 18px;
+  padding: 10px 14px;
 }
 
 /* ---- the avatar's strength, on the stage bar -------------------------------------- */
@@ -1596,20 +1678,21 @@ html[data-shell="studio"][data-studio-avatar="background"] #stage-avatar-opacity
   display: none;
   align-items: center;
   gap: 8px;
-  padding: 3px 10px;
-  border: 1px solid var(--border-neon);
+  padding: 4px 12px;
+  border: 1px solid var(--studio-hairline, var(--border-neon));
   border-radius: 999px;
-  background: var(--bg-panel);
-  backdrop-filter: blur(6px);
+  background: var(--studio-surface-soft, var(--bg-panel));
+  backdrop-filter: blur(8px);
   vertical-align: middle;
   margin-left: 8px;
 }
 
 .stage-avatar-opacity-label,
 .stage-avatar-opacity-value {
-  font-family: 'Noto Sans Mono', ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
-  font-size: 9px;
-  letter-spacing: 0.12em;
+  font-family: var(--studio-font-ui, 'Noto Sans', system-ui, sans-serif);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
   color: var(--text-dim);
   white-space: nowrap;
 }
