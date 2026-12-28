@@ -415,6 +415,7 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         ServeDir::new(project_root().join("frontend")).append_index_html_on_directories(true);
 
     let app = Router::new()
+        .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/api/static-info", get(static_info))
         .route("/api/chat", post(chat))
         .route("/api/agent/genesis", post(genesis))
@@ -1224,6 +1225,21 @@ async fn pair(
 
 fn internal_error<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+async fn manifest_webmanifest() -> Response {
+    let path = project_root().join("frontend").join("manifest.webmanifest");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "manifest not found").into_response(),
+    }
 }
 
 async fn static_info() -> Json<Value> {

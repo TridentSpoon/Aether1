@@ -1247,16 +1247,91 @@ html[data-shell="studio"] #studio-stage-bar {
   }
 
   html[data-shell="studio"] .studio-nav-label,
+  html[data-shell="studio"] .studio-nav-head,
   html[data-shell="studio"] .studio-brand-name,
   html[data-shell="studio"] .studio-brand-tag,
+  html[data-shell="studio"] .studio-brand-mark,
   html[data-shell="studio"] .studio-recents,
   html[data-shell="studio"] .studio-operator-text {
     display: none;
   }
 
+  html[data-shell="studio"] .studio-brand,
+  html[data-shell="studio"] .studio-nav,
+  html[data-shell="studio"] .studio-operator {
+    justify-content: center;
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  html[data-shell="studio"] #btn-studio-sidebar {
+    margin-left: 0;
+  }
+
+  html[data-shell="studio"] .studio-foot {
+    flex-direction: column;
+    gap: 4px;
+  }
+
   html[data-shell="studio"][data-studio-avatar="minitar"] #hud-layout > [data-panel="hologram"] {
     width: 130px;
     height: 130px;
+  }
+}
+
+/* Android / phone-width polish: respect cutout/home-bar safe areas, keep touch targets
+   comfortable, and let the model popover fit within a narrow portrait viewport. */
+@media (max-width: 640px) {
+  html[data-shell="studio"] body {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  html[data-shell="studio"] #studio-sidebar {
+    width: 48px;
+    flex-basis: 48px;
+    padding: 8px 4px;
+  }
+
+  html[data-shell="studio"] #studio-stage-bar {
+    left: 8px;
+    right: 8px;
+  }
+
+  html[data-shell="studio"] .studio-model-name {
+    max-width: 170px;
+  }
+
+  html[data-shell="studio"] .brain-popover {
+    width: calc(100vw - 68px);
+    max-height: 70vh;
+  }
+
+  html[data-shell="studio"] #chat-messages {
+    padding: 16px 10px 8px;
+  }
+
+  html[data-shell="studio"] #chat-messages > .msg-user {
+    max-width: 90%;
+  }
+
+  html[data-shell="studio"] #chat-view-conversation > div:last-child {
+    padding: 0 6px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  html[data-shell="studio"] #chat-input {
+    font-size: 16px;
+  }
+
+  html[data-shell="studio"] :is(#btn-mic, #btn-chat-media, #btn-hush, #btn-send) {
+    min-height: 38px;
+  }
+
+  html[data-shell="studio"] #chat-actions {
+    gap: 5px;
+    padding: 6px 10px 10px;
   }
 }
 
