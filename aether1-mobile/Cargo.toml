@@ -1,0 +1,23 @@
+[package]
+name = "aether1-mobile"
+version = "0.4.0"
+description = "Thin Tauri 2 mobile shell for Aurora1 (Android client for aether1 --serve --lan)"
+license = "GPL-3.0-only"
+authors = ["TridentSpoon"]
+edition = "2021"
+
+[lib]
+name = "aether1_mobile"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2" }
+
+[dependencies]
+# Intentionally minimal: no desktop plugins (tray, global-shortcut, autostart,
+# single-instance), no sandbox/PTY/input crates, and no second HTTP client.
+# The mobile shell reuses ../frontend and will connect to a paired desktop
+# instance running `aether1 --serve --lan`.
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

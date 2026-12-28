@@ -21,6 +21,8 @@ dist/
 # Rust / Tauri build artifacts
 src-tauri/target/
 src-tauri/gen/
+aether1-mobile/target/
+aether1-mobile/gen/
 
 # OS / editor
 .DS_Store
