@@ -554,6 +554,9 @@ pub async fn run(engine: LlmEngine, lan: bool) {
         .route("/api/sessions/new", post(new_session))
         .route("/api/sessions/rename", post(rename_session))
         .route("/api/sessions/delete", post(delete_session))
+        .route("/api/sessions/rewind", post(rewind_session))
+        .route("/api/sessions/undo-rewind", post(undo_rewind_session))
+        .route("/api/debug/requests", get(list_model_requests))
         .route("/api/benchmarks/reset", post(reset_benchmarks))
         .route("/api/vault/open", post(open_vault_folder))
         .route(
@@ -3677,6 +3680,71 @@ async fn delete_session(
     .map_err(internal_error)?
     .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "status": "deleted" })))
+}
+
+#[derive(Deserialize)]
+struct RewindBody {
+    session_id: String,
+    keep_count: usize,
+}
+
+async fn rewind_session(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<RewindBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::rewind_session(&engine, req.session_id, req.keep_count)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(
+        serde_json::json!({ "status": "rewound", "removed": removed }),
+    ))
+}
+
+async fn undo_rewind_session(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Json(req): Json<SessionBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let id = req.session_id.unwrap_or_default();
+    let restored = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::undo_rewind_session(&engine, id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(
+        serde_json::json!({ "status": "restored", "restored": restored }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RequestListQuery {
+    session_id: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn list_model_requests(
+    State(state): State<AppState>,
+    CallerOf(caller): CallerOf,
+    Query(query): Query<RequestListQuery>,
+) -> Result<Json<Vec<llm::ModelRequestRecord>>, (StatusCode, String)> {
+    let engine = state.engine.clone();
+    let records = tokio::task::spawn_blocking(move || {
+        let _speaking = crate::spaces::Speaking::for_caller(&caller, engine.db());
+        commands::list_model_requests(&engine, query.session_id, query.limit)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(records))
 }
 
 async fn reset_benchmarks(

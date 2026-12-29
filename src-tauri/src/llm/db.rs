@@ -32,6 +32,25 @@ pub struct Message {
     pub mode: Option<String>,
 }
 
+/// One recorded model call for the Request Inspector, scrubbed of secrets.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelRequestRecord {
+    pub id: i64,
+    pub ts: String,
+    pub session_id: String,
+    pub provider: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub messages_json: String,
+    pub tools_count: usize,
+    pub response_text: String,
+    pub reasoning_text: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
 /// A question that was asked, had tools run for it, and was never answered. See
 /// `MemoryDb::interrupted_turn`.
 #[derive(Debug, Clone)]
@@ -356,6 +375,32 @@ impl MemoryDb {
                 tokens_reset_seconds INTEGER,
                 refused_for_seconds INTEGER,
                 seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+                session_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                system_prompt TEXT NOT NULL,
+                messages_json TEXT NOT NULL,
+                tools_count INTEGER NOT NULL DEFAULT 0,
+                response_text TEXT NOT NULL,
+                reasoning_text TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                duration_ms INTEGER NOT NULL,
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS rewound_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                orig_id INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                metadata TEXT
             );",
         )?;
         db.migrate()?;
@@ -749,6 +794,184 @@ impl MemoryDb {
             params![session_id],
         )?;
         Ok(())
+    }
+
+    /// Rewinds `session_id` so only the oldest `keep_count` messages remain.
+    ///
+    /// Removed rows are stored under a new `batch_id` in `rewound_messages` so
+    /// `undo_rewind` can restore them in exact original order. Returns the number
+    /// of messages removed.
+    pub fn rewind_session(&self, session_id: &str, keep_count: usize) -> rusqlite::Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+
+        let ids: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
+            let rows = stmt.query_map(params![session_id], |row| row.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if keep_count >= ids.len() {
+            return Ok(0);
+        }
+
+        let batch_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(batch_id), 0) + 1 FROM rewound_messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+
+        let mut removed = 0usize;
+        for id in &ids[keep_count..] {
+            tx.execute(
+                "INSERT INTO rewound_messages (batch_id, session_id, orig_id, sender, text, timestamp, metadata) \
+                 SELECT ?1, session_id, id, sender, text, timestamp, metadata FROM messages WHERE id = ?2",
+                params![batch_id, id],
+            )?;
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+            removed += 1;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Restores the most recent rewind batch for `session_id`.
+    /// Returns the number of messages restored (`0` if there is nothing to undo).
+    pub fn undo_rewind(&self, session_id: &str) -> rusqlite::Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+
+        let batch: Option<i64> = tx.query_row(
+            "SELECT MAX(batch_id) FROM rewound_messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let Some(batch_id) = batch else {
+            return Ok(0);
+        };
+
+        let restored = tx.execute(
+            "INSERT INTO messages (session_id, sender, text, timestamp, metadata) \
+             SELECT session_id, sender, text, timestamp, metadata \
+             FROM rewound_messages WHERE session_id = ?1 AND batch_id = ?2 \
+             ORDER BY orig_id ASC",
+            params![session_id, batch_id],
+        )?;
+        tx.execute(
+            "DELETE FROM rewound_messages WHERE session_id = ?1 AND batch_id = ?2",
+            params![session_id, batch_id],
+        )?;
+        tx.commit()?;
+        Ok(restored)
+    }
+
+    /// Records one model request/response in the rolling inspector ring (max 100 rows).
+    /// All text fields are scrubbed through `crate::secrets::scrub` and truncated to 64 KiB
+    /// so API keys and oversized dumps cannot persist in the database.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_request(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+        system_prompt: &str,
+        messages_json: &str,
+        tools_count: usize,
+        response_text: &str,
+        reasoning_text: &str,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        duration_ms: u64,
+        error: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        fn clean(s: &str) -> String {
+            const MAX_FIELD_BYTES: usize = 64 * 1024;
+            let scrubbed = crate::secrets::scrub(s);
+            if scrubbed.len() <= MAX_FIELD_BYTES {
+                return scrubbed;
+            }
+            let mut end = MAX_FIELD_BYTES;
+            while !scrubbed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}… [truncated]", &scrubbed[..end])
+        }
+
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO model_requests (
+                session_id, provider, model, system_prompt, messages_json, tools_count,
+                response_text, reasoning_text, prompt_tokens, completion_tokens, duration_ms, error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                session_id,
+                provider,
+                model,
+                clean(system_prompt),
+                clean(messages_json),
+                tools_count as i64,
+                clean(response_text),
+                clean(reasoning_text),
+                prompt_tokens.map(|v| v as i64),
+                completion_tokens.map(|v| v as i64),
+                duration_ms as i64,
+                error.map(clean),
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM model_requests WHERE id NOT IN ( \
+                SELECT id FROM model_requests ORDER BY id DESC LIMIT 100 \
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Reads recorded model requests, newest first.
+    pub fn list_model_requests(
+        &self,
+        session_id: Option<&str>,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<ModelRequestRecord>> {
+        let cap = limit.clamp(1, 100);
+        let conn = self.connect()?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ModelRequestRecord> {
+            Ok(ModelRequestRecord {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                session_id: row.get(2)?,
+                provider: row.get(3)?,
+                model: row.get(4)?,
+                system_prompt: row.get(5)?,
+                messages_json: row.get(6)?,
+                tools_count: row.get::<_, i64>(7)? as usize,
+                response_text: row.get(8)?,
+                reasoning_text: row.get(9)?,
+                prompt_tokens: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                completion_tokens: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                duration_ms: row.get::<_, i64>(12)? as u64,
+                error: row.get(13)?,
+            })
+        };
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, session_id, provider, model, system_prompt, messages_json, \
+                        tools_count, response_text, reasoning_text, prompt_tokens, \
+                        completion_tokens, duration_ms, error \
+                 FROM model_requests WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, cap], map_row)?;
+            rows.collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, session_id, provider, model, system_prompt, messages_json, \
+                        tools_count, response_text, reasoning_text, prompt_tokens, \
+                        completion_tokens, duration_ms, error \
+                 FROM model_requests ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], map_row)?;
+            rows.collect()
+        }
     }
 
     /// Every conversation that has anything in it, newest activity first.
@@ -2893,5 +3116,82 @@ mod tests {
         db.set_memory("alpha", "updated", "general").unwrap();
         let mems = db.get_all_memories().unwrap();
         assert_eq!(mems[0].value, "updated");
+    }
+
+    #[test]
+    fn rewind_and_undo_rewind_restore_messages_in_order() {
+        let db = temp_db("rewind");
+        db.add_message("s1", "user", "one").unwrap();
+        db.add_message("s1", "assistant", "two").unwrap();
+        db.add_message("s1", "user", "three").unwrap();
+        db.add_message("s1", "assistant", "four").unwrap();
+
+        assert_eq!(db.rewind_session("s1", 10).unwrap(), 0);
+        assert_eq!(db.rewind_session("s1", 2).unwrap(), 2);
+        let kept = db.get_messages("s1", 10).unwrap();
+        assert_eq!(
+            kept.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+
+        assert_eq!(db.undo_rewind("s1").unwrap(), 2);
+        let restored = db.get_messages("s1", 10).unwrap();
+        assert_eq!(
+            restored.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two", "three", "four"]
+        );
+        assert_eq!(db.undo_rewind("s1").unwrap(), 0);
+    }
+
+    #[test]
+    fn model_request_inspector_scrubs_secrets_and_filters() {
+        crate::secrets::remember("sk-inspector-secret-test");
+        let db = temp_db("inspector");
+        db.record_model_request(
+            "s1",
+            "ollama",
+            "qwen2.5",
+            "sys sk-inspector-secret-test",
+            r#"{"prompt":"hi"}"#,
+            3,
+            "hello",
+            "thinking",
+            Some(12),
+            Some(5),
+            42,
+            None,
+        )
+        .unwrap();
+        db.record_model_request(
+            "s2",
+            "openai",
+            "gpt-4o-mini",
+            "sys2",
+            r#"{"prompt":"bye"}"#,
+            0,
+            "",
+            "",
+            None,
+            None,
+            10,
+            Some("bad key sk-inspector-secret-test"),
+        )
+        .unwrap();
+
+        let all = db.list_model_requests(None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].model, "gpt-4o-mini");
+        assert!(!all[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("sk-inspector-secret-test"));
+
+        let s1 = db.list_model_requests(Some("s1"), 10).unwrap();
+        assert_eq!(s1.len(), 1);
+        assert!(!s1[0].system_prompt.contains("sk-inspector-secret-test"));
+        assert_eq!(s1[0].prompt_tokens, Some(12));
+        assert_eq!(s1[0].completion_tokens, Some(5));
+        assert_eq!(s1[0].duration_ms, 42);
     }
 }

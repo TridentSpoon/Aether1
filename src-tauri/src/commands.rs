@@ -931,6 +931,45 @@ pub fn delete_session(engine: &LlmEngine, session_id: String) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
+/// Rewinds a conversation so only its oldest `keep_count` messages remain.
+/// Removed messages are kept in `rewound_messages` so `undo_rewind_session` restores them.
+pub fn rewind_session(
+    engine: &LlmEngine,
+    session_id: String,
+    keep_count: usize,
+) -> Result<usize, String> {
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(Some(session_id))?);
+    engine
+        .db()
+        .rewind_session(&session_id, keep_count)
+        .map_err(|e| e.to_string())
+}
+
+/// Restores the most recent rewind batch for a conversation.
+pub fn undo_rewind_session(engine: &LlmEngine, session_id: String) -> Result<usize, String> {
+    let session_id = crate::spaces::current().storage_key(&valid_session_id(Some(session_id))?);
+    engine
+        .db()
+        .undo_rewind(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Reads recorded model requests for the Request Inspector, newest first.
+pub fn list_model_requests(
+    engine: &LlmEngine,
+    session_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<llm::ModelRequestRecord>, String> {
+    let scoped = match session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid) => Some(crate::spaces::current().storage_key(&valid_session_id(Some(sid))?)),
+        None => None,
+    };
+    engine
+        .db()
+        .list_model_requests(scoped.as_deref(), limit.unwrap_or(25))
+        .map_err(|e| e.to_string())
+}
+
 pub fn get_messages(
     engine: &LlmEngine,
     limit: Option<u32>,
