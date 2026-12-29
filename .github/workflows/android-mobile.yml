@@ -9,6 +9,9 @@ on:
       - "frontend/**"
       - ".github/workflows/android-mobile.yml"
 
+permissions:
+  contents: write
+
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
@@ -50,9 +53,32 @@ jobs:
           cargo tauri android init --ci
           cargo tauri android build --debug --apk --target aarch64
 
+      - name: Stage APK with friendly name
+        run: |
+          APK=$(find gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          test -n "$APK"
+          cp "$APK" Aurora1-mobile-aarch64-debug.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: aurora1-mobile-aarch64-debug-apk
-          path: aether1-mobile/gen/android/app/build/outputs/apk/**/*.apk
+          path: aether1-mobile/Aurora1-mobile-aarch64-debug.apk
           if-no-files-found: error
+
+      - name: Publish debug APK to prerelease
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="android-debug-preview"
+          NOTES="Direct Android APK download built from commit \`${GITHUB_SHA}\` (debug preview of the thin \`aether1-mobile\` Tauri 2 shell)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Aurora1-mobile-aarch64-debug.apk --clobber
+            gh release edit "$TAG" --notes "$NOTES" --prerelease --latest=false
+          else
+            gh release create "$TAG" Aurora1-mobile-aarch64-debug.apk \
+              --prerelease --latest=false --target main \
+              --title "Aurora1 Mobile Debug Preview (Android APK)" \
+              --notes "$NOTES"
+          fi
