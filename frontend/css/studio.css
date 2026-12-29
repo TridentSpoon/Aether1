@@ -1279,8 +1279,10 @@ html[data-shell="studio"] #studio-stage-bar {
   }
 }
 
-/* Android / phone-width polish: respect cutout/home-bar safe areas, keep touch targets
-   comfortable, and let the model popover fit within a narrow portrait viewport. */
+/* Android / phone-width layout (Material 3 / Claude / subtle LCARS):
+   Turns the desktop sidebar into a bottom navigation bar, declutters the top bar,
+   hides desktop hardware telemetry chin bar, and gives the chat stream + composer
+   the full portrait width with comfortable touch targets and safe-area insets. */
 @media (max-width: 640px) {
   html[data-shell="studio"] body {
     padding-top: env(safe-area-inset-top, 0px);
@@ -1289,49 +1291,231 @@ html[data-shell="studio"] #studio-stage-bar {
     padding-left: env(safe-area-inset-left, 0px);
   }
 
+  /* ---- Slim mobile top app bar ---------------------------------------------------- */
+  html[data-shell="studio"] header {
+    padding: 8px 12px;
+    gap: 8px;
+    border-bottom-color: var(--studio-hairline);
+  }
+
+  html[data-shell="studio"] header .relative.inline-flex.flex-col {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
+  html[data-shell="studio"] header .hud-chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-family: var(--studio-font-ui);
+    font-size: 11px;
+    border-color: var(--studio-hairline);
+  }
+
+  html[data-shell="studio"] header .hud-chip-label,
+  html[data-shell="studio"] #live-clock,
+  html[data-shell="studio"] #version-badge,
+  html[data-shell="studio"] #btn-header-update,
+  html[data-shell="studio"] #header-update-progress,
+  html[data-shell="studio"] #window-controls,
+  html[data-shell="studio"] #window-resize-grips {
+    display: none !important;
+  }
+
+  html[data-shell="studio"] #btn-hud-menu {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    border-radius: 999px;
+    border-color: var(--studio-hairline);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ---- Hide desktop hardware chin bar on phones (use fast paths in chat instead) -- */
+  html[data-shell="studio"] #chin-bar {
+    display: none !important;
+  }
+
+  /* ---- Bottom navigation bar (replaces cramped left rail) ------------------------- */
+  html[data-shell="studio"] #shell-row {
+    flex-direction: column-reverse;
+  }
+
   html[data-shell="studio"] #studio-sidebar {
-    width: 48px;
-    flex-basis: 48px;
-    padding: 8px 4px;
+    width: 100%;
+    flex: 0 0 auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    border-right: 0;
+    border-top: 1px solid var(--studio-hairline);
+    background: var(--bg-panel-solid);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  html[data-shell="studio"] #studio-sidebar::-webkit-scrollbar {
+    display: none;
+  }
+
+  html[data-shell="studio"] :is(.studio-brand, .studio-nav-head, .studio-nav-rule,
+    .studio-recents, .studio-foot) {
+    display: none !important;
+  }
+
+  html[data-shell="studio"] .studio-nav-list {
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    overflow: visible;
+    flex: 1 0 auto;
+  }
+
+  html[data-shell="studio"] .studio-nav {
+    width: auto;
+    flex: 0 0 46px;
+    min-width: 46px;
+    min-height: 44px;
+    padding: 0;
+    margin: 0;
+    justify-content: center;
+    border-radius: 999px;
+  }
+
+  html[data-shell="studio"] .studio-nav[aria-current="true"]::before {
+    left: 11px;
+    right: 11px;
+    top: 2px;
+    bottom: auto;
+    width: auto;
+    height: 3px;
+  }
+
+  html[data-shell="studio"] .studio-nav-icon {
+    font-size: 16px;
+    width: auto;
+    flex: 0 0 auto;
+  }
+
+  /* ---- Full-width stage & compact model pill -------------------------------------- */
+  html[data-shell="studio"] #hud-layout {
+    padding-top: 46px;
   }
 
   html[data-shell="studio"] #studio-stage-bar {
-    left: 8px;
-    right: 8px;
+    top: 6px;
+    left: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  html[data-shell="studio"] .studio-model-trigger {
+    max-width: calc(100vw - 24px);
+    min-height: 36px;
+    padding: 5px 12px;
   }
 
   html[data-shell="studio"] .studio-model-name {
-    max-width: 170px;
+    max-width: 200px;
+  }
+
+  html[data-shell="studio"] #stage-avatar-opacity {
+    display: none !important;
   }
 
   html[data-shell="studio"] .brain-popover {
-    width: calc(100vw - 68px);
-    max-height: 70vh;
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    top: 106px;
+    width: auto;
+    max-height: 64vh;
+    z-index: 80;
+  }
+
+  html[data-shell="studio"] .mode-strip {
+    padding: 4px 12px 2px;
+    font-size: 11px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+  }
+
+  /* ---- Airy mobile chat stream & thumb-friendly composer -------------------------- */
+  html[data-shell="studio"] #chat-view-conversation {
+    width: 100%;
   }
 
   html[data-shell="studio"] #chat-messages {
-    padding: 16px 10px 8px;
+    padding: 12px 12px 8px;
+    gap: 10px;
+  }
+
+  html[data-shell="studio"] #chat-messages > .msg-agent {
+    padding: 8px 2px;
   }
 
   html[data-shell="studio"] #chat-messages > .msg-user {
-    max-width: 90%;
+    max-width: 88%;
+    border-radius: 18px 18px 4px 18px;
   }
 
   html[data-shell="studio"] #chat-view-conversation > div:last-child {
-    padding: 0 6px calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 8px 8px;
+  }
+
+  html[data-shell="studio"] #chat-view-conversation > div:last-child > .flex {
+    padding: 8px 10px 6px;
+    gap: 6px;
+    border-radius: 22px 22px 0 0;
   }
 
   html[data-shell="studio"] #chat-input {
     font-size: 16px;
+    min-width: 120px;
+    padding: 6px 2px;
   }
 
-  html[data-shell="studio"] :is(#btn-mic, #btn-chat-media, #btn-hush, #btn-send) {
-    min-height: 38px;
+  html[data-shell="studio"] :is(#btn-mic, #btn-chat-media, #btn-hush) {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  html[data-shell="studio"] #btn-send {
+    min-height: 40px;
+    padding: 0 16px;
   }
 
   html[data-shell="studio"] #chat-actions {
-    gap: 5px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 6px;
     padding: 6px 10px 10px;
+    border-radius: 0 0 22px 22px;
+  }
+
+  html[data-shell="studio"] #chat-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  html[data-shell="studio"] .chat-chip {
+    flex: 0 0 auto;
+    min-height: 32px;
+  }
+
+  html[data-shell="studio"] .studio-greeting-line {
+    font-size: clamp(20px, 6vw, 26px);
   }
 }
 
