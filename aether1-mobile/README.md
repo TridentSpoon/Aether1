@@ -10,14 +10,12 @@ The desktop binary (`../src-tauri`) bundles desktop-only components (`bubblewrap
 `pdf-extract`, mDNS/TLS server). Keeping the Android shell separate avoids gating 60+ files
 and keeps the mobile binary small and free of extra networking crates.
 
-## Status (Milestone 1)
+## Status
 
-- ✅ Minimal Tauri 2 crate (`cdylib` / `staticlib` / `rlib`) with `tauri::mobile_entry_point`
-- ✅ Shared `../frontend` bundle and strict CSP matching `src-tauri/tauri.conf.json`
-- ✅ Minimal `core:default` / `core:event:default` capability
-- ⏳ Milestone 2: Native Android pairing + TLS certificate fingerprint pinning + Keystore storage
-- ⏳ Milestone 3: GitHub Actions workflow building an `aarch64` APK
-- ⏳ Milestone 4: Android back gesture, notifications, and voice bridge
+- ✅ Milestone 1: Minimal Tauri 2 crate (`cdylib` / `staticlib` / `rlib`) with `tauri::mobile_entry_point`, shared `../frontend` bundle, strict CSP, and minimal capability
+- ✅ Milestone 2 (foundation): Validated pairing config + SHA-256 TLS certificate fingerprint normalization + token-redacted `Debug` + private app-data persistence (`src/pairing.rs`, `get/save/clear_pairing_config` IPC commands)
+- ✅ Milestone 3: GitHub Actions workflow (`.github/workflows/android-mobile.yml`) building and uploading an `aarch64` debug APK artifact
+- ⏳ Milestone 4: Native Android Keystore token storage, TLS pinning transport hook, back gesture, notifications, and voice bridge
 
 ## Local Android build prerequisites
 
