@@ -23,6 +23,8 @@ src-tauri/target/
 src-tauri/gen/
 aether1-mobile/target/
 aether1-mobile/gen/
+aether1-mobile/plugins/*/target/
+aether1-mobile/plugins/*/android/build/
 
 # OS / editor
 .DS_Store
