@@ -2870,6 +2870,35 @@ fn delete_session_rust(engine: tauri::State<LlmEngine>, session_id: String) -> R
     commands::delete_session(&engine, session_id)
 }
 
+/// Counterpart of POST /api/sessions/rewind.
+#[tauri::command(async)]
+fn rewind_session_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: String,
+    keep_count: usize,
+) -> Result<usize, String> {
+    commands::rewind_session(&engine, session_id, keep_count)
+}
+
+/// Counterpart of POST /api/sessions/undo-rewind.
+#[tauri::command(async)]
+fn undo_rewind_session_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: String,
+) -> Result<usize, String> {
+    commands::undo_rewind_session(&engine, session_id)
+}
+
+/// Counterpart of GET /api/debug/requests.
+#[tauri::command(async)]
+fn list_model_requests_rust(
+    engine: tauri::State<LlmEngine>,
+    session_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<llm::ModelRequestRecord>, String> {
+    commands::list_model_requests(&engine, session_id, limit)
+}
+
 /// Rust-native equivalent of POST /api/benchmarks/reset.
 #[tauri::command(async)]
 fn reset_benchmarks_rust(engine: tauri::State<LlmEngine>) -> Result<(), String> {
@@ -4577,6 +4606,9 @@ fn main() {
             new_session_rust,
             rename_session_rust,
             delete_session_rust,
+            rewind_session_rust,
+            undo_rewind_session_rust,
+            list_model_requests_rust,
             terminal_open_rust,
             terminal_write_rust,
             terminal_resize_rust,

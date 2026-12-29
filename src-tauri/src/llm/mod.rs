@@ -41,8 +41,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 pub use db::{
-    ActionRecord, ActionStatus, DayCount, MemoryDb, Message, ModelBenchmark, SessionSummary,
-    UsageTotals,
+    ActionRecord, ActionStatus, DayCount, MemoryDb, Message, ModelBenchmark, ModelRequestRecord,
+    SessionSummary, UsageTotals,
 };
 pub use genesis::Identity;
 // The voices behind a persona, re-exported because speech resolves them per persona at the
@@ -1669,6 +1669,63 @@ impl LlmEngine {
     /// already reading a half-finished answer, and starting a second one over the top of
     /// it would be worse than saying the link dropped.
     fn call_provider(
+        &self,
+        config: &Config,
+        ctx: &ChatContext,
+        relay: &mut providers::Relay,
+    ) -> Result<providers::Completion, StreamFailure> {
+        let started = Instant::now();
+        let result = self.call_provider_inner(config, ctx, relay);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if config.provider != Provider::Offline {
+            let messages_json = serde_json::json!({
+                "history": ctx.history.iter().map(|m| {
+                    serde_json::json!({ "sender": m.sender, "text": m.text })
+                }).collect::<Vec<_>>(),
+                "prompt": ctx.prompt,
+                "exchanges": ctx.exchanges.len(),
+                "images": ctx.images.len(),
+            })
+            .to_string();
+            match &result {
+                Ok(completion) => {
+                    let _ = self.db.record_model_request(
+                        "",
+                        config.provider.key(),
+                        &config.model_name,
+                        ctx.system_prompt,
+                        &messages_json,
+                        ctx.tools.len(),
+                        &completion.text,
+                        &completion.reasoning,
+                        completion.usage.as_ref().map(|u| u.prompt_tokens),
+                        completion.usage.as_ref().map(|u| u.completion_tokens),
+                        duration_ms,
+                        None,
+                    );
+                }
+                Err(failure) => {
+                    let _ = self.db.record_model_request(
+                        "",
+                        config.provider.key(),
+                        &config.model_name,
+                        ctx.system_prompt,
+                        &messages_json,
+                        ctx.tools.len(),
+                        &failure.partial,
+                        "",
+                        None,
+                        None,
+                        duration_ms,
+                        Some(&failure.message),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn call_provider_inner(
         &self,
         config: &Config,
         ctx: &ChatContext,
