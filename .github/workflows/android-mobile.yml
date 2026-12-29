@@ -51,6 +51,16 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           cargo tauri android init --ci
+          # ML Kit GenAI Prompt API (com.google.mlkit:genai-prompt:1.0.0)
+          # requires minSdk >= 26 and Kotlin >= 2.0.0.
+          if [ -f gen/android/app/build.gradle.kts ]; then
+            sed -i -E 's/minSdk\s*=\s*2[0-5]/minSdk = 26/g' gen/android/app/build.gradle.kts
+            grep -n "minSdk" gen/android/app/build.gradle.kts || true
+          fi
+          if [ -f gen/android/build.gradle.kts ]; then
+            sed -i -E 's/kotlin-gradle-plugin:1\.[0-9]+\.[0-9]+/kotlin-gradle-plugin:2.1.20/g' gen/android/build.gradle.kts
+            grep -n "kotlin" gen/android/build.gradle.kts || true
+          fi
           cargo tauri android build --debug --apk --target aarch64
 
       - name: Stage APK with friendly name

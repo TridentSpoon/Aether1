@@ -1,0 +1,3 @@
+[default]
+description = "Default permissions for the optional on-device Gemini Nano plugin (status check, model download, local generation)."
+permissions = ["allow-status", "allow-download", "allow-generate"]

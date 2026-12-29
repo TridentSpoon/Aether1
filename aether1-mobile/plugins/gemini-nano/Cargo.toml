@@ -1,0 +1,16 @@
+[package]
+name = "tauri-plugin-gemini-nano"
+version = "0.1.0"
+description = "Optional on-device Gemini Nano (ML Kit GenAI Prompt API / AICore) Tauri 2 plugin for Aurora1 Android"
+license = "GPL-3.0-only"
+authors = ["TridentSpoon"]
+edition = "2021"
+links = "tauri-plugin-gemini-nano"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

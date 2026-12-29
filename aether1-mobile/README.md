@@ -15,7 +15,12 @@ and keeps the mobile binary small and free of extra networking crates.
 - ✅ Milestone 1: Minimal Tauri 2 crate (`cdylib` / `staticlib` / `rlib`) with `tauri::mobile_entry_point`, shared `../frontend` bundle, strict CSP, and minimal capability
 - ✅ Milestone 2 (foundation): Validated pairing config + SHA-256 TLS certificate fingerprint normalization + token-redacted `Debug` + private app-data persistence (`src/pairing.rs`, `get/save/clear_pairing_config` IPC commands)
 - ✅ Milestone 3: GitHub Actions workflow (`.github/workflows/android-mobile.yml`) building and uploading an `aarch64` debug APK artifact
+- ✅ Optional on-device Gemini Nano plugin (`plugins/gemini-nano/`): Tauri 2 Rust + Kotlin bridge using Google's ML Kit GenAI Prompt API (`com.google.mlkit:genai-prompt:1.0.0`) via Android AICore (`plugin:gemini-nano|status`, `download`, `generate`)
 - ⏳ Milestone 4: Native Android Keystore token storage, TLS pinning transport hook, back gesture, notifications, and voice bridge
+
+## Optional Gemini Nano (Android AICore)
+
+The `plugins/gemini-nano` local Tauri 2 plugin adds optional on-device inference on supported Android phones (requires API 26+, Kotlin 2.0+, locked bootloader, and an up-to-date Android AICore). On desktop/unsupported devices it safely returns `status: "unavailable"`. Google's **ML Kit GenAI API Additional Terms of Service** apply to Gemini Nano usage.
 
 ## Local Android build prerequisites
 
